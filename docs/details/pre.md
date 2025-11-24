@@ -26,7 +26,7 @@
 
 ## 第二张PPT（多模态信息提取工作）
 
-![ppt_2_multimodal_information](imgs\ppt_2_multimodal_information.png)
+![ppt_2_multimodal_information](imgs/ppt_2_multimodal_information.png)
 
 这张PPT展示了是否加入物品图片模态提取的物品特征总结差异。未加入图片提取的物品特征总结英文内容为（同一物品多个用户评论同时总结）：
 

@@ -4,7 +4,7 @@
 
 ## 第三张PPT（论文主体框架）
 
-![ppt_3_framwork](D:\Users\wjx\Desktop\xxl课题组\论文\计算机工程\explain_agent\docs\details\imgs\ppt_3_framwork.png)
+![ppt_3_framwork](imgs/ppt_3_framwork.png)
 
 从PPT可以看出论文主要分为6个部分，分别为推荐模块、用户决策提取模块、物品特征提取模块、用户兴趣上下文提取模块、评估及评分建议生成模块及推荐解释LLM微调模块。
 
