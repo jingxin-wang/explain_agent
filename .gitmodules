@@ -1,0 +1,3 @@
+[submodule "code/module1/SASRec/SASRec.pytorch"]
+	path = code/module1/SASRec/SASRec.pytorch
+	url = https://github.com/jingxin-wang/SASRec.pytorch.git
