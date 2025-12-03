@@ -82,7 +82,7 @@ def prepare(inter_path, meta_path):
       item_ids = [item[0] for item in items_sorted]
       items_str = ','.join(map(str, item_ids))
       # 这里用逗号和表头保持一致
-      f.write(f"{user_id},{items_str}\n")
+      f.write(f"{user_id} {items_str}\n")
 
   # interact.csv: 所有 (user_id, item_id, timestamp)
   interact_path = os.path.join(output_dir, 'interact.csv')
