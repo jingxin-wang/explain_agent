@@ -1,3 +1,6 @@
 [submodule "code/module1/SASRec/SASRec.pytorch"]
 	path = code/module1/SASRec/SASRec.pytorch
 	url = https://github.com/jingxin-wang/SASRec.pytorch.git
+[submodule "code/module6/LLaMA-Factory"]
+	path = code/module6/LLaMA-Factory
+	url = https://github.com/jingxin-wang/LLaMA-Factory.git
