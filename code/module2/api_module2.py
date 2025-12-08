@@ -2,9 +2,9 @@ from openai import OpenAI
 import random
 import re
 
-base_server_ip = '192.168.12.12'
-vision_server_ip = '192.168.12.11'
-reasoning_server_ip = '192.168.12.11'  # L40S-1运行推理模型
+base_server_ip = '127.0.0.1'
+vision_server_ip = '127.0.0.1'
+reasoning_server_ip = '127.0.0.1'  # L40S-1运行推理模型
 
 base_port = 6006
 vision_port = 6007
