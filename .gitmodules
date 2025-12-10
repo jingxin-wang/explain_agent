@@ -6,5 +6,7 @@
 	url = https://github.com/jingxin-wang/LLaMA-Factory.git
 [submodule "code/module6/explain/evaluate/BARTScore"]
 	path = code/module6/explain/evaluate/BARTScore
+	url = https://github.com/jingxin-wang/BARTScore.git
 [submodule "code/module6/explain/evaluate/GPTScore"]
 	path = code/module6/explain/evaluate/GPTScore
+	url = https://github.com/jingxin-wang/GPTScore.git
