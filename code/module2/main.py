@@ -154,7 +154,7 @@ if __name__ == '__main__':
     parser.add_argument('--cot_save_path_prefix', type=str, default='output/cot')    # 分批获取思维链前缀
     parser.add_argument('--cot_save_path_suffix', type=str, default='csv')           # 后缀
     parser.add_argument('--cot_start_idx', type=int, default=0)
-    parser.add_argument('--cot_num', type=int, default=100)
+    parser.add_argument('--cot_num', type=int, default=1000)
     parser.add_argument('--save_step', type=int, default=25)
     # 思维链数据汇总
     parser.add_argument('--combine', action='store_true', default=False)

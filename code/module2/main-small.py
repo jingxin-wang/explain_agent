@@ -1,0 +1,422 @@
+import argparse
+import pandas as pd
+from tqdm import tqdm
+from cot import extract_cot
+import os
+import shutil
+import random
+import json
+import math
+import glob
+import re
+
+finetune_cn_template = {
+    "instruction": [
+        "给定用户评论及历史交互，推理用户决策过程。",
+        "基于提供的用户评论和历史交互记录，逐步分析并阐释用户的决策逻辑与动机。",
+        "请根据用户的当前评论与其历史行为数据，推断其做出特定选择或评价背后的原因和思考路径。",
+        "解构用户行为：结合即时反馈（评论）和长期模式（历史交互），还原用户的决策推导过程。",
+        "扮演用户决策分析师。这份用户评论和历史交互数据揭示了用户哪些深层的需求、偏好和决策驱动因素？请详细推理。",
+    ],
+    "system": [
+        "用户决策推理任务，用一段清晰流畅的用中文回答我，要求准确自然。",
+        "请用中文直接回答下述决策问题。推理过程应清晰、准确，语言表达力求自然流畅，避免冗余。",
+        "请用流畅的中文为我提供决策推理。我希望你的思考是准确的，但表达方式是自然、易于理解和执行的。",
+        "用中文处理这个决策任务。你的回答应言简意赅、切中要害，同时保证推理的准确性和语言的自然度。",
+        "你是一个决策助手。请根据提供的数据和指令，用中文进行严谨的推理，最终给出一个流畅、准确且易于理解的回答。",
+    ],
+}
+
+finetune_en_template = {
+    "instruction": [
+        "Given the user review and historical interactions, reason about the user's decision-making process.",
+        "Based on the provided user review and historical interaction records, conduct a step-by-step analysis and interpretation of the user's decision-making logic and motivations.",
+        "Please infer the reasons and thought process behind the user's specific choices or evaluations based on their current review and historical behavior data.",
+        "Deconstructing user behavior: By integrating immediate feedback (review) and long-term patterns (historical interactions), reconstruct the user's decision-making derivation process.",
+        "Act as a user decision analyst. What underlying needs, preferences, and decision-making drivers does this user review and historical interaction data reveal? Please provide detailed reasoning."
+    ],
+    "system": [
+        "Please respond in clear and fluent English, ensuring accuracy and naturalness.",
+        "Please respond directly in English to the following decision-making problem. The reasoning process should be clear and accurate, with natural and fluent language expression, avoiding redundancy.",
+        "Please provide decision-making reasoning in fluent English. I expect your thinking to be accurate, yet the expression should be natural, easy to understand, and actionable.",
+        "Handle this decision-making task in English. Your response should be concise and to the point, while ensuring accuracy in reasoning and naturalness in language.",
+        "You are a decision-making assistant. Please use the data and instructions to conduct rigorous reasoning in English, and ultimately provide a response that is fluent, accurate, and easy to understand."
+    ],
+}
+
+# ===================== 基础读取 =====================
+
+def read_item_title(path):
+    df = pd.read_csv(path)
+    item_titles = df.set_index('item_id')[['title']].fillna('').to_dict('index')
+    return item_titles
+
+def read_review_info(path):
+    df = pd.read_csv(path)
+    review_info_df = df[['user_id', 'item_id', 'reviewText']].copy().to_numpy()
+    return review_info_df
+
+def read_user_inters(path):
+    user_interactions = dict()
+    with open(path, 'r') as f:
+        next(f)  # 跳过第一行
+        for line in f:
+            parts = line.strip().split(' ')
+            if not parts or len(parts) < 2:
+                continue
+            user_id = int(parts[0])
+            item_ids = [int(item_id) for item_id in parts[1].split(',') if item_id]
+            user_interactions[user_id] = item_ids
+    return user_interactions
+
+# ===================== 范围计算与过滤 =====================
+
+def compute_top_id_sets(user_inters, item_titles, user_top_pct, item_top_pct):
+    """根据百分比，计算应保留的用户/物品ID集合（按ID升序排名取前X%）"""
+    # 用户集合
+    all_user_ids = sorted(list(user_inters.keys()))
+    total_users = len(all_user_ids)
+    keep_users = total_users if user_top_pct >= 100 else math.ceil(total_users * (max(0.0, user_top_pct) / 100.0))
+    kept_user_ids = set(all_user_ids[:keep_users])
+
+    # 物品集合
+    all_item_ids = sorted(list(item_titles.keys()))
+    total_items = len(all_item_ids)
+    keep_items = total_items if item_top_pct >= 100 else math.ceil(total_items * (max(0.0, item_top_pct) / 100.0))
+    kept_item_ids = set(all_item_ids[:keep_items])
+
+    print("[Range Check] Users: total={}, keep_pct={}%, keep_count={}, max_id_kept={}".format(
+        total_users, user_top_pct, keep_users, max(all_user_ids[:keep_users]) if keep_users > 0 else None
+    ))
+    print("[Range Check] Items: total={}, keep_pct={}%, keep_count={}, max_id_kept={}".format(
+        total_items, item_top_pct, keep_items, max(all_item_ids[:keep_items]) if keep_items > 0 else None
+    ))
+
+    return kept_user_ids, kept_item_ids, total_users, total_items, keep_users, keep_items
+
+def filter_reviews_by_range(review_arr, kept_user_ids, kept_item_ids):
+    """按保留集合过滤 review 三元组 (user_id, item_id, review_text)"""
+    if review_arr.size == 0:
+        return review_arr
+    filtered = [row for row in review_arr if int(row[0]) in kept_user_ids and int(row[1]) in kept_item_ids]
+    print("[Range Check] Reviews: before={}, after={}".format(len(review_arr), len(filtered)))
+    return pd.DataFrame(filtered, columns=['user_id','item_id','review']).to_numpy()
+
+# ===================== 统计符合条件数量 =====================
+
+def stat_eligible_counts(review_arr, user_inters, item_titles):
+    """
+    统计过滤后的 review_arr 中，满足 get_and_save_cot 可处理条件的样本数量，
+    并给出剔除原因分布。
+    条件：user存在、item存在、item在该user的历史中（可index）。
+    """
+    total_after_filter = len(review_arr)
+    ok = 0
+    miss_user = 0
+    miss_item = 0
+    not_in_user_history = 0
+
+    ok_user_ids = set()
+    ok_item_ids = set()
+
+    for user_id, item_id, _ in review_arr:
+        user_id = int(user_id); item_id = int(item_id)
+
+        if user_id not in user_inters:
+            miss_user += 1
+            continue
+        if item_id not in item_titles:
+            miss_item += 1
+            continue
+        try:
+            _ = user_inters[user_id].index(item_id)
+        except ValueError:
+            not_in_user_history += 1
+            continue
+
+        ok += 1
+        ok_user_ids.add(user_id)
+        ok_item_ids.add(item_id)
+
+    return {
+        "total_after_filter": total_after_filter,
+        "eligible": ok,
+        "miss_user": miss_user,
+        "miss_item": miss_item,
+        "not_in_user_history": not_in_user_history,
+        "eligible_unique_users": len(ok_user_ids),
+        "eligible_unique_items": len(ok_item_ids),
+    }
+
+# ===================== 分片获取（去除 cot_num：跑到末尾） =====================
+
+def get_and_save_cot(user_inters, item_titles, review_arr, args):
+    """
+    不再依赖 cot_num。
+    从 cot_start_idx 一直处理到过滤后 review_arr 末尾，按 save_step 产出多个 {prefix}_{start}_{end}.{suffix}。
+    """
+    start_idx = getattr(args, 'cot_start_idx')
+    end_idx = len(review_arr)  # 直接到尾
+
+    save_step = args.save_step
+    if start_idx >= end_idx:
+        print(f"[Warning] 有效样本数为 {len(review_arr)}，start_idx={start_idx} 已超出可用范围，跳过 get。")
+        return
+
+    for current_start_idx in range(start_idx, end_idx, save_step):
+        current_end_idx = min(current_start_idx + save_step, end_idx)
+        cot_df = pd.DataFrame(columns=['user_id', 'item_id', 'review', 'cot', 'answer'])
+
+        for user_id, item_id, review_text in tqdm(review_arr[current_start_idx:current_end_idx]):
+            user_id = int(user_id)
+            item_id = int(item_id)
+
+            # 物品标题缺失/用户历史缺失跳过
+            if item_id not in item_titles or user_id not in user_inters:
+                continue
+
+            item_title = item_titles[item_id]['title']
+            user_inter = user_inters[user_id]
+
+            # 若该 item_id 不在该用户历史中，无法切分历史，直接跳过
+            try:
+                cut_pos = user_inter.index(item_id)
+            except ValueError:
+                continue
+
+            user_hists = user_inter[:cut_pos]
+            hist_items = [item_titles[cur_item_id]['title'] for cur_item_id in user_hists if cur_item_id in item_titles]
+
+            is_good, cot, answer = extract_cot(item_title, hist_items, review_text, args.api_type)
+            if is_good:
+                cot_df.loc[len(cot_df)] = [user_id, item_id, review_text, cot, answer]
+
+        if not cot_df.empty:
+            cot_df['review'] = cot_df['review'].str.replace('\n', r'\n')
+            cot_df['cot'] = cot_df['cot'].str.replace('\n', r'\n')
+            cot_df['answer'] = cot_df['answer'].str.replace('\n', r'\n')
+
+        save_path = f'{args.cot_save_path_prefix}_{current_start_idx+1}_{current_end_idx}.{args.cot_save_path_suffix}'
+        os.makedirs(os.path.dirname(save_path), exist_ok=True)
+        cot_df.to_csv(save_path, index=False)
+        print(f'[GET] saved: {save_path} | rows={len(cot_df)}')
+
+# ===================== 分片发现与合并（连续链条） =====================
+
+_RANGE_RE = re.compile(r'.*_(\d+)_(\d+)\.[^.]+$')
+
+def _discover_chunks(save_path_prefix, save_path_suffix):
+    """
+    返回与 prefix/suffix 匹配的所有分片 (start, end, path)；不做起点过滤。
+    """
+    pattern = f"{save_path_prefix}_*_*." + save_path_suffix
+    files = glob.glob(pattern)
+    out = []
+    for fp in files:
+        m = _RANGE_RE.match(fp)
+        if not m:
+            continue
+        s, e = int(m.group(1)), int(m.group(2))
+        out.append((s, e, fp))
+    out.sort(key=lambda x: (x[0], x[1]))
+    return out
+
+def combine_cot_file(args):
+    save_path_prefix = args.cot_save_path_prefix
+    save_path_suffix = args.cot_save_path_suffix
+    start_idx_plus_1 = args.cot_start_idx + 1
+
+    all_chunks = _discover_chunks(save_path_prefix, save_path_suffix)
+    by_start = {s: (e, fp) for s, e, fp in all_chunks}
+
+    chain = []
+    cur_start = start_idx_plus_1
+    while cur_start in by_start:
+        e, fp = by_start[cur_start]
+        chain.append((cur_start, e, fp))
+        cur_start = e + 1  # 严格连续：下一段必须从上一段 end+1 开始
+
+    print(f"[COMBINE] discovered total={len(all_chunks)} chunk(s); chained from start={start_idx_plus_1}: {len(chain)}")
+    for s, e, fp in chain:
+        print(f"  - {os.path.basename(fp)} (start={s}, end={e})")
+
+    if not chain:
+        raise FileNotFoundError(
+            f"未找到以 start={start_idx_plus_1} 开头的连续分片。"
+            f"请确认存在 {save_path_prefix}_{start_idx_plus_1}_XXXX.{save_path_suffix}。"
+        )
+
+    max_end = chain[-1][1]
+    save_path = f'{save_path_prefix}_{start_idx_plus_1}_{max_end}.{save_path_suffix}'
+
+    dfs = []
+    for _, _, fp in chain:
+        df = pd.read_csv(fp, header=0, names=['user_id', 'item_id', 'review', 'cot', 'answer'])
+        dfs.append(df)
+
+    df_all = pd.concat(dfs, ignore_index=True).sort_values(by=['user_id', 'item_id'])
+    df_all.to_csv(save_path, index=False)
+
+    # 归档原分片
+    tmp_path = 'output/tmp/'
+    os.makedirs(tmp_path, exist_ok=True)
+    for _, _, file_path in chain:
+        dest_path = f'output/tmp/{os.path.basename(file_path)}'
+        if os.path.abspath(file_path) != os.path.abspath(save_path):
+            shutil.move(file_path, dest_path)
+
+    print(f"[COMBINE] saved: {save_path} | rows={len(df_all)} | archived to {tmp_path}")
+
+# ===================== 生成微调数据（自动定位合并成果） =====================
+
+def _locate_combined_file(save_path_prefix, save_path_suffix, start_idx_plus_1):
+    """
+    选择与起点 start_idx_plus_1 对应的“最长连续链条”的合并目标名：
+    prefix_{start}_{max_end}.suffix
+    若该目标文件尚不存在，返回该路径（供上游生成或报错提示）。
+    """
+    all_chunks = _discover_chunks(save_path_prefix, save_path_suffix)
+    by_start = {s: (e, fp) for s, e, fp in all_chunks}
+
+    chain = []
+    cur_start = start_idx_plus_1
+    while cur_start in by_start:
+        e, fp = by_start[cur_start]
+        chain.append((cur_start, e, fp))
+        cur_start = e + 1
+
+    if not chain:
+        return None
+
+    max_end = chain[-1][1]
+    candidate = f'{save_path_prefix}_{start_idx_plus_1}_{max_end}.{save_path_suffix}'
+    return candidate if os.path.exists(candidate) else candidate  # 返回目标路径（存在或应当存在）
+
+def generate_finetune_data(user_inters, item_titles, args):
+    start_idx_plus_1 = args.cot_start_idx + 1
+    cot_path = _locate_combined_file(args.cot_save_path_prefix, args.cot_save_path_suffix, start_idx_plus_1)
+    if (cot_path is None) or (not os.path.exists(cot_path)):
+        raise FileNotFoundError(
+            "未找到合并后的 CoT 文件。请先运行 --combine（或确认合并文件已生成）：\n"
+            f"  期望路径：{args.cot_save_path_prefix}_{start_idx_plus_1}_END.{args.cot_save_path_suffix}"
+        )
+
+    df = pd.read_csv(cot_path)
+    finetune_jsons = []
+
+    for _, row in df.iterrows():
+        user_id, item_id = int(row['user_id']), int(row['item_id'])
+        review_text = row['review']
+        cot, answer = row['cot'], row['answer']
+
+        if item_id not in item_titles or user_id not in user_inters:
+            continue
+
+        item_title = item_titles[item_id]['title']
+        user_inter = user_inters[user_id]
+
+        try:
+            cut_pos = user_inter.index(item_id)
+        except ValueError:
+            continue
+
+        user_hists = user_inter[:cut_pos]
+        hist_items = [item_titles[cur_item_id]['title'] for cur_item_id in user_hists if cur_item_id in item_titles]
+
+        input_text = f'item title: {item_title}\nreview: {review_text}\nhistorical interactions: {hist_items}'
+        output_text = f'chain of thought: {cot}\nanswer: {answer}'
+
+        finetune_jsons.append({
+            'instruction': random.choice(finetune_en_template['instruction']),
+            'input': input_text,
+            'output': output_text,
+            'system': random.choice(finetune_en_template['system'])
+        })
+
+    print(f'cot finetune data len: {len(finetune_jsons)}')
+    random.shuffle(finetune_jsons)
+    save_path = args.cot_finetune_data_save_path
+    with open(save_path, 'w') as f:
+        json.dump(finetune_jsons, f, indent=4)
+    print(f'{len(finetune_jsons)} cot records have saved to {save_path}')
+
+# ===================== 入口 =====================
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    # 数据读取
+    parser.add_argument('--get', action='store_true', default=False)
+    parser.add_argument('--review_path', type=str, default='data/review.csv')        # 评论内容文件路径
+    parser.add_argument('--meta_item_path', type=str, default='data/meta_item.csv')  # 物品元数据文件路径 -> 目的：读取物品标题
+    parser.add_argument('--history_path', type=str, default='data/history.csv')      # 用户-物品历史交互数据文件路径
+
+    # 范围控制（按ID升序，取前百分比）
+    parser.add_argument('--user_top_pct', type=float, default=100.0,
+                        help='仅保留用户ID升序前X%%，默认100表示不过滤')
+    parser.add_argument('--item_top_pct', type=float, default=100.0,
+                        help='仅保留物品ID升序前Y%%，默认100表示不过滤')
+
+    # 思维链获取
+    parser.add_argument('--api_type', type=str, default='local', choices=['local', 'qwen', 'deepseek'])
+    # 思维链保存命名
+    parser.add_argument('--cot_save_path_prefix', type=str, default='output/cot')    # 分片文件前缀
+    parser.add_argument('--cot_save_path_suffix', type=str, default='csv')           # 后缀
+    parser.add_argument('--cot_start_idx', type=int, default=0)                      # 起始下标
+    parser.add_argument('--save_step', type=int, default=25)                         # 分片步长
+
+    # 思维链数据汇总（合并）
+    parser.add_argument('--combine', action='store_true', default=False)
+
+    # 微调数据生成
+    parser.add_argument('--generate_finetune_data', action='store_true', default=False)
+    parser.add_argument('--cot_finetune_data_save_path', type=str, default='output/cot.json')
+
+    # 仅统计
+    parser.add_argument('--stat', action='store_true', default=False,
+                        help='仅统计符合条件的样本数量与原因分布；若未指定其它动作则统计后退出')
+
+    args = parser.parse_args()
+
+    # 读取数据
+    item_titles = read_item_title(args.meta_item_path)
+    review_arr = read_review_info(args.review_path)
+    user_inters = read_user_inters(args.history_path)
+
+    # 范围计算与过滤
+    kept_user_ids, kept_item_ids, total_users, total_items, keep_users, keep_items = compute_top_id_sets(
+        user_inters=user_inters,
+        item_titles=item_titles,
+        user_top_pct=args.user_top_pct,
+        item_top_pct=args.item_top_pct
+    )
+    review_arr = filter_reviews_by_range(review_arr, kept_user_ids, kept_item_ids)
+
+    # 统计（可与其它动作并存；若仅stat则退出）
+    if args.stat:
+        stats = stat_eligible_counts(review_arr, user_inters, item_titles)
+        print("[STAT] After pct-filter:")
+        print(f"  reviews_total_after_filter = {stats['total_after_filter']}")
+        print(f"  eligible_for_cot          = {stats['eligible']}")
+        print(f"  eligible_unique_users     = {stats['eligible_unique_users']}")
+        print(f"  eligible_unique_items     = {stats['eligible_unique_items']}")
+        print("[STAT] Exclusion breakdown:")
+        print(f"  miss_user            = {stats['miss_user']}")
+        print(f"  miss_item            = {stats['miss_item']}")
+        print(f"  not_in_user_history  = {stats['not_in_user_history']}")
+        print("[STAT] Range summary:")
+        print(f"  users_kept / total = {keep_users} / {total_users}")
+        print(f"  items_kept / total = {keep_items} / {total_items}")
+        if not (args.get or args.combine or args.generate_finetune_data):
+            raise SystemExit(0)
+
+    # 分片获取（直到末尾）
+    if args.get:
+        get_and_save_cot(user_inters, item_titles, review_arr, args)
+
+    # 合并（连续链条）
+    if args.combine:
+        combine_cot_file(args)
+
+    # 生成微调数据（基于合并成果）
+    if args.generate_finetune_data:
+        generate_finetune_data(user_inters, item_titles, args)
