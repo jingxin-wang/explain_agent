@@ -3,7 +3,17 @@
 python main_no-finetune.py \
   --user_top_pct 1 --item_top_pct 1 \
   --num_generations 5 \
-  --output_dir "outputs/item-fature/1+1"
+  --output_dir "outputs/none/1+1"
+
+python main_item-feature.py \
+  --user_top_pct 1 --item_top_pct 1 \
+  --num_generations 5 \
+  --output_dir "outputs/item-feature/1+1"
+
+python main_user-cot.py \
+  --user_top_pct 1 --item_top_pct 1 \
+  --num_generations 5 \
+  --output_dir "outputs/user-cot/1+1"
 
 ### evaluation new
 
