@@ -1,5 +1,6 @@
 import argparse
 import glob
+import math
 import os
 
 import pandas as pd
@@ -22,223 +23,149 @@ Answer me in English."""
 }
 
 
-# -------------------------
-# 解析传入的 sample_sizes
-# -------------------------
-def parse_sample_sizes(sample_sizes_str):
-    if not sample_sizes_str:
-        return None
-    s = sample_sizes_str.strip()
-    if s.startswith("[") and s.endswith("]"):
-        s = s[1:-1]
-    s = s.replace(" ", "")
-    if not s:
-        return None
-    sizes = sorted({int(x) for x in s.split(",") if x})
-    return sizes
+def top_ids_by_pct(all_ids, pct):
+    """按升序选前 pct% 的 ID，返回 set。"""
+    all_sorted = sorted(all_ids)
+    n = len(all_sorted)
+    if pct >= 100:
+        keep_n = n
+    else:
+        keep_n = math.ceil(n * max(0.0, pct) / 100.0)
+    kept = set(all_sorted[:keep_n])
+    print(f"[Top Filter] total={n}, keep_pct={pct}%, keep_count={keep_n}, "
+          f"max_kept={(max(kept) if kept else None)}")
+    return kept
 
 
-# ====================================================
-#                     主逻辑
-# ====================================================
 def get_explain(args):
-    # ----------------------------
-    # 创建 outputs/ 目录
-    # ----------------------------
+    # 目录 & 输出配置
     output_dir = "outputs"
     os.makedirs(output_dir, exist_ok=True)
-
-    sample_sizes = parse_sample_sizes(args.sample_sizes)
-    if sample_sizes:
-        print(f"Sample sizes to generate: {sample_sizes}")
-        max_samples = max(sample_sizes)
-    else:
-        max_samples = None
-
-    # 基础文件
-    meta_item_file = 'data/meta_item.csv'
-    history_file = 'data/history.csv'
-    recommendation_file = 'data/amazon_industrial_and_scientific_top10.txt'
-
     final_output_file = os.path.join(output_dir, "recommend_explain.csv")
     output_file_prefix = os.path.join(output_dir, "recommend_explain")
-    output_file_extension = '.csv'
+    output_file_extension = ".csv"
     batch_size = args.batch_size
 
-    # ----------------------------
-    # 模式：仅合并
-    # ----------------------------
+    # 仅合并模式
     if args.combine:
         pattern = f"{output_dir}/recommend_explain*{output_file_extension}"
         temp_files = sorted(glob.glob(pattern))
         if not temp_files:
             print("No recommend explain files were found to combine.")
             return
-
-        combined_df = pd.concat(
-            [pd.read_csv(f) for f in temp_files],
-            ignore_index=True
-        )
+        combined_df = pd.concat([pd.read_csv(f) for f in temp_files], ignore_index=True)
         combined_df.to_csv(final_output_file, index=False)
         print(f"Combined {len(temp_files)} files into {final_output_file}")
-
         for f in temp_files:
             os.remove(f)
         print("Temporary files deleted.")
         return
 
-    # ----------------------------
+    # 基础文件
+    meta_item_file = "data/meta_item.csv"
+    history_file = "data/history.csv"
+    # 形如：
+    # 1\t391 191 1445 1443 107 3684 852 1924 1674 1483
+    # 2\t347 2214 784 1224 3868 687 688 3915 3892 1179
+    recommendation_file = "data/amazon_industrial_and_scientific_top10.txt"
+
     # 读取数据
-    # ----------------------------
     meta_item_df = pd.read_csv(meta_item_file)
-    meta_items = meta_item_df.set_index('item_id')[["title"]].to_dict('index')
+    meta_items = meta_item_df.set_index("item_id")[["title"]].to_dict("index")
+    all_item_ids = set(meta_items.keys())
 
     user_hist = {}
-    with open(history_file, 'r') as f:
-        next(f)
+    with open(history_file, "r") as f:
+        next(f)  # 跳过表头
         for line in f:
-            user_id, items = line.split()
-            items = [int(x) for x in items.split(',')]
-            user_hist[int(user_id)] = items
+            user_id_str, items_str = line.split()
+            items = [int(x) for x in items_str.split(",") if x]
+            user_hist[int(user_id_str)] = items
+    all_user_ids = set(user_hist.keys())
 
     user_recommend_items = {}
-    with open(recommendation_file, 'r') as f:
+    with open(recommendation_file, "r") as f:
         for line in f:
-            user_id, items = line.split('\t')
-            items = [int(x) for x in items.split(' ')]
-            user_recommend_items[int(user_id)] = items
+            user_id_str, items_str = line.split("\t")
+            items = [int(x) for x in items_str.split(" ") if x]
+            user_recommend_items[int(user_id_str)] = items
 
-    # ====================================================
-    #       sample_sizes 模式（生成 10/20/50/100）
-    # ====================================================
-    if sample_sizes:
-        rows = []
-        total_users = len(user_hist)
-        loop_total = min(max_samples, total_users)
+    # Top 过滤
+    print("[Top Filter] users:", end=" ")
+    kept_user_ids = top_ids_by_pct(all_user_ids, args.user_top_pct)
+    print("[Top Filter] items:", end=" ")
+    kept_item_ids = top_ids_by_pct(all_item_ids, args.item_top_pct)
 
-        print(f"Will generate explanations for first {loop_total} users.")
-
-        for idx, (user_id, items) in enumerate(
-                tqdm(user_hist.items(), total=loop_total)):
-
-            if idx >= loop_total:
-                break
-
-            user_hist_no_last = items[:-1]
-            last_item_id = items[-1]
-
-            user_hist_no_last_titles = [
-                meta_items[x]['title'] for x in user_hist_no_last if x in meta_items
-            ]
-
-            if last_item_id in user_recommend_items.get(user_id, []):
-                recommend_item = last_item_id
-                have_review = True
-            else:
-                rec_list = user_recommend_items.get(user_id, [])
-                if not rec_list:
-                    continue
-                recommend_item = rec_list[0]
-                have_review = False
-
-            if recommend_item not in meta_items:
-                continue
-
-            recommend_item_title = meta_items[recommend_item]['title']
-
-            prompt = en_template["explain"].format(
-                item_title=recommend_item_title,
-                history=str(user_hist_no_last_titles),
-            )
-
-            explain = call_llm_no_image(prompt)
-
-            print("user_id:", user_id)
-            print("item_id:", recommend_item)
-            print("explain:", explain)
-            print("--------------------------------")
-
-            rows.append({
-                "user_id": user_id,
-                "item_id": recommend_item,
-                "have_review": have_review,
-                "explain": explain
-            })
-
-        full_df = pd.DataFrame(rows)
-        full_df.to_csv(final_output_file, index=False)
-        print(f"Saved {len(full_df)} explanations to {final_output_file}")
-
-        # 输出 10/20/50/100 文件
-        for n in sample_sizes:
-            if n > len(full_df):
-                print(f"Warning: sample size {n} > generated {len(full_df)}, skip.")
-                continue
-            sub_df = full_df.head(n)
-            file_path = f"{output_file_prefix}_{n}{output_file_extension}"
-            sub_df.to_csv(file_path, index=False)
-            print(f"Saved first {n} explanations to {file_path}")
-
-        return
-
-    # ====================================================
-    #     原始模式：分 batch 生成
-    # ====================================================
+    # 生成解释：对每位“Top 用户”，对其推荐列表中的全部（最多 10 个）候选逐条生成
     explain_df = pd.DataFrame(columns=["user_id", "item_id", "have_review", "explain"])
     file_counter = 1
+    processed = 0
 
-    for idx, (user_id, items) in enumerate(tqdm(user_hist.items(), total=len(user_hist))):
-        user_hist_no_last = items[:-1]
-        last_item_id = items[-1]
+    # 为更稳定的遍历顺序，对 kept_user_ids 升序
+    kept_users_sorted = sorted(kept_user_ids)
 
-        user_hist_no_last_titles = [
-            meta_items[x]['title'] for x in user_hist_no_last if x in meta_items
-        ]
-
-        if last_item_id in user_recommend_items.get(user_id, []):
-            recommend_item = last_item_id
-            have_review = True
-        else:
-            rec_list = user_recommend_items.get(user_id, [])
-            if not rec_list:
-                continue
-            recommend_item = rec_list[0]
-            have_review = False
-
-        if recommend_item not in meta_items:
+    pbar = tqdm(kept_users_sorted, total=len(kept_users_sorted))
+    for user_id in pbar:
+        items = user_hist.get(user_id, [])
+        if not items:
             continue
 
-        recommend_item_title = meta_items[recommend_item]['title']
+        # 历史：去掉最后一次交互
+        user_hist_no_last = items[:-1]
+        last_item_id = items[-1] if items else None
 
-        prompt = en_template["explain"].format(
-            item_title=recommend_item_title,
-            history=str(user_hist_no_last_titles),
-        )
-
-        explain = call_llm_no_image(prompt)
-
-        explain_df.loc[len(explain_df)] = [
-            user_id, recommend_item, have_review, explain
+        # 历史标题（仅保留存在于 meta 且在 Top 物品集合中的）
+        user_hist_no_last_titles = [
+            meta_items[x]["title"]
+            for x in user_hist_no_last
+            if (x in meta_items) and (x in kept_item_ids)
         ]
 
-        if (idx + 1) % batch_size == 0:
-            file_path = f"{output_file_prefix}{file_counter}{output_file_extension}"
-            explain_df.to_csv(file_path, index=False)
-            print(f"Saved {len(explain_df)} explanations to {file_path}")
-            explain_df = pd.DataFrame(columns=["user_id", "item_id", "have_review", "explain"])
-            file_counter += 1
+        # 推荐列表（最多 10 个），仅保留 Top 物品集合中的，并要求存在元数据
+        rec_list = user_recommend_items.get(user_id, [])[:10]
+        candidates = [it for it in rec_list if (it in kept_item_ids and it in meta_items)]
+        if not candidates:
+            continue
 
+        # 逐条候选生成解释
+        for item_id in candidates:
+            item_title = meta_items[item_id]["title"]
+            prompt = en_template["explain"].format(
+                item_title=item_title,
+                history=str(user_hist_no_last_titles)
+            )
+            explain = call_llm_no_image(prompt)
+
+            have_review = (last_item_id is not None) and (item_id == last_item_id)
+            explain_df.loc[len(explain_df)] = [user_id, item_id, have_review, explain]
+            processed += 1
+
+            # 分批落盘
+            if (processed % batch_size) == 0:
+                file_path = f"{output_file_prefix}{file_counter}{output_file_extension}"
+                explain_df.to_csv(file_path, index=False)
+                print(f"Saved {len(explain_df)} explanations to {file_path}")
+                explain_df = pd.DataFrame(columns=["user_id", "item_id", "have_review", "explain"])
+                file_counter += 1
+
+    # 收尾写盘
     if not explain_df.empty:
         file_path = f"{output_file_prefix}{file_counter}{output_file_extension}"
         explain_df.to_csv(file_path, index=False)
         print(f"Saved remaining {len(explain_df)} explanations to {file_path}")
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument('--batch_size', type=int, default=200)
-    parser.add_argument('--combine', action='store_true', default=False)
-    parser.add_argument('--sample_sizes', type=str, default=None,
-                        help="例如 '10,20,50,100' 或 '[10,20,50,100]'")
+    # Top 过滤（按升序 ID 取前 X%）
+    parser.add_argument("--user_top_pct", type=float, default=100.0,
+                        help="仅保留用户 ID 升序前 X%% 的用户（默认 100 表示不过滤）")
+    parser.add_argument("--item_top_pct", type=float, default=100.0,
+                        help="仅保留物品 ID 升序前 X%% 的物品（默认 100 表示不过滤）")
+
+    # 生成与合并
+    parser.add_argument("--batch_size", type=int, default=200)
+    parser.add_argument("--combine", action="store_true", default=False)
+
     args = parser.parse_args()
     get_explain(args)
