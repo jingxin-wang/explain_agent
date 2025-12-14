@@ -138,7 +138,7 @@ def get_explain(args):
                     history=history_str,
                 )
 
-                explain = call_llm_no_image(prompt)
+                explain = call_llm_no_image(prompt, 6010)
                 llm_calls_this_gen += 1
 
                 have_review = (last_item_id is not None) and (item_id == last_item_id)

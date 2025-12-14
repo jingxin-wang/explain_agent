@@ -128,7 +128,7 @@ def call_llm_score(
             explanation=str(explanation).strip()
         )
 
-    resp = call_llm_no_image(prompt)
+    resp = call_llm_no_image(prompt, 6009)
     text = str(resp).strip()
 
     try:

@@ -186,7 +186,7 @@ def get_explain(args):
                     history=history_str,
                 )
 
-                explain_raw = call_llm_no_image(prompt)
+                explain_raw = call_llm_no_image(prompt, 6012)
                 llm_calls_this_gen += 1
 
                 answer_text = extract_answer(explain_raw)

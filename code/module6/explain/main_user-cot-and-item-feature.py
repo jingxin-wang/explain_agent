@@ -193,7 +193,7 @@ def get_explain(args):
                 history=str(user_hist_no_last_titles),
             )
 
-            explain_raw = call_llm_no_image(prompt)
+            explain_raw = call_llm_no_image(prompt, 6013)
             answer_text = extract_answer(explain_raw)
 
             print("user_id:", user_id)
@@ -260,7 +260,7 @@ def get_explain(args):
             history=str(user_hist_no_last_titles),
         )
 
-        explain_raw = call_llm_no_image(prompt)
+        explain_raw = call_llm_no_image(prompt, 6013)
         answer_text = extract_answer(explain_raw)
 
         explain_df.loc[len(explain_df)] = [

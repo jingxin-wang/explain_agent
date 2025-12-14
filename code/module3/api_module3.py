@@ -7,7 +7,7 @@ reasoning_server_ip = '127.0.0.1' # 待定
 
 base_port = 6006
 vision_port = 6007
-reasoning_port = 6006
+reasoning_port = 6008
 
 api_type_dict = {
     'local': {
