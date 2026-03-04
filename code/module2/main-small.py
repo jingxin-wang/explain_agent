@@ -1,7 +1,7 @@
 import argparse
 import pandas as pd
 from tqdm import tqdm
-from cot import extract_cot
+from cot import extract_cot, judge_review_with_base_llm, extract_cot_from_reasoning
 import os
 import shutil
 import random
@@ -9,6 +9,7 @@ import json
 import math
 import glob
 import re
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 finetune_cn_template = {
     "instruction": [
@@ -120,7 +121,8 @@ def stat_eligible_counts(review_arr, user_inters, item_titles):
     ok_item_ids = set()
 
     for user_id, item_id, _ in review_arr:
-        user_id = int(user_id); item_id = int(item_id)
+        user_id = int(user_id)
+        item_id = int(item_id)
 
         if user_id not in user_inters:
             miss_user += 1
@@ -148,20 +150,231 @@ def stat_eligible_counts(review_arr, user_inters, item_titles):
         "eligible_unique_items": len(ok_item_ids),
     }
 
-# ===================== 分片获取（去除 cot_num：跑到末尾） =====================
+# ===================== 两阶段流水（阶段1：good_review） =====================
+
+def _build_reasoning_context(user_id, item_id, review_text, user_inters, item_titles):
+    user_id = int(user_id)
+    item_id = int(item_id)
+
+    if item_id not in item_titles or user_id not in user_inters:
+        return None
+
+    item_title = item_titles[item_id]['title']
+    user_inter = user_inters[user_id]
+
+    try:
+        cut_pos = user_inter.index(item_id)
+    except ValueError:
+        return None
+
+    user_hists = user_inter[:cut_pos]
+    hist_items = [item_titles[cur_item_id]['title'] for cur_item_id in user_hists if cur_item_id in item_titles]
+    return {
+        "user_id": user_id,
+        "item_id": item_id,
+        "review": review_text,
+        "item_title": item_title,
+        "hist_items": hist_items,
+    }
+
+
+def get_and_save_good_review(user_inters, item_titles, review_arr, args):
+    """
+    阶段1：仅调用 base API 判断评论质量。
+    输出字段：sample_idx, user_id, item_id, review, is_eligible, is_good_review
+    """
+    start_idx = getattr(args, 'cot_start_idx')
+    end_idx = len(review_arr)
+    save_step = args.good_review_save_step
+
+    if start_idx >= end_idx:
+        print(f"[Warning] 有效样本数为 {len(review_arr)}，start_idx={start_idx} 已超出可用范围，跳过 good_review。")
+        return
+
+    total_to_run = end_idx - start_idx
+    total_chunks = math.ceil(total_to_run / save_step)
+    print(f"[GOOD] run plan: total_samples={total_to_run}, save_step={save_step}, total_chunks={total_chunks}, range=[{start_idx+1},{end_idx}]")
+
+    for current_start_idx in range(start_idx, end_idx, save_step):
+        current_end_idx = min(current_start_idx + save_step, end_idx)
+        rows = []
+
+        samples = []
+        for offset, (user_id, item_id, review_text) in enumerate(review_arr[current_start_idx:current_end_idx]):
+            sample_idx = current_start_idx + offset
+            ctx = _build_reasoning_context(user_id, item_id, review_text, user_inters, item_titles)
+            if ctx is None:
+                rows.append({
+                    'sample_idx': sample_idx,
+                    'user_id': int(user_id),
+                    'item_id': int(item_id),
+                    'review': review_text,
+                    'is_eligible': False,
+                    'is_good_review': False,
+                })
+                continue
+            samples.append((sample_idx, ctx['user_id'], ctx['item_id'], ctx['review']))
+
+        if args.num_workers > 1 and len(samples) > 1:
+            with ThreadPoolExecutor(max_workers=args.num_workers) as executor:
+                future_map = {
+                    executor.submit(judge_review_with_base_llm, review_text, args.api_type): (sample_idx, user_id, item_id, review_text)
+                    for sample_idx, user_id, item_id, review_text in samples
+                }
+                for future in tqdm(as_completed(future_map), total=len(future_map), desc=f"[GOOD] {current_start_idx+1}-{current_end_idx}"):
+                    sample_idx, user_id, item_id, review_text = future_map[future]
+                    try:
+                        is_eligible, is_good_review = future.result()
+                    except Exception as exc:
+                        print(f"[GOOD][WARN] sample_idx={sample_idx} failed: {exc}")
+                        is_eligible, is_good_review = True, False
+                    rows.append({
+                        'sample_idx': sample_idx,
+                        'user_id': user_id,
+                        'item_id': item_id,
+                        'review': review_text,
+                        'is_eligible': bool(is_eligible),
+                        'is_good_review': bool(is_good_review),
+                    })
+        else:
+            for sample_idx, user_id, item_id, review_text in tqdm(samples, desc=f"[GOOD] {current_start_idx+1}-{current_end_idx}"):
+                is_eligible, is_good_review = judge_review_with_base_llm(review_text, args.api_type)
+                rows.append({
+                    'sample_idx': sample_idx,
+                    'user_id': user_id,
+                    'item_id': item_id,
+                    'review': review_text,
+                    'is_eligible': bool(is_eligible),
+                    'is_good_review': bool(is_good_review),
+                })
+
+        good_df = pd.DataFrame(rows, columns=['sample_idx', 'user_id', 'item_id', 'review', 'is_eligible', 'is_good_review'])
+        if not good_df.empty:
+            good_df = good_df.sort_values(by='sample_idx').reset_index(drop=True)
+            good_df['review'] = good_df['review'].astype(str).str.replace('\n', r'\n')
+
+        save_path = f'{args.good_review_save_path_prefix}_{current_start_idx+1}_{current_end_idx}.{args.good_review_save_path_suffix}'
+        os.makedirs(os.path.dirname(save_path), exist_ok=True)
+        good_df.to_csv(save_path, index=False)
+        print(f'[GOOD] saved: {save_path} | rows={len(good_df)}')
+
+# ===================== 两阶段流水（阶段2：cot） =====================
+
+def _is_true_like(value):
+    if isinstance(value, bool):
+        return value
+    if pd.isna(value):
+        return False
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str):
+        return value.strip().lower() in {'1', 'true', 'yes', 'y'}
+    return False
+
+
+def get_and_save_cot_from_good_review(user_inters, item_titles, args):
+    """
+    阶段2：读取阶段1结果，仅对 good_review==True 的样本调用 reasoning API。
+    """
+    start_idx_plus_1 = args.cot_start_idx + 1
+    good_chunks = _discover_chunks(args.good_review_save_path_prefix, args.good_review_save_path_suffix)
+    by_start = {s: (e, fp) for s, e, fp in good_chunks}
+
+    chain = []
+    cur_start = start_idx_plus_1
+    while cur_start in by_start:
+        e, fp = by_start[cur_start]
+        chain.append((cur_start, e, fp))
+        cur_start = e + 1
+
+    print(f"[COT] discovered good_review chunks total={len(good_chunks)}; chained from start={start_idx_plus_1}: {len(chain)}")
+    if not chain:
+        raise FileNotFoundError(
+            f"未找到以 start={start_idx_plus_1} 开头的连续 good_review 分片。"
+            f"请先运行 --get_good_review 生成 {args.good_review_save_path_prefix}_{start_idx_plus_1}_XXXX.{args.good_review_save_path_suffix}"
+        )
+
+    total_good_input_rows = 0
+    for _, _, fp in chain:
+        tmp_df = pd.read_csv(fp, usecols=['is_eligible', 'is_good_review'])
+        elig = tmp_df['is_eligible'].apply(_is_true_like)
+        good = tmp_df['is_good_review'].apply(_is_true_like)
+        total_good_input_rows += int((elig & good).sum())
+    print(f"[COT] run plan: chunks={len(chain)}, expected_good_rows={total_good_input_rows}")
+
+    for s, e, fp in chain:
+        good_df = pd.read_csv(fp)
+        chunk_samples = []
+
+        for _, row in good_df.iterrows():
+            if not (_is_true_like(row.get('is_eligible', False)) and _is_true_like(row.get('is_good_review', False))):
+                continue
+            ctx = _build_reasoning_context(row['user_id'], row['item_id'], row['review'], user_inters, item_titles)
+            if ctx is None:
+                continue
+            chunk_samples.append((ctx['user_id'], ctx['item_id'], ctx['review'], ctx['item_title'], ctx['hist_items']))
+
+        cot_rows = []
+        if args.num_workers > 1 and len(chunk_samples) > 1:
+            with ThreadPoolExecutor(max_workers=args.num_workers) as executor:
+                future_map = {
+                    executor.submit(extract_cot_from_reasoning, item_title, hist_items, review_text, args.api_type):
+                        (user_id, item_id, review_text)
+                    for user_id, item_id, review_text, item_title, hist_items in chunk_samples
+                }
+                for future in tqdm(as_completed(future_map), total=len(future_map), desc=f"[COT] {s}-{e}"):
+                    user_id, item_id, review_text = future_map[future]
+                    try:
+                        cot, answer = future.result()
+                    except Exception as exc:
+                        print(f"[COT][WARN] user_id={user_id}, item_id={item_id} failed: {exc}")
+                        cot, answer = "", ""
+                    cot_rows.append({
+                        'user_id': user_id,
+                        'item_id': item_id,
+                        'review': review_text,
+                        'cot': cot,
+                        'answer': answer,
+                    })
+        else:
+            for user_id, item_id, review_text, item_title, hist_items in tqdm(chunk_samples, desc=f"[COT] {s}-{e}"):
+                cot, answer = extract_cot_from_reasoning(item_title, hist_items, review_text, args.api_type)
+                cot_rows.append({
+                    'user_id': user_id,
+                    'item_id': item_id,
+                    'review': review_text,
+                    'cot': cot,
+                    'answer': answer,
+                })
+
+        cot_df = pd.DataFrame(cot_rows, columns=['user_id', 'item_id', 'review', 'cot', 'answer'])
+        if not cot_df.empty:
+            cot_df['review'] = cot_df['review'].astype(str).str.replace('\n', r'\n')
+            cot_df['cot'] = cot_df['cot'].astype(str).str.replace('\n', r'\n')
+            cot_df['answer'] = cot_df['answer'].astype(str).str.replace('\n', r'\n')
+
+        save_path = f'{args.cot_save_path_prefix}_{s}_{e}.{args.cot_save_path_suffix}'
+        os.makedirs(os.path.dirname(save_path), exist_ok=True)
+        cot_df.to_csv(save_path, index=False)
+        print(f'[COT] saved: {save_path} | rows={len(cot_df)} | good_input_rows={len(chunk_samples)}')
+
+# ===================== 兼容旧流程：单阶段立即跑完 =====================
 
 def get_and_save_cot(user_inters, item_titles, review_arr, args):
     """
-    不再依赖 cot_num。
-    从 cot_start_idx 一直处理到过滤后 review_arr 末尾，按 save_step 产出多个 {prefix}_{start}_{end}.{suffix}。
+    兼容旧逻辑：每个样本内先base再reasoning。仍建议用两阶段模式避免同时启动两个模型。
     """
     start_idx = getattr(args, 'cot_start_idx')
-    end_idx = len(review_arr)  # 直接到尾
+    end_idx = len(review_arr)
 
     save_step = args.save_step
     if start_idx >= end_idx:
         print(f"[Warning] 有效样本数为 {len(review_arr)}，start_idx={start_idx} 已超出可用范围，跳过 get。")
         return
+
+    total_to_run = end_idx - start_idx
+    total_chunks = math.ceil(total_to_run / save_step)
+    print(f"[GET] run plan: total_samples={total_to_run}, save_step={save_step}, total_chunks={total_chunks}, range=[{start_idx+1},{end_idx}]")
 
     for current_start_idx in range(start_idx, end_idx, save_step):
         current_end_idx = min(current_start_idx + save_step, end_idx)
@@ -171,14 +384,12 @@ def get_and_save_cot(user_inters, item_titles, review_arr, args):
             user_id = int(user_id)
             item_id = int(item_id)
 
-            # 物品标题缺失/用户历史缺失跳过
             if item_id not in item_titles or user_id not in user_inters:
                 continue
 
             item_title = item_titles[item_id]['title']
             user_inter = user_inters[user_id]
 
-            # 若该 item_id 不在该用户历史中，无法切分历史，直接跳过
             try:
                 cut_pos = user_inter.index(item_id)
             except ValueError:
@@ -290,7 +501,7 @@ def _locate_combined_file(save_path_prefix, save_path_suffix, start_idx_plus_1):
 
     max_end = chain[-1][1]
     candidate = f'{save_path_prefix}_{start_idx_plus_1}_{max_end}.{save_path_suffix}'
-    return candidate if os.path.exists(candidate) else candidate  # 返回目标路径（存在或应当存在）
+    return candidate if os.path.exists(candidate) else candidate
 
 def generate_finetune_data(user_inters, item_titles, args):
     start_idx_plus_1 = args.cot_start_idx + 1
@@ -345,10 +556,16 @@ def generate_finetune_data(user_inters, item_titles, args):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     # 数据读取
-    parser.add_argument('--get', action='store_true', default=False)
-    parser.add_argument('--review_path', type=str, default='data/review.csv')        # 评论内容文件路径
-    parser.add_argument('--meta_item_path', type=str, default='data/meta_item.csv')  # 物品元数据文件路径 -> 目的：读取物品标题
-    parser.add_argument('--history_path', type=str, default='data/history.csv')      # 用户-物品历史交互数据文件路径
+    parser.add_argument('--get', action='store_true', default=False,
+                        help='兼容旧流程：单次同时调base+reasoning（不推荐显存紧张场景）')
+    parser.add_argument('--get_good_review', action='store_true', default=False,
+                        help='阶段1：仅调用base API，判断是否good review并落盘')
+    parser.add_argument('--get_cot_from_good_review', action='store_true', default=False,
+                        help='阶段2：读取good_review中间结果，仅调用reasoning API生成cot')
+
+    parser.add_argument('--review_path', type=str, default='data/review.csv')
+    parser.add_argument('--meta_item_path', type=str, default='data/meta_item.csv')
+    parser.add_argument('--history_path', type=str, default='data/history.csv')
 
     # 范围控制（按ID升序，取前百分比）
     parser.add_argument('--user_top_pct', type=float, default=100.0,
@@ -356,15 +573,24 @@ if __name__ == '__main__':
     parser.add_argument('--item_top_pct', type=float, default=100.0,
                         help='仅保留物品ID升序前Y%%，默认100表示不过滤')
 
-    # 思维链获取
+    # API与并发
     parser.add_argument('--api_type', type=str, default='local', choices=['local', 'qwen', 'deepseek'])
-    # 思维链保存命名
-    parser.add_argument('--cot_save_path_prefix', type=str, default='output/cot')    # 分片文件前缀
-    parser.add_argument('--cot_save_path_suffix', type=str, default='csv')           # 后缀
-    parser.add_argument('--cot_start_idx', type=int, default=0)                      # 起始下标
-    parser.add_argument('--save_step', type=int, default=25)                         # 分片步长
+    parser.add_argument('--num_workers', type=int, default=1,
+                        help='同一阶段内并发请求数（单模型多请求），用于提升GPU利用率')
 
-    # 思维链数据汇总（合并）
+    # good_review 阶段落盘
+    parser.add_argument('--good_review_save_path_prefix', type=str, default='output/good_review')
+    parser.add_argument('--good_review_save_path_suffix', type=str, default='csv')
+    parser.add_argument('--good_review_save_step', type=int, default=1000,
+                        help='good_review 阶段分片步长（默认1000）')
+
+    # cot 阶段落盘
+    parser.add_argument('--cot_save_path_prefix', type=str, default='output/cot')
+    parser.add_argument('--cot_save_path_suffix', type=str, default='csv')
+    parser.add_argument('--cot_start_idx', type=int, default=0)
+    parser.add_argument('--save_step', type=int, default=25)
+
+    # 思维链数据汇总（基于cot分片）
     parser.add_argument('--combine', action='store_true', default=False)
 
     # 微调数据生成
@@ -376,6 +602,13 @@ if __name__ == '__main__':
                         help='仅统计符合条件的样本数量与原因分布；若未指定其它动作则统计后退出')
 
     args = parser.parse_args()
+
+    if args.num_workers < 1:
+        raise ValueError('--num_workers must be >= 1')
+    if args.good_review_save_step < 1:
+        raise ValueError('--good_review_save_step must be >= 1')
+    if args.save_step < 1:
+        raise ValueError('--save_step must be >= 1')
 
     # 读取数据
     item_titles = read_item_title(args.meta_item_path)
@@ -406,12 +639,20 @@ if __name__ == '__main__':
         print("[STAT] Range summary:")
         print(f"  users_kept / total = {keep_users} / {total_users}")
         print(f"  items_kept / total = {keep_items} / {total_items}")
-        if not (args.get or args.combine or args.generate_finetune_data):
+        if not (args.get or args.get_good_review or args.get_cot_from_good_review or args.combine or args.generate_finetune_data):
             raise SystemExit(0)
 
-    # 分片获取（直到末尾）
+    # 单阶段（旧）
     if args.get:
         get_and_save_cot(user_inters, item_titles, review_arr, args)
+
+    # 两阶段：第一阶段
+    if args.get_good_review:
+        get_and_save_good_review(user_inters, item_titles, review_arr, args)
+
+    # 两阶段：第二阶段
+    if args.get_cot_from_good_review:
+        get_and_save_cot_from_good_review(user_inters, item_titles, args)
 
     # 合并（连续链条）
     if args.combine:

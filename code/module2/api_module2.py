@@ -1,6 +1,7 @@
 from openai import OpenAI
 import random
 import re
+import os
 
 base_server_ip = '127.0.0.1'
 vision_server_ip = '127.0.0.1'
@@ -13,9 +14,11 @@ reasoning_port = 6008
 api_type_dict = {
     'local': {
         'model': {
-            'base': 'Qwen/Qwen2.5-7B-Instruct',
-            'vision': 'Qwen/Qwen2.5-VL-7B-Instruct',
-            'reasoning': 'deepseek-ai/DeepSeek-R1-Distill-Qwen-7B',
+            # Align with vLLM --served-model-name by default.
+            # Can still be overridden by environment variables.
+            'base': os.getenv('MODULE2_LOCAL_BASE_MODEL', 'module2-base'),
+            'vision': os.getenv('MODULE2_LOCAL_VISION_MODEL', 'module2-vision'),
+            'reasoning': os.getenv('MODULE2_LOCAL_REASONING_MODEL', 'module2-reasoning'),
         },
         'api_keys': ['.'] # 占位
     },
@@ -43,14 +46,23 @@ api_type_dict = {
     },
 }
 
+_base_model_logged = False
+_reasoning_model_logged = False
+
 def call_base_llm(api_type, prompt):
+    global _base_model_logged
     assert api_type in ['local', 'qwen', 'deepseek']
+    model_name = api_type_dict[api_type]['model']['base']
+    base_url = api_type_dict[api_type]['url'] if api_type != 'local' else f'http://{base_server_ip}:{base_port}/v1'
+    if not _base_model_logged:
+        print(f"[API] base_llm api_type={api_type}, base_url={base_url}, model={model_name}")
+        _base_model_logged = True
     client = OpenAI(
         api_key = random.choice(api_type_dict[api_type]['api_keys']),
-        base_url = api_type_dict[api_type]['url'] if api_type != 'local' else f'http://{base_server_ip}:{base_port}/v1',
+        base_url = base_url,
     )
     completion = client.chat.completions.create(
-        model = api_type_dict[api_type]['model']['base'],
+        model = model_name,
         messages = [
             {"role": "system", "content": "You are a helpful assistant"},
             {"role": "user", "content": [{"type": "text", "text": prompt}]},
@@ -78,13 +90,19 @@ def call_vision_llm(api_type, prompt, image_urls):
     return completion.choices[0].message.content
 
 def call_reasoning_llm(api_type, prompt):
+    global _reasoning_model_logged
     assert api_type in ['deepseek', 'local']
+    model_name = api_type_dict[api_type]['model']['reasoning']
+    base_url = api_type_dict[api_type]['url'] if api_type != 'local' else f'http://{reasoning_server_ip}:{reasoning_port}/v1'
+    if not _reasoning_model_logged:
+        print(f"[API] reasoning_llm api_type={api_type}, base_url={base_url}, model={model_name}")
+        _reasoning_model_logged = True
     client = OpenAI(
         api_key=random.choice(api_type_dict[api_type]['api_keys']),
-        base_url = api_type_dict[api_type]['url'] if api_type != 'local' else f'http://{reasoning_server_ip}:{reasoning_port}/v1',
+        base_url = base_url,
     )
     completion = client.chat.completions.create(
-        model = api_type_dict[api_type]['model']['reasoning'],
+        model = model_name,
         messages = [
             {"role": "system", "content": "You are a helpful assistant"},
             {"role": "user", "content": [{"type": "text", "text": prompt}]},
