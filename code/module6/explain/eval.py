@@ -3,14 +3,19 @@ import glob
 import json
 import os
 import sys
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
 from tqdm import tqdm
+import matplotlib.pyplot as plt
 
 from nltk.translate.bleu_score import sentence_bleu, SmoothingFunction
-from rouge_score import rouge_scorer
+try:
+    from rouge_score import rouge_scorer
+except Exception:
+    rouge_scorer = None
 
 from call_llm_local import call_llm_no_image
 
@@ -83,7 +88,7 @@ Do not add any extra text.
 # ===================== Traditional metrics =====================
 
 _smooth = SmoothingFunction().method1
-_rouge_scorer = rouge_scorer.RougeScorer(["rougeL"], use_stemmer=True)
+_rouge_scorer = rouge_scorer.RougeScorer(["rougeL"], use_stemmer=True) if rouge_scorer is not None else None
 
 
 def _tokenize(text: str) -> List[str]:
@@ -107,8 +112,29 @@ def compute_bleu_scores(ref: str, hyp: str) -> Dict[str, float]:
 
 
 def compute_rouge_l(ref: str, hyp: str) -> float:
-    scores = _rouge_scorer.score(ref, hyp)
-    return float(scores["rougeL"].fmeasure)
+    if _rouge_scorer is not None:
+        scores = _rouge_scorer.score(ref, hyp)
+        return float(scores["rougeL"].fmeasure)
+
+    # Fallback: token-level ROUGE-L F1 via LCS
+    r = _tokenize(ref)
+    h = _tokenize(hyp)
+    if not r or not h:
+        return 0.0
+
+    m, n = len(r), len(h)
+    dp = [[0] * (n + 1) for _ in range(m + 1)]
+    for i in range(1, m + 1):
+        ri = r[i - 1]
+        for j in range(1, n + 1):
+            if ri == h[j - 1]:
+                dp[i][j] = dp[i - 1][j - 1] + 1
+            else:
+                dp[i][j] = dp[i - 1][j] if dp[i - 1][j] >= dp[i][j - 1] else dp[i][j - 1]
+    lcs = dp[m][n]
+    p = lcs / n
+    q = lcs / m
+    return 0.0 if (p + q) == 0 else (2 * p * q) / (p + q)
 
 
 # ===================== LLM scoring =====================
@@ -117,6 +143,8 @@ def call_llm_score(
     explanation: str,
     review: Optional[str] = None,
     with_ref: bool = True,
+    llm_port: int = 6009,
+    llm_model_name: str = "review_summary_agent",
 ) -> Dict[str, float]:
     if with_ref and review is not None and str(review).strip():
         prompt = EVAL_PROMPT_WITH_REF.format(
@@ -128,7 +156,7 @@ def call_llm_score(
             explanation=str(explanation).strip()
         )
 
-    resp = call_llm_no_image(prompt, 6009)
+    resp = call_llm_no_image(prompt, llm_port, llm_model_name)
     text = str(resp).strip()
 
     try:
@@ -148,6 +176,24 @@ def call_llm_score(
         except Exception:
             continue
     return result
+
+
+def _llm_score_job(
+    idx: int,
+    explanation: str,
+    review: Optional[str],
+    with_ref: bool,
+    llm_port: int,
+    llm_model_name: str,
+) -> Tuple[int, bool, Dict[str, float]]:
+    scores = call_llm_score(
+        explanation=explanation,
+        review=review,
+        with_ref=with_ref,
+        llm_port=llm_port,
+        llm_model_name=llm_model_name,
+    )
+    return idx, with_ref, scores
 
 
 # ===================== BARTScore / BERTScore / BLEURT =====================
@@ -278,6 +324,56 @@ def _nanmean(series: pd.Series) -> float:
     return float(series.mean())
 
 
+def save_summary_plots(summary_df: pd.DataFrame, save_dir: str) -> None:
+    """Save simple metric plots from summary dataframe."""
+    if summary_df.empty:
+        return
+
+    core = summary_df[~summary_df["name"].isin(["Average", "Std"])].copy()
+    if core.empty:
+        return
+
+    metric_cols = [
+        "BLEU-1", "BLEU-2", "BLEU-3", "BLEU-4", "ROUGE-L",
+        "BERTScore-F1", "BartScore", "BLEURT", "Overall"
+    ]
+    metric_cols = [c for c in metric_cols if c in core.columns and core[c].notna().any()]
+    if not metric_cols:
+        return
+
+    os.makedirs(save_dir, exist_ok=True)
+
+    # Line chart: each run on x-axis, selected metrics on y-axis.
+    plt.figure(figsize=(12, 6))
+    x = np.arange(len(core))
+    for col in metric_cols:
+        plt.plot(x, core[col].astype(float).values, marker="o", label=col)
+    plt.xticks(x, core["name"].tolist(), rotation=30, ha="right")
+    plt.ylabel("Score")
+    plt.title("Evaluation Metrics by Run")
+    plt.grid(alpha=0.3)
+    plt.legend(loc="best", fontsize=8)
+    plt.tight_layout()
+    line_path = os.path.join(save_dir, "summary_line.png")
+    plt.savefig(line_path, dpi=200)
+    plt.close()
+    print(f"[INFO] Saved plot: {line_path}")
+
+    # Heatmap-like matrix plot for quick comparison.
+    mat = core[metric_cols].astype(float).values
+    plt.figure(figsize=(max(8, len(metric_cols) * 1.0), max(4, len(core) * 0.6)))
+    im = plt.imshow(mat, aspect="auto")
+    plt.colorbar(im, fraction=0.03, pad=0.03)
+    plt.xticks(np.arange(len(metric_cols)), metric_cols, rotation=30, ha="right")
+    plt.yticks(np.arange(len(core)), core["name"].tolist())
+    plt.title("Evaluation Metric Heatmap")
+    plt.tight_layout()
+    heatmap_path = os.path.join(save_dir, "summary_heatmap.png")
+    plt.savefig(heatmap_path, dpi=200)
+    plt.close()
+    print(f"[INFO] Saved plot: {heatmap_path}")
+
+
 # ===================== Core evaluation =====================
 
 SUMMARY_COLS = [
@@ -308,6 +404,9 @@ def evaluate_one_file(
     batch_size_bart: int = 32,
     batch_size_bert: int = 32,
     batch_size_bleurt: int = 64,
+    llm_port: int = 6009,
+    llm_model_name: str = "review_summary_agent",
+    num_workers: int = 1,
 ) -> Tuple[pd.DataFrame, Dict[str, float]]:
     print(f"\n========== Evaluating: {explain_file} ==========")
 
@@ -356,6 +455,8 @@ def evaluate_one_file(
     count_llm_with_ref = 0
     count_llm_no_ref = 0
 
+    llm_jobs: List[Tuple[int, str, Optional[str], bool]] = []
+
     for idx, row in tqdm(df.iterrows(), total=len(df)):
         expl = str(row["explain"])
         review = row["reviewText"]
@@ -371,28 +472,50 @@ def evaluate_one_file(
             df.at[idx, "rougeL"] = compute_rouge_l(str(review), expl)
 
             if use_llm_score:
-                llm_scores = call_llm_score(expl, str(review), with_ref=True)
-                count_llm_with_ref += 1
-                if "relevance" in llm_scores:
-                    df.at[idx, "llm_relevance"] = llm_scores["relevance"]
-                if "coherence" in llm_scores:
-                    df.at[idx, "llm_coherence"] = llm_scores["coherence"]
-                if "faithfulness" in llm_scores:
-                    df.at[idx, "llm_faithfulness"] = llm_scores["faithfulness"]
-                if "overall" in llm_scores:
-                    df.at[idx, "llm_overall"] = llm_scores["overall"]
+                llm_jobs.append((idx, expl, str(review), True))
         else:
             if use_llm_score:
-                llm_scores = call_llm_score(expl, None, with_ref=False)
-                count_llm_no_ref += 1
-                if "plausibility" in llm_scores:
-                    df.at[idx, "llm_plausibility"] = llm_scores["plausibility"]
-                if "coherence" in llm_scores:
-                    df.at[idx, "llm_coherence"] = llm_scores["coherence"]
-                if "helpfulness" in llm_scores:
-                    df.at[idx, "llm_helpfulness"] = llm_scores["helpfulness"]
-                if "overall" in llm_scores:
-                    df.at[idx, "llm_overall"] = llm_scores["overall"]
+                llm_jobs.append((idx, expl, None, False))
+
+    if use_llm_score and llm_jobs:
+        workers = max(1, int(num_workers))
+        print(
+            f"[INFO] LLM scoring jobs={len(llm_jobs)}, "
+            f"num_workers={workers}, model={llm_model_name}, port={llm_port}"
+        )
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            futures = [
+                executor.submit(
+                    _llm_score_job, idx, expl, rev, with_ref, llm_port, llm_model_name
+                )
+                for idx, expl, rev, with_ref in llm_jobs
+            ]
+            for fut in tqdm(as_completed(futures), total=len(futures), desc="LLM score"):
+                try:
+                    idx, with_ref, llm_scores = fut.result()
+                except Exception:
+                    continue
+
+                if with_ref:
+                    count_llm_with_ref += 1
+                    if "relevance" in llm_scores:
+                        df.at[idx, "llm_relevance"] = llm_scores["relevance"]
+                    if "coherence" in llm_scores:
+                        df.at[idx, "llm_coherence"] = llm_scores["coherence"]
+                    if "faithfulness" in llm_scores:
+                        df.at[idx, "llm_faithfulness"] = llm_scores["faithfulness"]
+                    if "overall" in llm_scores:
+                        df.at[idx, "llm_overall"] = llm_scores["overall"]
+                else:
+                    count_llm_no_ref += 1
+                    if "plausibility" in llm_scores:
+                        df.at[idx, "llm_plausibility"] = llm_scores["plausibility"]
+                    if "coherence" in llm_scores:
+                        df.at[idx, "llm_coherence"] = llm_scores["coherence"]
+                    if "helpfulness" in llm_scores:
+                        df.at[idx, "llm_helpfulness"] = llm_scores["helpfulness"]
+                    if "overall" in llm_scores:
+                        df.at[idx, "llm_overall"] = llm_scores["overall"]
 
     if len(idx_with_ref) > 0:
         refs = df.loc[idx_with_ref, "reviewText"].astype(str).tolist()
@@ -502,6 +625,9 @@ def main():
     parser.add_argument("--batch_size_bart", type=int, default=32)
     parser.add_argument("--batch_size_bert", type=int, default=32)
     parser.add_argument("--batch_size_bleurt", type=int, default=64)
+    parser.add_argument("--llm_port", type=int, default=6009)
+    parser.add_argument("--llm_model_name", type=str, default="review_summary_agent")
+    parser.add_argument("--num_workers", type=int, default=1)
 
     args = parser.parse_args()
     if args.use_llm:
@@ -551,6 +677,9 @@ def main():
             batch_size_bart=args.batch_size_bart,
             batch_size_bert=args.batch_size_bert,
             batch_size_bleurt=args.batch_size_bleurt,
+            llm_port=args.llm_port,
+            llm_model_name=args.llm_model_name,
+            num_workers=args.num_workers,
         )
 
         name = os.path.splitext(os.path.basename(f))[0]
@@ -590,6 +719,7 @@ def main():
 
     summary_df.to_csv(summary_path, index=False, encoding="utf-8", float_format="%.4f")
     print(f"\n[INFO] Saved summary CSV: {summary_path}")
+    # Plot generation is disabled by default; keep evaluation outputs CSV-only.
 
 
 if __name__ == "__main__":
