@@ -181,6 +181,7 @@ def prepare(inter_path, meta_path):
 
 # python prepare_data.py
 if __name__ == '__main__':
+  # 下载地址：https://cseweb.ucsd.edu/~jmcauley/datasets/amazon_v2/
   inter_path = 'datasets/Industrial_and_Scientific/Industrial_and_Scientific_5.json.gz'  # 10k左右量级
   meta_path = 'datasets/Industrial_and_Scientific/meta_Industrial_and_Scientific.json.gz'
   # inter_path = 'datasets/Video_Games_5.json.gz'  # 50k左右量级
