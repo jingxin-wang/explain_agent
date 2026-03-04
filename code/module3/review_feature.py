@@ -19,6 +19,11 @@ def str2bool_relevance(relevance_str):
             pass
     return None
 
+def _safe_image_urls(image_urls_raw):
+    if not isinstance(image_urls_raw, list):
+        return []
+    return [u for u in image_urls_raw if isinstance(u, str) and u.strip()]
+
 def get_item_review(review_df, item_id):
     item_review_df = review_df[review_df['item_id'] == item_id].copy()
     reviews = list()
@@ -26,7 +31,8 @@ def get_item_review(review_df, item_id):
         user_id = item_review['user_id']
         review_text = item_review['reviewText']
         if not pd.isna(item_review['image']):  # 评论中附带图片
-            reviews.append({'user_id': user_id, 'text': review_text, 'image': ast.literal_eval(item_review['image'])})
+            parsed = ast.literal_eval(item_review['image'])
+            reviews.append({'user_id': user_id, 'text': review_text, 'image': _safe_image_urls(parsed)})
         else:
             reviews.append({'user_id': user_id, 'text': review_text})
     return reviews
@@ -67,7 +73,9 @@ def extract_review_feature(review_df, item_id, item_title, api_type, image_max_n
         if is_item_relevance == None: continue # 若模型解析错误或者解析的不是bool变量则跳过这条评论
         if is_item_relevance:
             if 'image' in review:
-                image_urls = review['image']
+                image_urls = _safe_image_urls(review.get('image'))
+                if not image_urls:
+                    continue
                 # 判断 评论文本 与 附带图像 相关性
                 image_relevance_prompt = random.choice(en_prompt_template['image_relevance']).format(item_title=item_title, review=review_text)
                 is_image_relevance_str = call_vision_llm(api_type, image_relevance_prompt, image_urls[:image_max_num])  # 最好使用 qwen-vl 大参数模型 api 对于判断评论文本和图片相关性更好。最大支持 max_image_nums 张图片

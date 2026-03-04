@@ -10,11 +10,15 @@ import random
 import math
 import glob
 import re
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from attribute_feature import extract_attribute_feature
 from review_feature import extract_review_feature
 from image_feature import extract_image_feature
 from combine_item_feature import get_finetune_data
+from api_module3 import call_base_llm, call_vision_llm
+from review_feature import get_item_review, filter_review, str2bool_relevance
+from item_feature_prompt_template import en_prompt_template
 
 # ===================== 读取 =====================
 
@@ -91,6 +95,33 @@ def get_feature_with_llm_slice(items_slice, api_type, image_max_num, type, revie
         features[item_id] = feature
     return features
 
+def get_feature_with_llm_slice_parallel(items_slice, api_type, image_max_num, type, num_workers, review_df=None):
+    assert type in ['review', 'image'], f"LLM feature type must be in ['review', 'image'], got '{type}'."
+    if not items_slice:
+        return {}
+
+    def worker(x):
+        item_id, meta_item = x
+        item_title = meta_item['title']
+        if type == 'review':
+            feature = extract_review_feature(review_df, item_id, item_title, api_type, image_max_num)
+        else:
+            image_urls = meta_item['imageURL']
+            if image_urls != '':
+                image_urls = ast.literal_eval(image_urls)
+                feature = extract_image_feature(item_title, image_urls[:image_max_num], api_type)
+            else:
+                feature = ''
+        return item_id, feature
+
+    results = _run_in_workers(
+        inputs=items_slice,
+        worker_fn=worker,
+        num_workers=num_workers,
+        desc=f'get item {type} feature: {len(items_slice)} items'
+    )
+    return {item_id: feature for item_id, feature in results}
+
 def batch_save_feature(features, save_path_prefix, save_path_suffix, start_idx, end_idx, type):
     assert type in ['review', 'image'], f"Batch saved item feature type must be in ['review', 'image'], got '{type}'."
     try:
@@ -122,19 +153,21 @@ def get_and_save_feature_with_llm(top_items, args, type, review_df=None):
 
         items_slice = top_items[current_start_idx:current_end_idx]
         if type == 'review':
-            features = get_feature_with_llm_slice(
+            features = get_feature_with_llm_slice_parallel(
                 items_slice=items_slice,
                 api_type=args.api_type,
                 image_max_num=args.review_image_max_num,
                 type='review',
+                num_workers=args.num_workers,
                 review_df=review_df
             )
         else:
-            features = get_feature_with_llm_slice(
+            features = get_feature_with_llm_slice_parallel(
                 items_slice=items_slice,
                 api_type=args.api_type,
                 image_max_num=args.item_image_max_num,
                 type='image',
+                num_workers=args.num_workers,
                 review_df=None
             )
 
@@ -146,6 +179,361 @@ def get_and_save_feature_with_llm(top_items, args, type, review_df=None):
             start_idx=current_start_idx,
             end_idx=current_end_idx,
             type=type
+        )
+
+# ===================== 串行 API 流水线（按 module2 风格） =====================
+
+def _json_dumps(v):
+    return json.dumps(v, ensure_ascii=False)
+
+def _json_loads(v, default):
+    if pd.isna(v):
+        return default
+    if isinstance(v, str):
+        try:
+            return json.loads(v)
+        except Exception:
+            return default
+    return default
+
+def _safe_item_image_urls(image_urls_raw):
+    if (image_urls_raw is None) or (image_urls_raw == ''):
+        return []
+    if isinstance(image_urls_raw, list):
+        return [u for u in image_urls_raw if isinstance(u, str) and u.strip()]
+    if isinstance(image_urls_raw, str):
+        try:
+            parsed = ast.literal_eval(image_urls_raw)
+            if not isinstance(parsed, list):
+                return []
+            return [u for u in parsed if isinstance(u, str) and u.strip()]
+        except Exception:
+            return []
+    return []
+
+def _safe_review_image_urls(image_urls_raw):
+    if not isinstance(image_urls_raw, list):
+        return []
+    return [u for u in image_urls_raw if isinstance(u, str) and u.strip()]
+
+def _run_in_workers(inputs, worker_fn, num_workers, desc):
+    if not inputs:
+        return []
+    if num_workers <= 1 or len(inputs) <= 1:
+        out = []
+        for x in tqdm(inputs, desc=desc):
+            try:
+                out.append(worker_fn(x))
+            except Exception as exc:
+                print(f"[WARN] {desc} failed: {exc}")
+        return out
+
+    out = [None] * len(inputs)
+    with ThreadPoolExecutor(max_workers=num_workers) as executor:
+        future_map = {executor.submit(worker_fn, x): idx for idx, x in enumerate(inputs)}
+        for future in tqdm(as_completed(future_map), total=len(future_map), desc=desc):
+            idx = future_map[future]
+            try:
+                out[idx] = future.result()
+            except Exception as exc:
+                print(f"[WARN] {desc} failed: {exc}")
+    return [x for x in out if x is not None]
+
+def get_and_save_review_base_stage(top_items, review_df, args):
+    """
+    阶段1（base-only）：
+    - item_relevance（base）
+    - 无图评论特征提取（base）
+    - 仅记录有图且相关的候选，供阶段2 vision 使用
+    """
+    start_idx = args.item_review_start_idx
+    end_idx_total = len(top_items)
+    save_step = args.save_step
+    if start_idx >= end_idx_total:
+        print(f"[Warning] top_items size={end_idx_total}, review start_idx={start_idx} out of range, skip.")
+        return
+
+    total_to_run = end_idx_total - start_idx
+    total_chunks = math.ceil(total_to_run / save_step)
+    print(f"[REVIEW-BASE] run plan: total_items={total_to_run}, save_step={save_step}, total_chunks={total_chunks}, range=[{start_idx+1},{end_idx_total}]")
+
+    for current_start_idx in range(start_idx, end_idx_total, save_step):
+        current_end_idx = min(current_start_idx + save_step, end_idx_total)
+        items_slice = top_items[current_start_idx:current_end_idx]
+
+        def worker(x):
+            item_id, meta_item = x
+            item_title = meta_item['title']
+            reviews = get_item_review(review_df, item_id)
+            filtered_reviews = filter_review(reviews)
+
+            base_features = []
+            vision_candidates = []
+            for review in filtered_reviews:
+                review_text = review['text']
+                item_relevance_prompt = random.choice(en_prompt_template['item_relevance']).format(
+                    item_title=item_title, review=review_text
+                )
+                is_item_relevance_str = call_base_llm(args.api_type, item_relevance_prompt)
+                is_item_relevance = str2bool_relevance(is_item_relevance_str)
+                if is_item_relevance is not True:
+                    continue
+
+                if 'image' in review:
+                    safe_urls = _safe_review_image_urls(review.get('image'))
+                    if not safe_urls:
+                        continue
+                    vision_candidates.append({
+                        'review_text': review_text,
+                        'image_urls': safe_urls[:args.review_image_max_num]
+                    })
+                else:
+                    prompt = random.choice(en_prompt_template['single_review_no_image']).format(
+                        item_title=item_title, single_item_review=review_text
+                    )
+                    base_features.append(call_base_llm(args.api_type, prompt))
+
+            return {
+                'item_id': item_id,
+                'item_title': item_title,
+                'base_features': _json_dumps(base_features),
+                'vision_candidates': _json_dumps(vision_candidates),
+            }
+
+        rows = _run_in_workers(
+            inputs=items_slice,
+            worker_fn=worker,
+            num_workers=args.num_workers,
+            desc=f"[REVIEW-BASE] {current_start_idx+1}-{current_end_idx}"
+        )
+
+        df = pd.DataFrame(rows, columns=['item_id', 'item_title', 'base_features', 'vision_candidates'])
+        save_path = f'{args.review_base_mid_save_path_prefix}_{current_start_idx+1}_{current_end_idx}.{args.feature_save_path_suffix}'
+        os.makedirs(os.path.dirname(save_path), exist_ok=True)
+        df.to_csv(save_path, index=False)
+        print(f"[REVIEW-BASE] saved: {save_path} | rows={len(df)}")
+
+def get_and_save_review_vision_stage(args):
+    """
+    阶段2（vision-only）：
+    - 对阶段1产出的有图候选做 image_relevance + single_review_with_image
+    - 输出 vision_features，等待阶段3 base 汇总
+    """
+    start_idx_plus_1 = args.item_review_start_idx + 1
+    base_chunks = _discover_chunks(args.review_base_mid_save_path_prefix, args.feature_save_path_suffix)
+    by_start = {s: (e, fp) for s, e, fp in base_chunks}
+    chain = []
+    cur_start = start_idx_plus_1
+    while cur_start in by_start:
+        e, fp = by_start[cur_start]
+        chain.append((cur_start, e, fp))
+        cur_start = e + 1
+    print(f"[REVIEW-VISION] discovered base-mid chunks={len(base_chunks)}, chained={len(chain)} from start={start_idx_plus_1}")
+    if not chain:
+        raise FileNotFoundError("未找到 review base 阶段中间结果，请先运行 --get_review_base_stage。")
+
+    for s, e, fp in chain:
+        in_df = pd.read_csv(fp)
+        records = list(in_df.to_dict('records'))
+
+        def worker(row):
+            item_id = int(row['item_id'])
+            item_title = row['item_title']
+            base_features = _json_loads(row['base_features'], [])
+            vision_candidates = _json_loads(row['vision_candidates'], [])
+
+            vision_features = []
+            for cand in vision_candidates:
+                if not isinstance(cand, dict):
+                    continue
+                review_text = cand.get('review_text', '')
+                image_urls = _safe_review_image_urls(cand.get('image_urls'))
+                if not image_urls:
+                    continue
+                image_relevance_prompt = random.choice(en_prompt_template['image_relevance']).format(
+                    item_title=item_title, review=review_text
+                )
+                is_image_rel_str = call_vision_llm(args.api_type, image_relevance_prompt, image_urls[:args.review_image_max_num])
+                if not is_image_rel_str:
+                    continue
+                is_image_rel = str2bool_relevance(is_image_rel_str)
+                if is_image_rel is not True:
+                    continue
+                prompt = random.choice(en_prompt_template['single_review_with_image']).format(
+                    item_title=item_title, single_item_review=review_text
+                )
+                feature = call_vision_llm(args.api_type, prompt, image_urls[:args.review_image_max_num])
+                if feature:
+                    vision_features.append(feature)
+
+            return {
+                'item_id': item_id,
+                'item_title': item_title,
+                'base_features': _json_dumps(base_features),
+                'vision_features': _json_dumps(vision_features),
+            }
+
+        out_rows = _run_in_workers(
+            inputs=records,
+            worker_fn=worker,
+            num_workers=args.num_workers,
+            desc=f"[REVIEW-VISION] {s}-{e}"
+        )
+
+        out_df = pd.DataFrame(out_rows, columns=['item_id', 'item_title', 'base_features', 'vision_features'])
+        save_path = f'{args.review_vision_mid_save_path_prefix}_{s}_{e}.{args.feature_save_path_suffix}'
+        os.makedirs(os.path.dirname(save_path), exist_ok=True)
+        out_df.to_csv(save_path, index=False)
+        print(f"[REVIEW-VISION] saved: {save_path} | rows={len(out_df)}")
+
+def get_and_save_review_finalize_stage(args):
+    """
+    阶段3（base-only）：
+    - 融合 base_features + vision_features
+    - 调用 review_summary 生成最终 review_feature 分片
+    """
+    start_idx_plus_1 = args.item_review_start_idx + 1
+    vision_chunks = _discover_chunks(args.review_vision_mid_save_path_prefix, args.feature_save_path_suffix)
+    by_start = {s: (e, fp) for s, e, fp in vision_chunks}
+    chain = []
+    cur_start = start_idx_plus_1
+    while cur_start in by_start:
+        e, fp = by_start[cur_start]
+        chain.append((cur_start, e, fp))
+        cur_start = e + 1
+    print(f"[REVIEW-FINAL] discovered vision-mid chunks={len(vision_chunks)}, chained={len(chain)} from start={start_idx_plus_1}")
+    if not chain:
+        raise FileNotFoundError("未找到 review vision 阶段中间结果，请先运行 --get_review_vision_stage。")
+
+    for s, e, fp in chain:
+        in_df = pd.read_csv(fp)
+        records = list(in_df.to_dict('records'))
+
+        def worker(row):
+            item_id = int(row['item_id'])
+            base_features = _json_loads(row['base_features'], [])
+            vision_features = _json_loads(row['vision_features'], [])
+            all_features = [x for x in (base_features + vision_features) if isinstance(x, str) and x.strip()]
+            if all_features:
+                review_feature_str = ''.join([f'{idx+1}. {f}\n' for idx, f in enumerate(all_features)])
+                summary_prompt = random.choice(en_prompt_template['review_summary']).format(review_features=review_feature_str)
+                return item_id, call_base_llm(args.api_type, summary_prompt)
+            return item_id, None
+
+        results = _run_in_workers(
+            inputs=records,
+            worker_fn=worker,
+            num_workers=args.num_workers,
+            desc=f"[REVIEW-FINAL] {s}-{e}"
+        )
+        features = {item_id: feature for item_id, feature in results}
+
+        batch_save_feature(
+            features=features,
+            save_path_prefix=args.review_feature_save_path_prefix,
+            save_path_suffix=args.feature_save_path_suffix,
+            start_idx=s-1,
+            end_idx=e,
+            type='review'
+        )
+
+def get_and_save_image_vision_stage(top_items, args):
+    """
+    阶段1（vision-only）：
+    - 对每张图做 image_understanding，保存 descriptions 列表
+    """
+    start_idx = args.item_image_start_idx
+    end_idx_total = len(top_items)
+    save_step = args.save_step
+    if start_idx >= end_idx_total:
+        print(f"[Warning] top_items size={end_idx_total}, image start_idx={start_idx} out of range, skip.")
+        return
+    total_to_run = end_idx_total - start_idx
+    total_chunks = math.ceil(total_to_run / save_step)
+    print(f"[IMAGE-VISION] run plan: total_items={total_to_run}, save_step={save_step}, total_chunks={total_chunks}, range=[{start_idx+1},{end_idx_total}]")
+
+    for current_start_idx in range(start_idx, end_idx_total, save_step):
+        current_end_idx = min(current_start_idx + save_step, end_idx_total)
+        items_slice = top_items[current_start_idx:current_end_idx]
+
+        def worker(x):
+            item_id, meta_item = x
+            item_title = meta_item['title']
+            image_urls = _safe_item_image_urls(meta_item.get('imageURL', ''))
+            descriptions = []
+            for image_url in image_urls[:args.item_image_max_num]:
+                prompt = random.choice(en_prompt_template['image_unerstanding']).format(item_title=item_title)
+                desc = call_vision_llm(args.api_type, prompt, [image_url])
+                if desc:
+                    descriptions.append(desc)
+            return {
+                'item_id': item_id,
+                'item_title': item_title,
+                'descriptions': _json_dumps(descriptions),
+            }
+
+        rows = _run_in_workers(
+            inputs=items_slice,
+            worker_fn=worker,
+            num_workers=args.num_workers,
+            desc=f"[IMAGE-VISION] {current_start_idx+1}-{current_end_idx}"
+        )
+
+        df = pd.DataFrame(rows, columns=['item_id', 'item_title', 'descriptions'])
+        save_path = f'{args.image_vision_mid_save_path_prefix}_{current_start_idx+1}_{current_end_idx}.{args.feature_save_path_suffix}'
+        os.makedirs(os.path.dirname(save_path), exist_ok=True)
+        df.to_csv(save_path, index=False)
+        print(f"[IMAGE-VISION] saved: {save_path} | rows={len(df)}")
+
+def get_and_save_image_finalize_stage(args):
+    """
+    阶段2（base-only）：
+    - 汇总 descriptions，生成最终 image_feature 分片
+    """
+    start_idx_plus_1 = args.item_image_start_idx + 1
+    vision_chunks = _discover_chunks(args.image_vision_mid_save_path_prefix, args.feature_save_path_suffix)
+    by_start = {s: (e, fp) for s, e, fp in vision_chunks}
+    chain = []
+    cur_start = start_idx_plus_1
+    while cur_start in by_start:
+        e, fp = by_start[cur_start]
+        chain.append((cur_start, e, fp))
+        cur_start = e + 1
+    print(f"[IMAGE-FINAL] discovered vision-mid chunks={len(vision_chunks)}, chained={len(chain)} from start={start_idx_plus_1}")
+    if not chain:
+        raise FileNotFoundError("未找到 image vision 阶段中间结果，请先运行 --get_image_vision_stage。")
+
+    for s, e, fp in chain:
+        in_df = pd.read_csv(fp)
+        records = list(in_df.to_dict('records'))
+
+        def worker(row):
+            item_id = int(row['item_id'])
+            item_title = row['item_title']
+            descriptions = _json_loads(row['descriptions'], [])
+            if descriptions:
+                descriptions_str = ''.join([f'{idx+1}. {d}' for idx, d in enumerate(descriptions)])
+                summary_prompt = random.choice(en_prompt_template['image_summary']).format(
+                    item_title=item_title, descriptions=descriptions_str
+                )
+                return item_id, call_base_llm(args.api_type, summary_prompt)
+            return item_id, ''
+
+        results = _run_in_workers(
+            inputs=records,
+            worker_fn=worker,
+            num_workers=args.num_workers,
+            desc=f"[IMAGE-FINAL] {s}-{e}"
+        )
+        features = {item_id: feature for item_id, feature in results}
+
+        batch_save_feature(
+            features=features,
+            save_path_prefix=args.image_feature_save_path_prefix,
+            save_path_suffix=args.feature_save_path_suffix,
+            start_idx=s-1,
+            end_idx=e,
+            type='image'
         )
 
 # ===================== combine：连续链式发现与合并 =====================
@@ -280,11 +668,17 @@ def generate_finetune_data(meta_items, args):
         assert os.path.exists(feature_path), f"{feature_path} doesn't exist"
         try:
             if t == 'text_attribute':
+                attr_start_1, attr_num = resolve_attribute_slice(
+                    feature_path=feature_path,
+                    item_top_pct=args.item_top_pct,
+                    start_idx_1=args.finetune_attribute_start_idx,
+                    num=args.finetune_attribute_num
+                )
                 # 1-based 的起点与数量，交给 get_finetune_data 内部理解或你自行维持
                 single = get_finetune_data(
                     feature_path, meta_items, type=t,
-                    attribute_start_idx=cfg['attribute_start_idx'],
-                    attribute_num=cfg['attribute_num']
+                    attribute_start_idx=attr_start_1,
+                    attribute_num=attr_num
                 )
             else:
                 single = get_finetune_data(feature_path, meta_items, type=t)
@@ -315,11 +709,12 @@ def save_adapted_attribute(args, type):
         print(f"[WARN] {type} attribute source file not found: {path}, skip adapted output.")
         return
 
-    start_1 = int(args.finetune_attribute_start_idx)  # 1-based
-    num = int(args.finetune_attribute_num)
-    if num <= 0:
-        print(f"[WARN] adapted {type} attribute: num <= 0, skip.")
-        return
+    start_1, num = resolve_attribute_slice(
+        feature_path=path,
+        item_top_pct=args.item_top_pct,
+        start_idx_1=args.finetune_attribute_start_idx,
+        num=args.finetune_attribute_num
+    )
 
     df = pd.read_csv(path)
     total = len(df)
@@ -344,6 +739,30 @@ def save_adapted_attribute(args, type):
     df_slice.to_csv(adapted_save_path, index=False)
     print(f"adapted {type} attribute have saved to {adapted_save_path}, the length of it is {len(df_slice)}")
 
+def resolve_attribute_slice(feature_path, item_top_pct, start_idx_1=None, num=None):
+    """
+    解析 attribute 的 1-based 起点与数量：
+    - start_idx_1: 未指定时默认 1
+    - num: 未指定或<=0 时，按 item_top_pct 自动计算数量（向上取整）
+    """
+    df = pd.read_csv(feature_path)
+    total = len(df)
+    if total == 0:
+        return 1, 0
+
+    start_1 = 1 if start_idx_1 is None else max(1, int(start_idx_1))
+    start_0 = start_1 - 1
+    if start_0 >= total:
+        return start_1, 0
+
+    remain = total - start_0
+    if (num is None) or (int(num) <= 0):
+        auto_num = total if item_top_pct >= 100 else math.ceil(total * max(0.0, item_top_pct) / 100.0)
+        use_num = max(0, min(auto_num, remain))
+    else:
+        use_num = max(0, min(int(num), remain))
+    return start_1, use_num
+
 # ===================== 入口 =====================
 
 if __name__ == '__main__':
@@ -358,7 +777,16 @@ if __name__ == '__main__':
 
     # 特征数据获取
     parser.add_argument('--feature_types', nargs='*', default=[], choices=['attribute', 'review', 'image'])
+    # 串行 API 流水阶段（推荐显存有限场景）
+    parser.add_argument('--get_review_base_stage', action='store_true', default=False)
+    parser.add_argument('--get_review_vision_stage', action='store_true', default=False)
+    parser.add_argument('--get_review_finalize_stage', action='store_true', default=False)
+    parser.add_argument('--get_image_vision_stage', action='store_true', default=False)
+    parser.add_argument('--get_image_finalize_stage', action='store_true', default=False)
+
     parser.add_argument('--api_type', type=str, default='local', choices=['local', 'qwen', 'deepseek'])
+    parser.add_argument('--num_workers', type=int, default=1,
+                        help='同一阶段内并发请求数（按 item 并发）')
     parser.add_argument('--item_image_max_num', type=int, default=sys.maxsize)
     parser.add_argument('--review_image_max_num', type=int, default=sys.maxsize)
 
@@ -367,10 +795,14 @@ if __name__ == '__main__':
     parser.add_argument('--num_attribute_feature_save_path', type=str, default='output/num_attribute_feature.csv')
     parser.add_argument('--review_feature_save_path_prefix', type=str, default='output/review_feature')  # 分片前缀
     parser.add_argument('--image_feature_save_path_prefix', type=str, default='output/image_feature')    # 分片前缀
+    # 串行流水中间结果前缀
+    parser.add_argument('--review_base_mid_save_path_prefix', type=str, default='output/review_base_mid')
+    parser.add_argument('--review_vision_mid_save_path_prefix', type=str, default='output/review_vision_mid')
+    parser.add_argument('--image_vision_mid_save_path_prefix', type=str, default='output/image_vision_mid')
     parser.add_argument('--feature_save_path_suffix', type=str, default='csv')  # 后缀
     parser.add_argument('--item_review_start_idx', type=int, default=0)  # 起始下标（相对于筛后 top 列表）
     parser.add_argument('--item_image_start_idx', type=int, default=0)   # 起始下标（相对于筛后 top 列表）
-    parser.add_argument('--save_step', type=int, default=25)
+    parser.add_argument('--save_step', type=int, default=1000)
 
     # 特征数据汇总
     parser.add_argument('--combine', action='store_true', default=False)
@@ -378,11 +810,15 @@ if __name__ == '__main__':
 
     # 微调数据生成
     parser.add_argument('--generate_finetune_data', action='store_true', default=False)
-    parser.add_argument('--finetune_attribute_start_idx', type=int, default=1)   # 1-based 起点（默认从 1 开始）
-    parser.add_argument('--finetune_attribute_num', type=int, default=100)
+    parser.add_argument('--finetune_attribute_start_idx', type=int, default=None,
+                        help='1-based 起点；默认自动用 1')
+    parser.add_argument('--finetune_attribute_num', type=int, default=None,
+                        help='attribute 数量；默认按 item_top_pct 自动计算')
     parser.add_argument('--item_feature_finetune_data_save_path', type=str, default='output/item_feature.json')
 
     args = parser.parse_args()
+    if args.num_workers < 1:
+        raise ValueError('--num_workers must be >= 1')
 
     # 读取
     meta_items = read_meta_item(args.meta_item_path)
@@ -404,6 +840,19 @@ if __name__ == '__main__':
 
     if 'image' in feature_types:
         get_and_save_feature_with_llm(top_items, args, type='image')
+
+    # 串行 API 流水（与 feature_types 独立，可单独执行）
+    if args.get_review_base_stage:
+        get_and_save_review_base_stage(top_items, review_df, args)
+    if args.get_review_vision_stage:
+        get_and_save_review_vision_stage(args)
+    if args.get_review_finalize_stage:
+        get_and_save_review_finalize_stage(args)
+
+    if args.get_image_vision_stage:
+        get_and_save_image_vision_stage(top_items, args)
+    if args.get_image_finalize_stage:
+        get_and_save_image_finalize_stage(args)
 
     # 合并（连续链式）
     if args.combine:
