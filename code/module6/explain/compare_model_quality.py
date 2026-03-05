@@ -38,6 +38,12 @@ def _discover_summary_files(eval_root: str) -> List[str]:
     return sorted(glob.glob(pattern, recursive=True))
 
 
+def _discover_model_dirs(eval_root: str) -> List[str]:
+    pattern = os.path.join(eval_root, "**", "detail_recommend_explain_gen*.csv")
+    files = sorted(glob.glob(pattern, recursive=True))
+    return sorted(set(os.path.dirname(p) for p in files))
+
+
 def _model_key_from_path(path: str, eval_root: str) -> str:
     rel = os.path.relpath(path, eval_root)
     rel = rel.replace("\\", "/")
@@ -65,6 +71,39 @@ def _aggregate_one_summary(path: str, eval_root: str) -> Tuple[Dict[str, float],
     return out, len(rows)
 
 
+def _aggregate_from_detail_files(
+    summary_path: str,
+    eval_root: str,
+    file_pattern: str,
+    metric_map: Dict[str, str],
+) -> Tuple[Dict[str, float], int]:
+    model_dir = os.path.dirname(summary_path)
+    files = sorted(glob.glob(os.path.join(model_dir, file_pattern)))
+    if not files:
+        return {}, 0
+
+    out: Dict[str, float] = {"source_dir": _model_key_from_path(summary_path, eval_root)}
+    out["num_generations"] = float(len(files))
+
+    # Gather all values for each metric across all generation files.
+    collected: Dict[str, List[float]] = {dst: [] for dst in metric_map.values()}
+    total_rows = 0
+    for fp in files:
+        with open(fp, "r", encoding="utf-8", newline="") as f:
+            reader = csv.DictReader(f)
+            for row in reader:
+                total_rows += 1
+                for src, dst in metric_map.items():
+                    v = _to_float(row.get(src, ""))
+                    if not math.isnan(v):
+                        collected[dst].append(v)
+
+    out["count_total"] = float(total_rows)
+    for dst, vals in collected.items():
+        out[dst] = _mean(vals)
+    return out, len(files)
+
+
 def _sort_key(row: Dict[str, float]) -> Tuple[float, float, float]:
     # 优先按 Overall, 其次 BLEURT, BERTScore-F1
     overall = row.get("Overall", math.nan)
@@ -75,6 +114,27 @@ def _sort_key(row: Dict[str, float]) -> Tuple[float, float, float]:
         -9999.0 if math.isnan(bleurt) else bleurt,
         -9999.0 if math.isnan(bsf1) else bsf1,
     )
+
+
+def _plot_order_key(row: Dict[str, float]) -> Tuple[int, str]:
+    """Fixed order for plotting:
+    1) base
+    2) only user-cot
+    3) only item-feature
+    4) user-cot-and-item-feature
+    """
+    s = str(row.get("source_dir", "")).lower()
+    if "base" in s:
+        p = 0
+    elif "user-cot-and-item-feature" in s:
+        p = 3
+    elif "user-cot" in s:
+        p = 1
+    elif "item-feature" in s:
+        p = 2
+    else:
+        p = 9
+    return (p, s)
 
 
 def _fmt(v) -> str:
@@ -116,16 +176,42 @@ def main():
     args = parser.parse_args()
 
     eval_root = os.path.abspath(args.eval_root)
-    files = _discover_summary_files(eval_root)
-    if not files:
-        print(f"[WARN] No summary_metrics.csv found under: {eval_root}")
+    model_dirs = _discover_model_dirs(eval_root)
+    if not model_dirs:
+        print(f"[WARN] No detail_recommend_explain_gen*.csv found under: {eval_root}")
         return
 
+    # total rows from detail files directly (no dependency on summary_metrics.csv)
+    detail_metric_map = {
+        "bleu1": "BLEU-1",
+        "bleu2": "BLEU-2",
+        "bleu3": "BLEU-3",
+        "bleu4": "BLEU-4",
+        "rougeL": "ROUGE-L",
+        "bertscore_p": "BERTScore-P",
+        "bertscore_r": "BERTScore-R",
+        "bertscore_f1": "BERTScore-F1",
+        "bartscore": "BartScore",
+        "bleurt": "BLEURT",
+        "llm_relevance": "Relevance",
+        "llm_coherence": "Coherence",
+        "llm_faithfulness": "Faithfulness",
+        "llm_plausibility": "Plausibility",
+        "llm_helpfulness": "Helpfulness",
+        "llm_overall": "Overall",
+    }
+
     rows: List[Dict[str, float]] = []
-    for p in files:
-        agg, n = _aggregate_one_summary(p, eval_root)
+    for d in model_dirs:
+        # Build a fake summary path only for stable source_dir naming.
+        fake_summary = os.path.join(d, "summary_metrics.csv")
+        agg, n = _aggregate_from_detail_files(
+            summary_path=fake_summary,
+            eval_root=eval_root,
+            file_pattern="detail_recommend_explain_gen*.csv",
+            metric_map=detail_metric_map,
+        )
         if n == 0:
-            print(f"[WARN] Skip (no gen rows): {p}")
             continue
         rows.append(agg)
 
@@ -133,7 +219,7 @@ def main():
         print("[WARN] No valid aggregated rows.")
         return
 
-    rows.sort(key=_sort_key, reverse=True)
+    rows.sort(key=_plot_order_key)
 
     # Build header with stable order: first source info, then commonly used metrics, then rest.
     preferred = [
@@ -172,7 +258,31 @@ def main():
         for r in rows:
             writer.writerow({k: _fmt(r.get(k, "")) for k in header})
 
-    # Per-metric line plots: one figure per metric.
+    # Build three plot groups: total / with_ref / no_ref.
+    groups = {
+        "total": "detail_recommend_explain_gen*.csv",
+        "with_ref": "detail_with_ref_recommend_explain_gen*.csv",
+        "no_ref": "detail_no_ref_recommend_explain_gen*.csv",
+    }
+
+    grouped_rows: Dict[str, List[Dict[str, float]]] = {}
+    for group_name, pattern in groups.items():
+        g_rows: List[Dict[str, float]] = []
+        for d in model_dirs:
+            p = os.path.join(d, "summary_metrics.csv")  # just for source_dir path normalization
+            agg, n = _aggregate_from_detail_files(
+                summary_path=p,
+                eval_root=eval_root,
+                file_pattern=pattern,
+                metric_map=detail_metric_map,
+            )
+            if n == 0:
+                continue
+            g_rows.append(agg)
+        g_rows.sort(key=_plot_order_key)
+        grouped_rows[group_name] = g_rows
+
+    # Per-metric line plots: one figure per metric for each group.
     core_metrics = [
         "Overall",
         "Relevance",
@@ -192,65 +302,64 @@ def main():
         "BLEU-4",
     ]
     core_metrics = [m for m in core_metrics if m in header]
-    labels = [str(r.get("source_dir", "")) for r in rows]
-    x = list(range(len(labels)))
 
     output_plot_dir = os.path.abspath(args.output_plot_dir)
     os.makedirs(output_plot_dir, exist_ok=True)
     saved_plots = 0
 
-    # One combined figure with all metrics in one chart.
-    if core_metrics:
-        plt.figure(figsize=(max(12, len(core_metrics) * 0.8), max(6, len(rows) * 1.2)))
+    for group_name, g_rows in grouped_rows.items():
+        if not g_rows:
+            continue
+        group_dir = os.path.join(output_plot_dir, group_name)
+        os.makedirs(group_dir, exist_ok=True)
+        labels = [str(r.get("source_dir", "")) for r in g_rows]
+        x = list(range(len(labels)))
+
+        # One combined figure with all metrics in one chart (per group).
+        plt.figure(figsize=(max(12, len(core_metrics) * 0.8), max(6, len(g_rows) * 1.2)))
         mx = list(range(len(core_metrics)))
-        for r in rows:
+        for r in g_rows:
             vals = []
             for metric in core_metrics:
                 v = r.get(metric, math.nan)
                 vals.append(math.nan if (isinstance(v, float) and math.isnan(v)) else float(v))
-            plt.plot(
-                mx,
-                vals,
-                marker="o",
-                linewidth=2,
-                label=str(r.get("source_dir", "")),
-            )
+            plt.scatter(mx, vals, s=55, label=str(r.get("source_dir", "")))
         plt.xticks(mx, core_metrics, rotation=30, ha="right")
         plt.ylabel("Metric Value")
-        plt.title("All Metrics Comparison (Gen1-5 Mean)")
+        plt.title(f"All Metrics Comparison ({group_name}, Gen1-5 Mean)")
         plt.grid(alpha=0.3)
         plt.legend(loc="best", fontsize=9)
         plt.tight_layout()
-        combined_path = os.path.join(output_plot_dir, "all_metrics_in_one.png")
+        combined_path = os.path.join(group_dir, "all_metrics_in_one.png")
         plt.savefig(combined_path, dpi=220)
         plt.close()
 
-    for metric in core_metrics:
-        vals = []
-        for r in rows:
-            v = r.get(metric, math.nan)
-            vals.append(math.nan if (isinstance(v, float) and math.isnan(v)) else float(v))
+        for metric in core_metrics:
+            vals = []
+            for r in g_rows:
+                v = r.get(metric, math.nan)
+                vals.append(math.nan if (isinstance(v, float) and math.isnan(v)) else float(v))
 
-        if all(math.isnan(v) for v in vals):
-            continue
+            if all(math.isnan(v) for v in vals):
+                continue
 
-        plt.figure(figsize=(max(10, len(labels) * 2.4), 5))
-        plt.plot(x, vals, marker="o", linewidth=2)
-        plt.xticks(x, labels, rotation=20, ha="right")
-        plt.ylabel(metric)
-        plt.title(f"Model Comparison by {metric} (Gen1-5 Mean)")
-        plt.grid(alpha=0.3)
-        plt.tight_layout()
+            plt.figure(figsize=(max(10, len(labels) * 2.4), 5))
+            plt.scatter(x, vals, s=55)
+            plt.xticks(x, labels, rotation=20, ha="right")
+            plt.ylabel(metric)
+            plt.title(f"Model Comparison by {metric} ({group_name}, Gen1-5 Mean)")
+            plt.grid(alpha=0.3)
+            plt.tight_layout()
 
-        safe_metric = metric.lower().replace("-", "_").replace(" ", "_")
-        path = os.path.join(output_plot_dir, f"{safe_metric}.png")
-        plt.savefig(path, dpi=220)
-        plt.close()
-        saved_plots += 1
+            safe_metric = metric.lower().replace("-", "_").replace(" ", "_")
+            path = os.path.join(group_dir, f"{safe_metric}.png")
+            plt.savefig(path, dpi=220)
+            plt.close()
+            saved_plots += 1
 
     print(f"[OK] Compared model dirs: {len(rows)}")
     print(f"[OK] Saved: {output_csv}")
-    print(f"[OK] Saved per-metric line plots: {saved_plots} -> {output_plot_dir}")
+    print(f"[OK] Saved grouped line plots: {saved_plots} -> {output_plot_dir}")
     print("")
     print("Top by Overall:")
     for i, r in enumerate(rows[:10], start=1):

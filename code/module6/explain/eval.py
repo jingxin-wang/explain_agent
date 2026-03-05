@@ -407,7 +407,7 @@ def evaluate_one_file(
     llm_port: int = 6009,
     llm_model_name: str = "review_summary_agent",
     num_workers: int = 1,
-) -> Tuple[pd.DataFrame, Dict[str, float]]:
+) -> Tuple[pd.DataFrame, Dict[str, float], Dict[str, float], Dict[str, float]]:
     print(f"\n========== Evaluating: {explain_file} ==========")
 
     explains = pd.read_csv(explain_file)
@@ -550,10 +550,21 @@ def evaluate_one_file(
     os.makedirs(save_dir, exist_ok=True)
     base = os.path.splitext(os.path.basename(explain_file))[0]
     detail_path = os.path.join(save_dir, f"detail_{base}.csv")
+    detail_with_ref_path = os.path.join(save_dir, f"detail_with_ref_{base}.csv")
+    detail_no_ref_path = os.path.join(save_dir, f"detail_no_ref_{base}.csv")
 
     round_float_cols_inplace(df, 4)
     df.to_csv(detail_path, index=False, encoding="utf-8", float_format="%.4f")
     print(f"[INFO] Saved detail CSV: {detail_path}")
+
+    df_with_ref = df.loc[has_ref_mask].copy()
+    df_no_ref = df.loc[~has_ref_mask].copy()
+    round_float_cols_inplace(df_with_ref, 4)
+    round_float_cols_inplace(df_no_ref, 4)
+    df_with_ref.to_csv(detail_with_ref_path, index=False, encoding="utf-8", float_format="%.4f")
+    df_no_ref.to_csv(detail_no_ref_path, index=False, encoding="utf-8", float_format="%.4f")
+    print(f"[INFO] Saved detail CSV (with ref): {detail_with_ref_path}")
+    print(f"[INFO] Saved detail CSV (no ref): {detail_no_ref_path}")
 
     summary: Dict[str, float] = {}
     summary["count_total"] = float(len(df))
@@ -592,7 +603,78 @@ def evaluate_one_file(
     if use_llm_score:
         print(f"LLM with_ref: {count_llm_with_ref} | LLM no_ref: {count_llm_no_ref}")
 
-    return df, summary
+    # Split summaries
+    with_ref_summary: Dict[str, float] = {}
+    no_ref_summary: Dict[str, float] = {}
+
+    # with_ref summary
+    with_ref_summary["count_total"] = float(has_ref_mask.sum())
+    with_ref_summary["count_with_review"] = float(has_ref_mask.sum())
+    with_ref_summary["BLEU-1"] = _nanmean(df.loc[has_ref_mask, "bleu1"])
+    with_ref_summary["BLEU-2"] = _nanmean(df.loc[has_ref_mask, "bleu2"])
+    with_ref_summary["BLEU-3"] = _nanmean(df.loc[has_ref_mask, "bleu3"])
+    with_ref_summary["BLEU-4"] = _nanmean(df.loc[has_ref_mask, "bleu4"])
+    with_ref_summary["ROUGE-L"] = _nanmean(df.loc[has_ref_mask, "rougeL"])
+    with_ref_summary["BERTScore-P"] = _nanmean(df.loc[has_ref_mask, "bertscore_p"])
+    with_ref_summary["BERTScore-R"] = _nanmean(df.loc[has_ref_mask, "bertscore_r"])
+    with_ref_summary["BERTScore-F1"] = _nanmean(df.loc[has_ref_mask, "bertscore_f1"])
+    with_ref_summary["BartScore"] = _nanmean(df.loc[has_ref_mask, "bartscore"])
+    with_ref_summary["BLEURT"] = _nanmean(df.loc[has_ref_mask, "bleurt"])
+    with_ref_summary["GPTScore"] = np.nan
+    with_ref_summary["Relevance"] = _nanmean(df.loc[has_ref_mask, "llm_relevance"])
+    with_ref_summary["Coherence"] = _nanmean(df.loc[has_ref_mask, "llm_coherence"])
+    with_ref_summary["Faithfulness"] = _nanmean(df.loc[has_ref_mask, "llm_faithfulness"])
+    with_ref_summary["Plausibility"] = np.nan
+    with_ref_summary["Helpfulness"] = np.nan
+    with_ref_summary["Overall"] = _nanmean(df.loc[has_ref_mask, "llm_overall"])
+
+    # no_ref summary
+    no_ref_mask = ~has_ref_mask
+    no_ref_summary["count_total"] = float(no_ref_mask.sum())
+    no_ref_summary["count_with_review"] = 0.0
+    no_ref_summary["BLEU-1"] = np.nan
+    no_ref_summary["BLEU-2"] = np.nan
+    no_ref_summary["BLEU-3"] = np.nan
+    no_ref_summary["BLEU-4"] = np.nan
+    no_ref_summary["ROUGE-L"] = np.nan
+    no_ref_summary["BERTScore-P"] = np.nan
+    no_ref_summary["BERTScore-R"] = np.nan
+    no_ref_summary["BERTScore-F1"] = np.nan
+    no_ref_summary["BartScore"] = np.nan
+    no_ref_summary["BLEURT"] = np.nan
+    no_ref_summary["GPTScore"] = np.nan
+    no_ref_summary["Relevance"] = np.nan
+    no_ref_summary["Coherence"] = _nanmean(df.loc[no_ref_mask, "llm_coherence"])
+    no_ref_summary["Faithfulness"] = np.nan
+    no_ref_summary["Plausibility"] = _nanmean(df.loc[no_ref_mask, "llm_plausibility"])
+    no_ref_summary["Helpfulness"] = _nanmean(df.loc[no_ref_mask, "llm_helpfulness"])
+    no_ref_summary["Overall"] = _nanmean(df.loc[no_ref_mask, "llm_overall"])
+
+    return df, summary, with_ref_summary, no_ref_summary
+
+
+def _build_summary_df(rows: List[Dict[str, float]]) -> pd.DataFrame:
+    summary_df = pd.DataFrame(rows)
+
+    for c in SUMMARY_COLS:
+        if c not in summary_df.columns:
+            summary_df[c] = np.nan
+    summary_df = summary_df[SUMMARY_COLS]
+
+    numeric_cols = [c for c in SUMMARY_COLS if c != "name"]
+    avg_row = {"name": "Average"}
+    std_row = {"name": "Std"}
+
+    avg_vals = summary_df[numeric_cols].mean(numeric_only=True)
+    std_vals = summary_df[numeric_cols].std(numeric_only=True)
+
+    for c in numeric_cols:
+        avg_row[c] = float(avg_vals.get(c, np.nan)) if c in avg_vals.index else np.nan
+        std_row[c] = float(std_vals.get(c, np.nan)) if c in std_vals.index else np.nan
+
+    summary_df = pd.concat([summary_df, pd.DataFrame([avg_row, std_row])], ignore_index=True)
+    round_float_cols_inplace(summary_df, 4)
+    return summary_df
 
 
 def main():
@@ -656,10 +738,12 @@ def main():
             raise ValueError("Must provide either --explain_file or --explain_pattern")
         files = [args.explain_file]
 
-    summaries: List[Dict[str, float]] = []
+    summaries_total: List[Dict[str, float]] = []
+    summaries_with_ref: List[Dict[str, float]] = []
+    summaries_no_ref: List[Dict[str, float]] = []
 
     for f in files:
-        _, s = evaluate_one_file(
+        _, s_total, s_with_ref, s_no_ref = evaluate_one_file(
             review_file=args.review_file,
             explain_file=f,
             save_dir=save_dir,
@@ -687,38 +771,38 @@ def main():
         for k in SUMMARY_COLS:
             if k == "name":
                 continue
-            row[k] = s.get(k, np.nan)
-        summaries.append(row)
+            row[k] = s_total.get(k, np.nan)
+        summaries_total.append(row)
 
-    summary_df = pd.DataFrame(summaries)
+        row_with_ref: Dict[str, float] = {"name": name}
+        for k in SUMMARY_COLS:
+            if k == "name":
+                continue
+            row_with_ref[k] = s_with_ref.get(k, np.nan)
+        summaries_with_ref.append(row_with_ref)
 
-    for c in SUMMARY_COLS:
-        if c not in summary_df.columns:
-            summary_df[c] = np.nan
+        row_no_ref: Dict[str, float] = {"name": name}
+        for k in SUMMARY_COLS:
+            if k == "name":
+                continue
+            row_no_ref[k] = s_no_ref.get(k, np.nan)
+        summaries_no_ref.append(row_no_ref)
 
-    summary_df = summary_df[SUMMARY_COLS]
-
-    numeric_cols = [c for c in SUMMARY_COLS if c != "name"]
-
-    avg_row = {"name": "Average"}
-    std_row = {"name": "Std"}
-
-    avg_vals = summary_df[numeric_cols].mean(numeric_only=True)
-    std_vals = summary_df[numeric_cols].std(numeric_only=True)  # ddof=1
-
-    for c in numeric_cols:
-        avg_row[c] = float(avg_vals.get(c, np.nan)) if c in avg_vals.index else np.nan
-        std_row[c] = float(std_vals.get(c, np.nan)) if c in std_vals.index else np.nan
-
-    summary_df = pd.concat([summary_df, pd.DataFrame([avg_row, std_row])], ignore_index=True)
-
-    round_float_cols_inplace(summary_df, 4)
+    summary_total_df = _build_summary_df(summaries_total)
+    summary_with_ref_df = _build_summary_df(summaries_with_ref)
+    summary_no_ref_df = _build_summary_df(summaries_no_ref)
 
     summary_path = os.path.join(save_dir, summary_file)
-    ensure_parent_dir(summary_path)
+    summary_with_ref_path = os.path.join(save_dir, "summary_metrics_with_ref.csv")
+    summary_no_ref_path = os.path.join(save_dir, "summary_metrics_no_ref.csv")
 
-    summary_df.to_csv(summary_path, index=False, encoding="utf-8", float_format="%.4f")
+    ensure_parent_dir(summary_path)
+    summary_total_df.to_csv(summary_path, index=False, encoding="utf-8", float_format="%.4f")
+    summary_with_ref_df.to_csv(summary_with_ref_path, index=False, encoding="utf-8", float_format="%.4f")
+    summary_no_ref_df.to_csv(summary_no_ref_path, index=False, encoding="utf-8", float_format="%.4f")
     print(f"\n[INFO] Saved summary CSV: {summary_path}")
+    print(f"[INFO] Saved summary CSV (with ref): {summary_with_ref_path}")
+    print(f"[INFO] Saved summary CSV (no ref): {summary_no_ref_path}")
     # Plot generation is disabled by default; keep evaluation outputs CSV-only.
 
 
