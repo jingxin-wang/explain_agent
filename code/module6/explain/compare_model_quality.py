@@ -76,32 +76,62 @@ def _aggregate_from_detail_files(
     eval_root: str,
     file_pattern: str,
     metric_map: Dict[str, str],
+    require_complete_generations: bool = True,
+    min_generation_ratio: float = 0.95,
 ) -> Tuple[Dict[str, float], int]:
     model_dir = os.path.dirname(summary_path)
     files = sorted(glob.glob(os.path.join(model_dir, file_pattern)))
     if not files:
         return {}, 0
 
+    row_counts: Dict[str, int] = {}
+    for fp in files:
+        with open(fp, "r", encoding="utf-8", newline="") as f:
+            reader = csv.DictReader(f)
+            row_counts[fp] = sum(1 for _ in reader)
+
+    kept_files = files
+    if require_complete_generations and row_counts:
+        max_rows = max(row_counts.values())
+        threshold = max_rows * max(0.0, min(1.0, min_generation_ratio))
+        kept_files = [fp for fp in files if row_counts.get(fp, 0) >= threshold]
+        skipped = [fp for fp in files if fp not in kept_files]
+        if skipped:
+            print(
+                f"[WARN] Skip incomplete generations under {model_dir}: "
+                f"{len(skipped)} skipped, threshold={threshold:.1f}, max_rows={max_rows}"
+            )
+            for p in skipped:
+                print(f"       - {os.path.basename(p)} rows={row_counts.get(p, 0)}")
+
+    if not kept_files:
+        return {}, 0
+
     out: Dict[str, float] = {"source_dir": _model_key_from_path(summary_path, eval_root)}
-    out["num_generations"] = float(len(files))
+    out["num_generations"] = float(len(kept_files))
 
     # Gather all values for each metric across all generation files.
     collected: Dict[str, List[float]] = {dst: [] for dst in metric_map.values()}
     total_rows = 0
-    for fp in files:
+    count_with_review = 0
+    for fp in kept_files:
         with open(fp, "r", encoding="utf-8", newline="") as f:
             reader = csv.DictReader(f)
             for row in reader:
                 total_rows += 1
+                review_text = str(row.get("reviewText", "")).strip()
+                if review_text:
+                    count_with_review += 1
                 for src, dst in metric_map.items():
                     v = _to_float(row.get(src, ""))
                     if not math.isnan(v):
                         collected[dst].append(v)
 
     out["count_total"] = float(total_rows)
+    out["count_with_review"] = float(count_with_review)
     for dst, vals in collected.items():
         out[dst] = _mean(vals)
-    return out, len(files)
+    return out, len(kept_files)
 
 
 def _sort_key(row: Dict[str, float]) -> Tuple[float, float, float]:
@@ -173,6 +203,18 @@ def main():
         default="evaluate-result/model_quality_plots",
         help="Directory to save per-metric line plots.",
     )
+    parser.add_argument(
+        "--allow_incomplete_generations",
+        action="store_true",
+        default=False,
+        help="Keep incomplete generation files (default: skip them).",
+    )
+    parser.add_argument(
+        "--min_generation_ratio",
+        type=float,
+        default=0.95,
+        help="When skipping incomplete generations, keep files with rows >= max_rows * ratio.",
+    )
     args = parser.parse_args()
 
     eval_root = os.path.abspath(args.eval_root)
@@ -210,6 +252,8 @@ def main():
             eval_root=eval_root,
             file_pattern="detail_recommend_explain_gen*.csv",
             metric_map=detail_metric_map,
+            require_complete_generations=(not args.allow_incomplete_generations),
+            min_generation_ratio=args.min_generation_ratio,
         )
         if n == 0:
             continue
@@ -275,6 +319,8 @@ def main():
                 eval_root=eval_root,
                 file_pattern=pattern,
                 metric_map=detail_metric_map,
+                require_complete_generations=(not args.allow_incomplete_generations),
+                min_generation_ratio=args.min_generation_ratio,
             )
             if n == 0:
                 continue

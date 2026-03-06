@@ -1,0 +1,107 @@
+# 当前目录：/home/jingxin-wang/paper/explain_agent/code/module6/explain
+
+# =========================
+# 1) 启动 vLLM（四个模型）
+# =========================
+# 注意：如果你只有 1 张卡，通常一次只起 1 个服务，跑完一组再切下一个。
+
+# 1.1 llama_base（必须填真实模型路径或HF模型名）
+vllm serve meta-llama/Meta-Llama-3.1-8B-Instruct \
+  --port 6010 \
+  --served-model-name llama_base \
+  --gpu-memory-utilization 0.8 \
+  --max-model-len 4096 \
+  --max-num-seqs 256 \
+  --enforce-eager
+
+# 1.2 item-feature
+vllm serve /home/jingxin-wang/paper/explain_agent/code/module6/LLaMA-Factory/models/explain_agent/item-feature/merged \
+  --port 6011 \
+  --served-model-name explain_item_feature \
+  --gpu-memory-utilization 0.8 \
+  --max-model-len 4096 \
+  --max-num-seqs 256 \
+  --enforce-eager
+
+# 1.3 user-cot
+vllm serve /home/jingxin-wang/paper/explain_agent/code/module6/LLaMA-Factory/models/explain_agent/user-cot/merged \
+  --port 6012 \
+  --served-model-name explain_user_cot \
+  --gpu-memory-utilization 0.8 \
+  --max-model-len 4096 \
+  --max-num-seqs 256 \
+  --enforce-eager
+
+# 1.4 user-cot-and-item-feature
+vllm serve /home/jingxin-wang/paper/explain_agent/code/module6/LLaMA-Factory/models/explain_agent/user-cot-and-item-feature/merged \
+  --port 6013 \
+  --served-model-name explain_agent \
+  --gpu-memory-utilization 0.8 \
+  --max-model-len 4096 \
+  --max-num-seqs 256 \
+  --enforce-eager
+
+
+# =========================
+# 2) 生成解释（10+10，5次）
+# =========================
+
+# 2.1 base llama
+python main_no-finetune.py \
+  --user_top_pct 10 --item_top_pct 10 \
+  --num_generations 5 \
+  --output_dir "outputs/base-llama/10+10" \
+  --api_port 6010 --api_model_name llama_base \
+  --num_workers 32
+
+# 2.2 item-feature
+python main_item-feature.py \
+  --user_top_pct 10 --item_top_pct 10 \
+  --num_generations 5 \
+  --output_dir "outputs/item-feature/10+10" \
+  --api_port 6011 --api_model_name explain_item_feature \
+  --num_workers 32 \
+  --item_feature_file "../../module3/output/review_feature_1_534.csv"
+
+# 2.3 user-cot
+python main_user-cot.py \
+  --user_top_pct 10 --item_top_pct 10 \
+  --num_generations 5 \
+  --output_dir "outputs/user-cot/10+10" \
+  --api_port 6012 --api_model_name explain_user_cot \
+  --num_workers 32 \
+  --user_cot_file "../../module2/output/cot_1_2501.csv"
+
+# 2.4 user-cot-and-item-feature
+python main_user-cot-and-item-feature.py \
+  --user_top_pct 10 --item_top_pct 10 \
+  --num_generations 5 \
+  --output_dir "outputs/user-cot-and-item-feature/10+10" \
+  --api_port 6013 --api_model_name explain_agent \
+  --num_workers 32 \
+  --user_cot_file "../../module2/output/cot_1_2501.csv" \
+  --item_feature_file "../../module3/output/review_feature_1_534.csv"
+
+# 0) 先确保有一个“评估用LLM服务”在跑（示例：6013 explain_agent）
+# vllm serve ... --port 6013 --served-model-name eval_agent
+
+# 1) 评估四组生成结果
+for m in base-llama item-feature user-cot user-cot-and-item-feature; do
+  python eval.py \
+    --review_file data/review.csv \
+    --explain_pattern "outputs/${m}/10+10/recommend_explain_gen*.csv" \
+    --use_llm_score \
+    --enable_bertscore --bert_lang en \
+    --enable_bartscore --bart_repo_path "evaluate/BARTScore" --device cpu \
+    --enable_bleurt --bleurt_checkpoint "evaluate/BLEURT-20" --bleurt_force_cpu \
+    --llm_port 6013 --llm_model_name eval_agent \
+    --num_workers 32 \
+    --save_dir "evaluate-result/${m}/10+10/full-metrics-cpu-with-llm"
+done
+
+# 2) 生成最终指标对比表 + 对比图
+python compare_model_quality.py \
+  --eval_root evaluate-result \
+  --output_csv evaluate-result/model_quality_comparison.csv \
+  --output_plot_dir evaluate-result/model_quality_plots \
+  --min_generation_ratio 0.95

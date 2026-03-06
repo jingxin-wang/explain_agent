@@ -1,6 +1,7 @@
 import argparse
 import math
 import os
+import re
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from typing import Dict, Iterable, List
 
@@ -10,11 +11,44 @@ from tqdm import tqdm
 from call_llm_local import call_llm_no_image
 
 en_template = {
-    "explain": """The recommendation system suggested this item to the user based on their historical interactions. Explain why this item was recommended by combining the user's past interaction records, focusing on the relevance between this item and the user's history. Keep the explanation concise and objective, avoiding unnecessary sentences.
+    "explain": """You are writing a recommendation explanation.
+Use only the evidence provided below. Do not invent details.
+
 Recommended item: "{item_title}"
 User's historical interaction records: "{history}"
-Answer me in English."""
+
+Write 1-2 sentences in English (max 80 words), objective and concise.
+Return ONLY one line starting with 'answer: ' followed by the explanation. Do NOT include any chain-of-thought, analysis, or extra text."""
 }
+
+
+def extract_answer(text: str) -> str:
+    if text is None:
+        return ""
+
+    s = str(text).strip()
+    patterns = [
+        r'(?is)\banswer\s*:\s*"(.*?)"\s*\Z',
+        r'(?is)\banswer\s*:\s*(.+)\Z',
+        r'(?is)\bfinal\s*answer\s*:\s*"(.*?)"\s*\Z',
+        r'(?is)\bfinal\s*answer\s*:\s*(.+)\Z',
+    ]
+
+    for pat in patterns:
+        m = re.search(pat, s)
+        if m:
+            ans = m.group(1).strip()
+            if len(ans) >= 2 and ((ans[0] == ans[-1] == '"') or (ans[0] == ans[-1] == "'")):
+                ans = ans[1:-1].strip()
+            return ans
+
+    s = re.sub(r"(?is)\b(chain\s*of\s*thought|analysis|reasoning)\s*:\s*.*?(?=\n|$)", "", s).strip()
+    if "\n" in s:
+        lines = [ln.strip() for ln in s.splitlines() if ln.strip()]
+        s = lines[-1] if lines else s
+    if len(s) >= 2 and ((s[0] == s[-1] == '"') or (s[0] == s[-1] == "'")):
+        s = s[1:-1].strip()
+    return s
 
 
 def top_ids_by_pct(all_ids, pct):
@@ -46,6 +80,7 @@ def _build_jobs(
     user_recommend_items: Dict[int, List[int]],
     meta_items: Dict[int, Dict],
     kept_item_ids: set,
+    max_history_items: int,
 ) -> Iterable[Dict]:
     for user_id in kept_users_sorted:
         items = user_hist.get(user_id, [])
@@ -66,7 +101,8 @@ def _build_jobs(
         if not candidates:
             continue
 
-        history_str = str(user_hist_no_last_titles)
+        history_titles = user_hist_no_last_titles[-max_history_items:] if max_history_items > 0 else user_hist_no_last_titles
+        history_str = str(history_titles)
         for item_id in candidates:
             item_title = meta_items[item_id]["title"]
             prompt = en_template["explain"].format(item_title=item_title, history=history_str)
@@ -81,12 +117,13 @@ def _build_jobs(
 
 
 def _run_one_job(job: Dict, api_port: int, api_model_name: str):
-    explain = call_llm_no_image(job["prompt"], api_port, api_model_name)
+    explain_raw = call_llm_no_image(job["prompt"], api_port, api_model_name)
+    answer_text = extract_answer(explain_raw)
     return {
         "user_id": job["user_id"],
         "item_id": job["item_id"],
         "have_review": job["have_review"],
-        "explain": str(explain).strip(),
+        "explain": str(answer_text).strip(),
         "history": job["history"],
         "item_title": job["item_title"],
     }
@@ -162,6 +199,7 @@ def get_explain(args):
                 user_recommend_items,
                 meta_items,
                 kept_item_ids,
+                args.max_history_items,
             )
         )
 
@@ -226,5 +264,6 @@ if __name__ == "__main__":
     parser.add_argument("--api_port", type=int, default=6010)
     parser.add_argument("--api_model_name", type=str, default="review_summary_agent")
     parser.add_argument("--num_workers", type=int, default=32)
+    parser.add_argument("--max_history_items", type=int, default=30)
     args = parser.parse_args()
     get_explain(args)

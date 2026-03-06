@@ -11,9 +11,14 @@ from tqdm import tqdm
 from call_llm_local import call_llm_no_image
 
 en_template = {
-    "explain": """The recommendation system suggested this item to the user based on their historical interactions. Explain why this item was recommended by combining the user's past interaction records and decision-making logic focusing on the relevance between this item and the user's history. Keep the explanation concise and objective, avoiding unnecessary sentences.
+    "explain": """You are writing a recommendation explanation.
+Use only the evidence provided below. Do not invent details.
+
 Recommended item: "{item_title}"
 User's historical interaction records: "{history}"
+User decision logic summary: "{user_cot}"
+
+Write 1-2 sentences in English (max 80 words), objective and concise.
 Return ONLY one line starting with 'answer: ' followed by the explanation. Do NOT include any chain-of-thought, analysis, or extra text."""
 }
 
@@ -62,6 +67,47 @@ def top_ids_by_pct(all_ids, pct):
     return kept
 
 
+def _clip_text(text: str, max_chars: int) -> str:
+    s = str(text or "").strip()
+    if max_chars > 0 and len(s) > max_chars:
+        return s[:max_chars].rstrip() + " ..."
+    return s
+
+
+def _load_user_cot_map(path: str, max_chars: int) -> Dict[int, str]:
+    if not path:
+        return {}
+    if not os.path.exists(path):
+        print(f"[WARN] user_cot_file not found, skip: {path}")
+        return {}
+
+    df = pd.read_csv(path)
+    if "user_id" not in df.columns:
+        print(f"[WARN] user_cot_file missing user_id, skip: {path}")
+        return {}
+
+    value_cols = [c for c in ["answer", "cot", "user_cot", "review", "explain"] if c in df.columns]
+    if not value_cols:
+        print(f"[WARN] user_cot_file has no usable text column, skip: {path}")
+        return {}
+
+    out: Dict[int, str] = {}
+    for _, row in df.iterrows():
+        try:
+            uid = int(row["user_id"])
+        except Exception:
+            continue
+        text = ""
+        for col in value_cols:
+            val = str(row.get(col, "")).strip()
+            if val and val.lower() != "nan":
+                text = val
+                break
+        if text:
+            out[uid] = _clip_text(text, max_chars)
+    return out
+
+
 def _append_rows_to_csv(csv_path: str, rows: List[Dict], header_cols: List[str]):
     if not rows:
         return
@@ -76,6 +122,8 @@ def _build_jobs(
     user_recommend_items: Dict[int, List[int]],
     meta_items: Dict[int, Dict],
     kept_item_ids: set,
+    user_cot_map: Dict[int, str],
+    max_history_items: int,
 ) -> Iterable[Dict]:
     for user_id in kept_users_sorted:
         items = user_hist.get(user_id, [])
@@ -96,16 +144,19 @@ def _build_jobs(
         if not candidates:
             continue
 
-        history_str = str(user_hist_no_last_titles)
+        history_titles = user_hist_no_last_titles[-max_history_items:] if max_history_items > 0 else user_hist_no_last_titles
+        history_str = str(history_titles)
+        user_cot = user_cot_map.get(user_id, "N/A")
         for item_id in candidates:
             item_title = meta_items[item_id]["title"]
-            prompt = en_template["explain"].format(item_title=item_title, history=history_str)
+            prompt = en_template["explain"].format(item_title=item_title, history=history_str, user_cot=user_cot)
             yield {
                 "user_id": user_id,
                 "item_id": item_id,
                 "have_review": (last_item_id is not None) and (item_id == last_item_id),
                 "history": history_str,
                 "item_title": item_title,
+                "user_cot": user_cot,
                 "prompt": prompt,
             }
 
@@ -120,6 +171,7 @@ def _run_one_job(job: Dict, api_port: int, api_model_name: str):
         "explain": str(answer_text).strip(),
         "history": job["history"],
         "item_title": job["item_title"],
+        "user_cot": job["user_cot"],
     }
 
 
@@ -156,6 +208,9 @@ def get_explain(args):
             items = [int(x) for x in items_str.split(" ") if x]
             user_recommend_items[int(user_id_str)] = items
 
+    user_cot_map = _load_user_cot_map(args.user_cot_file, args.max_user_cot_chars)
+    print(f"[Extra Input] user_cot_users={len(user_cot_map)}")
+
     print("[Top Filter] users:", end=" ")
     kept_user_ids = top_ids_by_pct(all_user_ids, args.user_top_pct)
     print("[Top Filter] items:", end=" ")
@@ -167,7 +222,7 @@ def get_explain(args):
         rec_list = user_recommend_items.get(user_id, [])[:10]
         request_count += sum(1 for it in rec_list if (it in kept_item_ids and it in meta_items))
 
-    cols = ["user_id", "item_id", "have_review", "explain", "history", "item_title"]
+    cols = ["user_id", "item_id", "have_review", "explain", "history", "item_title", "user_cot"]
     print(
         f"[API] base_url=http://127.0.0.1:{args.api_port}/v1, "
         f"model={args.api_model_name}, num_workers={num_workers}, requests_per_gen={request_count}"
@@ -193,6 +248,8 @@ def get_explain(args):
                 user_recommend_items,
                 meta_items,
                 kept_item_ids,
+                user_cot_map,
+                args.max_history_items,
             )
         )
 
@@ -257,5 +314,8 @@ if __name__ == "__main__":
     parser.add_argument("--api_port", type=int, default=6012)
     parser.add_argument("--api_model_name", type=str, default="review_summary_agent")
     parser.add_argument("--num_workers", type=int, default=32)
+    parser.add_argument("--user_cot_file", type=str, default="")
+    parser.add_argument("--max_history_items", type=int, default=30)
+    parser.add_argument("--max_user_cot_chars", type=int, default=600)
     args = parser.parse_args()
     get_explain(args)
