@@ -7,6 +7,38 @@ import shutil
 import random
 import json
 
+DEFAULT_DATASET = "amazon_industrial_and_scientific"
+
+
+def _with_dataset_subdir(path: str, dataset: str) -> str:
+    p = str(path or "").strip()
+    if (not p) or os.path.isabs(p):
+        return p
+    norm = p.replace("\\", "/")
+    for root in ("data/", "output/"):
+        if norm.startswith(root):
+            tail = norm[len(root):]
+            if tail == dataset or tail.startswith(dataset + "/"):
+                return p
+            candidate = f"{root}{dataset}/{tail}"
+            if (root == "data/") and os.path.exists(p) and (not os.path.exists(candidate)):
+                return p
+            return candidate
+    return p
+
+
+def _apply_dataset_paths(args):
+    keys = [
+        "review_path",
+        "meta_item_path",
+        "history_path",
+        "cot_save_path_prefix",
+        "cot_finetune_data_save_path",
+    ]
+    for key in keys:
+        if hasattr(args, key):
+            setattr(args, key, _with_dataset_subdir(getattr(args, key), args.dataset))
+
 finetune_cn_template = {
     "instruction": [  # 补齐 instruction & system 内容【Task1】
         "给定用户评论及历史交互，推理用户决策过程。",
@@ -104,10 +136,10 @@ def combine_cot_file(args):
     df = df.sort_values(by=['user_id', 'item_id'])
     df.to_csv(save_path, index=False)
     # 将 temp 文件保存到 output/tmp目录下
-    tmp_path = 'output/tmp/'
+    tmp_path = f'output/{args.dataset}/tmp/'
     os.makedirs(tmp_path, exist_ok=True)
     for file_path in file_paths:
-        dest_path = f'output/tmp/{os.path.basename(file_path)}'
+        dest_path = f'{tmp_path}{os.path.basename(file_path)}'
         shutil.move(file_path, dest_path)
     print(f"The cot has been saved to {save_path}, and the temporary files involved are also saved to {tmp_path}")
 
@@ -143,6 +175,8 @@ def generate_finetune_data(user_inters, item_titles, args):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
+    parser.add_argument('--dataset', type=str, default=DEFAULT_DATASET,
+                        help='数据集名称，用于自动补全 data/<dataset>/ 与 output/<dataset>/ 路径')
     # 数据读取
     parser.add_argument('--get', action='store_true', default=False)
     parser.add_argument('--review_path', type=str, default='data/review.csv')        # 评论内容文件路径
@@ -162,6 +196,7 @@ if __name__ == '__main__':
     parser.add_argument('--generate_finetune_data', action='store_true', default=False)
     parser.add_argument('--cot_finetune_data_save_path', type=str, default='output/cot.json')
     args = parser.parse_args()
+    _apply_dataset_paths(args)
     
     # 读取数据
     item_titles = read_item_title(args.meta_item_path)

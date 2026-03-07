@@ -3,6 +3,7 @@ import glob
 import json
 import os
 import sys
+import warnings
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Dict, List, Optional, Tuple
 
@@ -18,6 +19,33 @@ except Exception:
     rouge_scorer = None
 
 from call_llm_local import call_llm_no_image
+
+DEFAULT_DATASET = "amazon_industrial_and_scientific"
+
+
+def _with_dataset_subdir(path: str, dataset: str) -> str:
+    p = str(path or "").strip()
+    if (not p) or os.path.isabs(p):
+        return p
+    norm = p.replace("\\", "/")
+    for root in ("data/", "outputs/", "output/", "evaluate-result/"):
+        if norm.startswith(root):
+            tail = norm[len(root):]
+            if tail == dataset or tail.startswith(dataset + "/"):
+                return p
+            candidate = f"{root}{dataset}/{tail}"
+            if (root == "data/") and os.path.exists(p) and (not os.path.exists(candidate)):
+                return p
+            return candidate
+    return p
+
+
+def _apply_dataset_paths(args):
+    for key in ["review_file", "explain_file", "explain_pattern", "save_dir"]:
+        if hasattr(args, key):
+            v = getattr(args, key)
+            if v:
+                setattr(args, key, _with_dataset_subdir(v, args.dataset))
 
 
 # ===================== Prompts =====================
@@ -214,13 +242,18 @@ def compute_bartscore_batch(
     candidates: List[str],
     references: List[str],
     batch_size: int = 32,
+    show_progress: bool = True,
 ) -> List[float]:
     if scorer is None or len(candidates) == 0:
         return [np.nan] * len(candidates)
 
     out: List[float] = []
     try:
-        for i in range(0, len(candidates), batch_size):
+        total_batches = (len(candidates) + batch_size - 1) // batch_size
+        iterator = range(0, len(candidates), batch_size)
+        if show_progress:
+            iterator = tqdm(iterator, total=total_batches, desc="BARTScore", unit="batch")
+        for i in iterator:
             c = candidates[i:i + batch_size]
             r = references[i:i + batch_size]
             scores = scorer.score(c, r)  # candidate -> reference
@@ -236,6 +269,7 @@ def compute_bertscore_batch(
     references: List[str],
     lang: str = "en",
     batch_size: int = 32,
+    show_progress: bool = True,
 ) -> Tuple[List[float], List[float], List[float]]:
     n = len(candidates)
     if n == 0:
@@ -250,7 +284,11 @@ def compute_bertscore_batch(
     R_all: List[float] = []
     F1_all: List[float] = []
     try:
-        for i in range(0, n, batch_size):
+        total_batches = (n + batch_size - 1) // batch_size
+        iterator = range(0, n, batch_size)
+        if show_progress:
+            iterator = tqdm(iterator, total=total_batches, desc="BERTScore", unit="batch")
+        for i in iterator:
             c = candidates[i:i + batch_size]
             r = references[i:i + batch_size]
             P, R, F1 = bert_score(c, r, lang=lang)
@@ -263,8 +301,36 @@ def compute_bertscore_batch(
         return [np.nan] * n, [np.nan] * n, [np.nan] * n
 
 
-def setup_bleurt_scorer(checkpoint: str, force_cpu: bool = False):
+def setup_bleurt_scorer(
+    checkpoint: str,
+    force_cpu: bool = False,
+    backend: str = "tensorflow",
+    device: str = "cuda:0",
+):
     try:
+        if backend == "pytorch":
+            import torch
+            from bleurt_pytorch import BleurtForSequenceClassification, BleurtTokenizer  # type: ignore
+
+            model_name = checkpoint
+            # TensorFlow BLEURT local checkpoint is not usable by bleurt-pytorch; fall back to a PyTorch port.
+            if os.path.isdir(checkpoint) or checkpoint.endswith("BLEURT-20"):
+                model_name = "lucadiliello/BLEURT-20-D12"
+
+            resolved_device = "cpu" if force_cpu else device
+            tokenizer = BleurtTokenizer.from_pretrained(model_name)
+            model = BleurtForSequenceClassification.from_pretrained(model_name)
+            model.eval()
+            model.to(resolved_device)
+            max_length = getattr(model.config, "max_position_embeddings", None) or 512
+            return {
+                "backend": "pytorch",
+                "tokenizer": tokenizer,
+                "model": model,
+                "device": resolved_device,
+                "max_length": int(max_length),
+            }
+
         if force_cpu:
             os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
             if "tensorflow" in sys.modules:
@@ -276,9 +342,12 @@ def setup_bleurt_scorer(checkpoint: str, force_cpu: bool = False):
                     print(f"[WARN] cannot hide TF GPUs at runtime: {e}")
 
         from bleurt import score as bleurt_score  # type: ignore
-        return bleurt_score.BleurtScorer(checkpoint)
+        return {
+            "backend": "tensorflow",
+            "scorer": bleurt_score.BleurtScorer(checkpoint),
+        }
     except Exception as e:
-        print(f"[WARN] BLEURT init failed: {e}. Skip BLEURT.")
+        print(f"[WARN] BLEURT init failed ({backend}): {e}. Skip BLEURT.")
         return None
 
 
@@ -287,15 +356,51 @@ def compute_bleurt_batch(
     candidates: List[str],
     references: List[str],
     batch_size: int = 64,
+    show_progress: bool = True,
 ) -> List[float]:
     if scorer is None or len(candidates) == 0:
         return [np.nan] * len(candidates)
     try:
         out: List[float] = []
-        for i in range(0, len(candidates), batch_size):
+        total_batches = (len(candidates) + batch_size - 1) // batch_size
+        iterator = range(0, len(candidates), batch_size)
+        if show_progress:
+            iterator = tqdm(iterator, total=total_batches, desc="BLEURT", unit="batch")
+        for i in iterator:
             c = candidates[i:i + batch_size]
             r = references[i:i + batch_size]
-            scores = scorer.score(references=r, candidates=c)
+            if isinstance(scorer, dict) and scorer.get("backend") == "pytorch":
+                import torch
+                from transformers.utils import logging as hf_logging
+
+                tokenizer = scorer["tokenizer"]
+                model = scorer["model"]
+                resolved_device = scorer["device"]
+                max_length = int(scorer.get("max_length", 512))
+                with torch.no_grad():
+                    prev_verbosity = hf_logging.get_verbosity()
+                    with warnings.catch_warnings():
+                        warnings.filterwarnings(
+                            "ignore",
+                            message=r"Be aware, overflowing tokens are not returned.*",
+                        )
+                        try:
+                            hf_logging.set_verbosity_error()
+                            inputs = tokenizer(
+                                r,
+                                c,
+                                padding="longest",
+                                truncation=True,
+                                max_length=max_length,
+                                return_tensors="pt",
+                            )
+                        finally:
+                            hf_logging.set_verbosity(prev_verbosity)
+                    inputs = {k: v.to(resolved_device) for k, v in inputs.items()}
+                    scores = model(**inputs).logits.flatten().tolist()
+            else:
+                tf_scorer = scorer["scorer"] if isinstance(scorer, dict) else scorer
+                scores = tf_scorer.score(references=r, candidates=c)
             out.extend([float(s) for s in scores])
         return out
     except Exception as e:
@@ -381,9 +486,212 @@ SUMMARY_COLS = [
     "count_total",
     "count_with_review",
     "BLEU-1", "BLEU-2", "BLEU-3", "BLEU-4", "ROUGE-L",
-    "BERTScore-P", "BERTScore-R", "BERTScore-F1", "BartScore", "BLEURT", "GPTScore",
+    "BERTScore-P", "BERTScore-R", "BERTScore-F1", "BartScore", "BLEURT",
+    "GPTScore-RefHypo", "GPTScore-HypoRef", "GPTScore-AvgF", "GPTScore-HarmF",
     "Relevance", "Coherence", "Faithfulness", "Plausibility", "Helpfulness", "Overall",
 ]
+
+BASE_DETAIL_COLS = ["user_id", "item_id", "have_review", "explain", "reviewText"]
+LEXICAL_DETAIL_COLS = BASE_DETAIL_COLS + ["bleu1", "bleu2", "bleu3", "bleu4", "rougeL"]
+LLM_DETAIL_COLS = BASE_DETAIL_COLS + [
+    "llm_relevance", "llm_coherence", "llm_faithfulness",
+    "llm_plausibility", "llm_helpfulness", "llm_overall",
+]
+SEMANTIC_DETAIL_COLS = BASE_DETAIL_COLS + [
+    "bertscore_p", "bertscore_r", "bertscore_f1", "bartscore", "bleurt",
+    "gptscore_ref_hypo", "gptscore_hypo_ref", "gptscore_avg_f", "gptscore_harm_f",
+]
+
+SUMMARY_GROUP_COLS = {
+    "lexical": ["name", "count_total", "count_with_review", "BLEU-1", "BLEU-2", "BLEU-3", "BLEU-4", "ROUGE-L"],
+    "llm": [
+        "name", "count_total", "count_with_review",
+        "Relevance", "Coherence", "Faithfulness", "Plausibility", "Helpfulness", "Overall",
+    ],
+    "semantic": [
+        "name", "count_total", "count_with_review",
+        "BERTScore-P", "BERTScore-R", "BERTScore-F1", "BartScore", "BLEURT",
+        "GPTScore-RefHypo", "GPTScore-HypoRef", "GPTScore-AvgF", "GPTScore-HarmF",
+    ],
+}
+GROUP_METRIC_VALUE_COLS = {
+    "lexical": ["bleu1", "bleu2", "bleu3", "bleu4", "rougeL"],
+    "llm": ["llm_relevance", "llm_coherence", "llm_faithfulness", "llm_plausibility", "llm_helpfulness", "llm_overall"],
+    "semantic": [
+        "bertscore_p", "bertscore_r", "bertscore_f1", "bartscore", "bleurt",
+        "gptscore_ref_hypo", "gptscore_hypo_ref", "gptscore_avg_f", "gptscore_harm_f",
+    ],
+}
+GROUP_METRIC_RENAME = {
+    "lexical": {
+        "bleu1": "BLEU-1",
+        "bleu2": "BLEU-2",
+        "bleu3": "BLEU-3",
+        "bleu4": "BLEU-4",
+        "rougeL": "ROUGE-L",
+    },
+    "llm": {
+        "llm_relevance": "Relevance",
+        "llm_coherence": "Coherence",
+        "llm_faithfulness": "Faithfulness",
+        "llm_plausibility": "Plausibility",
+        "llm_helpfulness": "Helpfulness",
+        "llm_overall": "Overall",
+    },
+    "semantic": {
+        "bertscore_p": "BERTScore-P",
+        "bertscore_r": "BERTScore-R",
+        "bertscore_f1": "BERTScore-F1",
+        "bartscore": "BartScore",
+        "bleurt": "BLEURT",
+        "gptscore_ref_hypo": "GPTScore-RefHypo",
+        "gptscore_hypo_ref": "GPTScore-HypoRef",
+        "gptscore_avg_f": "GPTScore-AvgF",
+        "gptscore_harm_f": "GPTScore-HarmF",
+    },
+}
+
+
+def _subset_existing_cols(df: pd.DataFrame, cols: List[str]) -> pd.DataFrame:
+    keep = [c for c in cols if c in df.columns]
+    return df[keep].copy()
+
+
+def _active_metric_groups(use_llm_score: bool, enable_bartscore: bool, enable_bertscore: bool, enable_bleurt: bool) -> List[str]:
+    semantic_on = enable_bartscore or enable_bertscore or enable_bleurt
+    if use_llm_score and semantic_on:
+        return ["lexical", "llm", "semantic"]
+    if use_llm_score:
+        return ["llm"]
+    if semantic_on:
+        return ["semantic"]
+    return ["lexical"]
+
+
+def _apply_metric_group_args(args) -> None:
+    group = str(getattr(args, "metric_group", "auto") or "auto").strip().lower()
+    if group == "auto":
+        return
+    if group == "lexical":
+        args.use_llm_score = False
+        args.enable_bartscore = False
+        args.enable_bertscore = False
+        args.enable_bleurt = False
+        return
+    if group == "llm":
+        args.use_llm_score = True
+        args.enable_bartscore = False
+        args.enable_bertscore = False
+        args.enable_bleurt = False
+        return
+    if group == "semantic":
+        args.use_llm_score = False
+        args.enable_bartscore = True
+        args.enable_bertscore = True
+        args.enable_bleurt = True
+        return
+    if group == "semantic_core":
+        args.use_llm_score = False
+        args.enable_bartscore = True
+        args.enable_bertscore = True
+        args.enable_bleurt = False
+        return
+    if group == "bleurt":
+        args.use_llm_score = False
+        args.enable_bartscore = False
+        args.enable_bertscore = False
+        args.enable_bleurt = True
+        return
+    if group == "all":
+        args.use_llm_score = True
+        args.enable_bartscore = True
+        args.enable_bertscore = True
+        args.enable_bleurt = True
+        return
+    raise ValueError(f"Unsupported metric_group: {args.metric_group}")
+
+
+def _merge_detail_frames(existing: pd.DataFrame, new: pd.DataFrame, key_cols: List[str]) -> pd.DataFrame:
+    if existing.empty:
+        return new.copy()
+    if new.empty:
+        return existing.copy()
+
+    merged = existing.merge(new, on=key_cols, how="outer", suffixes=("_old", ""))
+    result = merged[key_cols].copy()
+    non_key_cols = []
+    for col in list(existing.columns) + list(new.columns):
+        if col not in key_cols and col not in non_key_cols:
+            non_key_cols.append(col)
+
+    for col in non_key_cols:
+        if col in merged.columns and f"{col}_old" in merged.columns:
+            result[col] = merged[col].combine_first(merged[f"{col}_old"])
+        elif col in merged.columns:
+            result[col] = merged[col]
+        elif f"{col}_old" in merged.columns:
+            result[col] = merged[f"{col}_old"]
+    return result
+
+
+def _write_or_merge_detail_csv(out_path: str, part: pd.DataFrame) -> None:
+    key_cols = [c for c in BASE_DETAIL_COLS if c in part.columns]
+    if os.path.exists(out_path):
+        existing = pd.read_csv(out_path)
+        if key_cols:
+            part = _merge_detail_frames(existing, part, key_cols)
+    round_float_cols_inplace(part, 4)
+    part.to_csv(out_path, index=False, encoding="utf-8", float_format="%.4f")
+    print(f"[INFO] Saved CSV: {out_path}")
+
+
+def _save_split_detail_csvs(df: pd.DataFrame, base_path: str, groups: List[str]) -> None:
+    split_defs = {
+        "lexical": LEXICAL_DETAIL_COLS,
+        "llm": LLM_DETAIL_COLS,
+        "semantic": SEMANTIC_DETAIL_COLS,
+    }
+    for prefix in groups:
+        cols = split_defs[prefix]
+        out_path = os.path.join(os.path.dirname(base_path), f"{prefix}_{os.path.basename(base_path)}")
+        part = _subset_existing_cols(df, cols)
+        _write_or_merge_detail_csv(out_path, part)
+
+
+def _group_detail_paths(save_dir: str, base_name: str, group: str) -> Dict[str, str]:
+    return {
+        "total": os.path.join(save_dir, f"{group}_detail_{base_name}.csv"),
+        "with_ref": os.path.join(save_dir, f"{group}_detail_with_ref_{base_name}.csv"),
+        "no_ref": os.path.join(save_dir, f"{group}_detail_no_ref_{base_name}.csv"),
+    }
+
+
+def _summarize_group_detail_file(path: str, group: str) -> Dict[str, float]:
+    if not os.path.exists(path):
+        return {}
+    df = pd.read_csv(path)
+    summary: Dict[str, float] = {
+        "count_total": float(len(df)),
+        "count_with_review": float(df["reviewText"].notna().sum()) if "reviewText" in df.columns else 0.0,
+    }
+    for src, dst in GROUP_METRIC_RENAME[group].items():
+        if src in df.columns:
+            summary[dst] = _nanmean(df[src])
+        else:
+            summary[dst] = np.nan
+    return summary
+
+
+def _save_group_summary(summary_df: pd.DataFrame, save_path: str, group: str) -> None:
+    cols = SUMMARY_GROUP_COLS[group]
+    part = _subset_existing_cols(summary_df, cols)
+    round_float_cols_inplace(part, 4)
+    part.to_csv(save_path, index=False, encoding="utf-8", float_format="%.4f")
+    print(f"[INFO] Saved {group} summary CSV: {save_path}")
+
+
+def _group_has_meaningful_no_ref(group: str) -> bool:
+    return group == "llm"
 
 
 def evaluate_one_file(
@@ -401,12 +709,15 @@ def evaluate_one_file(
     bert_lang: str = "en",
     bleurt_checkpoint: Optional[str] = None,
     bleurt_force_cpu: bool = False,
+    bleurt_backend: str = "tensorflow",
     batch_size_bart: int = 32,
     batch_size_bert: int = 32,
     batch_size_bleurt: int = 64,
     llm_port: int = 6009,
     llm_model_name: str = "review_summary_agent",
     num_workers: int = 1,
+    active_groups: Optional[List[str]] = None,
+    save_combined: bool = True,
 ) -> Tuple[pd.DataFrame, Dict[str, float], Dict[str, float], Dict[str, float]]:
     print(f"\n========== Evaluating: {explain_file} ==========")
 
@@ -439,7 +750,10 @@ def evaluate_one_file(
     df["bartscore"] = np.nan
     df["bleurt"] = np.nan
 
-    df["gptscore"] = np.nan  # placeholder
+    df["gptscore_ref_hypo"] = np.nan
+    df["gptscore_hypo_ref"] = np.nan
+    df["gptscore_avg_f"] = np.nan
+    df["gptscore_harm_f"] = np.nan
 
     df["llm_relevance"] = np.nan
     df["llm_coherence"] = np.nan
@@ -541,7 +855,12 @@ def evaluate_one_file(
             here = os.path.dirname(os.path.abspath(__file__))
             ckpt = bleurt_checkpoint or os.path.join(here, "BLEURT-20")
             print(f"[INFO] Init BLEURT (checkpoint={ckpt}) ...")
-            bleurt_scorer = setup_bleurt_scorer(ckpt, force_cpu=bleurt_force_cpu)
+            bleurt_scorer = setup_bleurt_scorer(
+                ckpt,
+                force_cpu=bleurt_force_cpu,
+                backend=bleurt_backend,
+                device=device,
+            )
             print("[INFO] Compute BLEURT ...")
             scores = compute_bleurt_batch(bleurt_scorer, cands, refs, batch_size=batch_size_bleurt)
             for i, s in zip(idx_with_ref, scores):
@@ -553,18 +872,26 @@ def evaluate_one_file(
     detail_with_ref_path = os.path.join(save_dir, f"detail_with_ref_{base}.csv")
     detail_no_ref_path = os.path.join(save_dir, f"detail_no_ref_{base}.csv")
 
-    round_float_cols_inplace(df, 4)
-    df.to_csv(detail_path, index=False, encoding="utf-8", float_format="%.4f")
-    print(f"[INFO] Saved detail CSV: {detail_path}")
+    groups = active_groups or ["lexical", "llm", "semantic"]
+    if save_combined:
+        round_float_cols_inplace(df, 4)
+        df.to_csv(detail_path, index=False, encoding="utf-8", float_format="%.4f")
+        print(f"[INFO] Saved detail CSV: {detail_path}")
+    _save_split_detail_csvs(df, detail_path, groups)
 
     df_with_ref = df.loc[has_ref_mask].copy()
     df_no_ref = df.loc[~has_ref_mask].copy()
     round_float_cols_inplace(df_with_ref, 4)
     round_float_cols_inplace(df_no_ref, 4)
-    df_with_ref.to_csv(detail_with_ref_path, index=False, encoding="utf-8", float_format="%.4f")
-    df_no_ref.to_csv(detail_no_ref_path, index=False, encoding="utf-8", float_format="%.4f")
-    print(f"[INFO] Saved detail CSV (with ref): {detail_with_ref_path}")
-    print(f"[INFO] Saved detail CSV (no ref): {detail_no_ref_path}")
+    if save_combined:
+        df_with_ref.to_csv(detail_with_ref_path, index=False, encoding="utf-8", float_format="%.4f")
+        df_no_ref.to_csv(detail_no_ref_path, index=False, encoding="utf-8", float_format="%.4f")
+        print(f"[INFO] Saved detail CSV (with ref): {detail_with_ref_path}")
+        print(f"[INFO] Saved detail CSV (no ref): {detail_no_ref_path}")
+    _save_split_detail_csvs(df_with_ref, detail_with_ref_path, groups)
+    no_ref_groups = [g for g in groups if _group_has_meaningful_no_ref(g)]
+    if no_ref_groups:
+        _save_split_detail_csvs(df_no_ref, detail_no_ref_path, no_ref_groups)
 
     summary: Dict[str, float] = {}
     summary["count_total"] = float(len(df))
@@ -589,7 +916,10 @@ def evaluate_one_file(
     summary["BartScore"] = _nanmean(df.loc[has_ref_mask, "bartscore"]) if has_ref_mask.any() else np.nan
     summary["BLEURT"] = _nanmean(df.loc[has_ref_mask, "bleurt"]) if has_ref_mask.any() else np.nan
 
-    summary["GPTScore"] = np.nan
+    summary["GPTScore-RefHypo"] = _nanmean(df.loc[has_ref_mask, "gptscore_ref_hypo"]) if has_ref_mask.any() else np.nan
+    summary["GPTScore-HypoRef"] = _nanmean(df.loc[has_ref_mask, "gptscore_hypo_ref"]) if has_ref_mask.any() else np.nan
+    summary["GPTScore-AvgF"] = _nanmean(df.loc[has_ref_mask, "gptscore_avg_f"]) if has_ref_mask.any() else np.nan
+    summary["GPTScore-HarmF"] = _nanmean(df.loc[has_ref_mask, "gptscore_harm_f"]) if has_ref_mask.any() else np.nan
 
     summary["Relevance"] = _nanmean(df["llm_relevance"])
     summary["Coherence"] = _nanmean(df["llm_coherence"])
@@ -620,7 +950,10 @@ def evaluate_one_file(
     with_ref_summary["BERTScore-F1"] = _nanmean(df.loc[has_ref_mask, "bertscore_f1"])
     with_ref_summary["BartScore"] = _nanmean(df.loc[has_ref_mask, "bartscore"])
     with_ref_summary["BLEURT"] = _nanmean(df.loc[has_ref_mask, "bleurt"])
-    with_ref_summary["GPTScore"] = np.nan
+    with_ref_summary["GPTScore-RefHypo"] = _nanmean(df.loc[has_ref_mask, "gptscore_ref_hypo"])
+    with_ref_summary["GPTScore-HypoRef"] = _nanmean(df.loc[has_ref_mask, "gptscore_hypo_ref"])
+    with_ref_summary["GPTScore-AvgF"] = _nanmean(df.loc[has_ref_mask, "gptscore_avg_f"])
+    with_ref_summary["GPTScore-HarmF"] = _nanmean(df.loc[has_ref_mask, "gptscore_harm_f"])
     with_ref_summary["Relevance"] = _nanmean(df.loc[has_ref_mask, "llm_relevance"])
     with_ref_summary["Coherence"] = _nanmean(df.loc[has_ref_mask, "llm_coherence"])
     with_ref_summary["Faithfulness"] = _nanmean(df.loc[has_ref_mask, "llm_faithfulness"])
@@ -642,7 +975,10 @@ def evaluate_one_file(
     no_ref_summary["BERTScore-F1"] = np.nan
     no_ref_summary["BartScore"] = np.nan
     no_ref_summary["BLEURT"] = np.nan
-    no_ref_summary["GPTScore"] = np.nan
+    no_ref_summary["GPTScore-RefHypo"] = np.nan
+    no_ref_summary["GPTScore-HypoRef"] = np.nan
+    no_ref_summary["GPTScore-AvgF"] = np.nan
+    no_ref_summary["GPTScore-HarmF"] = np.nan
     no_ref_summary["Relevance"] = np.nan
     no_ref_summary["Coherence"] = _nanmean(df.loc[no_ref_mask, "llm_coherence"])
     no_ref_summary["Faithfulness"] = np.nan
@@ -679,7 +1015,8 @@ def _build_summary_df(rows: List[Dict[str, float]]) -> pd.DataFrame:
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--review_file", type=str, default="data/reviews.csv")
+    parser.add_argument("--dataset", type=str, default=DEFAULT_DATASET)
+    parser.add_argument("--review_file", type=str, default="data/review.csv")
     parser.add_argument("--explain_file", type=str, default=None)
     parser.add_argument("--explain_pattern", type=str, default=None)
 
@@ -691,6 +1028,13 @@ def main():
 
     parser.add_argument("--use_llm_score", action="store_true", default=False)
     parser.add_argument("--use_llm", action="store_true", default=False, help="alias of --use_llm_score")
+    parser.add_argument(
+        "--metric_group",
+        type=str,
+        default="auto",
+        choices=["auto", "lexical", "llm", "semantic", "semantic_core", "bleurt", "all"],
+        help="Convenience switch for metric sets. Overrides individual metric flags when not 'auto'.",
+    )
 
     parser.add_argument("--enable_bartscore", action="store_true", default=False)
     parser.add_argument("--enable_bertscore", action="store_true", default=False)
@@ -703,6 +1047,7 @@ def main():
 
     parser.add_argument("--bleurt_checkpoint", type=str, default="")
     parser.add_argument("--bleurt_force_cpu", action="store_true", default=False)
+    parser.add_argument("--bleurt_backend", type=str, default="tensorflow", choices=["tensorflow", "pytorch"])
 
     parser.add_argument("--batch_size_bart", type=int, default=32)
     parser.add_argument("--batch_size_bert", type=int, default=32)
@@ -712,8 +1057,10 @@ def main():
     parser.add_argument("--num_workers", type=int, default=1)
 
     args = parser.parse_args()
+    _apply_dataset_paths(args)
     if args.use_llm:
         args.use_llm_score = True
+    _apply_metric_group_args(args)
 
     if args.bleurt_force_cpu:
         os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
@@ -723,6 +1070,13 @@ def main():
 
     save_dir = args.save_dir
     os.makedirs(save_dir, exist_ok=True)
+    active_groups = _active_metric_groups(
+        use_llm_score=args.use_llm_score,
+        enable_bartscore=args.enable_bartscore,
+        enable_bertscore=args.enable_bertscore,
+        enable_bleurt=args.enable_bleurt,
+    )
+    save_combined = len(active_groups) > 1
 
     # summary_file 固定为默认值（不再提供参数）
     summary_file = "summary_metrics.csv"
@@ -758,15 +1112,25 @@ def main():
             bert_lang=args.bert_lang,
             bleurt_checkpoint=bleurt_checkpoint,
             bleurt_force_cpu=args.bleurt_force_cpu,
+            bleurt_backend=args.bleurt_backend,
             batch_size_bart=args.batch_size_bart,
             batch_size_bert=args.batch_size_bert,
             batch_size_bleurt=args.batch_size_bleurt,
             llm_port=args.llm_port,
             llm_model_name=args.llm_model_name,
             num_workers=args.num_workers,
+            active_groups=active_groups,
+            save_combined=save_combined,
         )
 
         name = os.path.splitext(os.path.basename(f))[0]
+        if (not save_combined) and len(active_groups) == 1:
+            group = active_groups[0]
+            paths = _group_detail_paths(save_dir, name, group)
+            s_total = _summarize_group_detail_file(paths["total"], group)
+            s_with_ref = _summarize_group_detail_file(paths["with_ref"], group)
+            s_no_ref = _summarize_group_detail_file(paths["no_ref"], group) if _group_has_meaningful_no_ref(group) else {}
+
         row: Dict[str, float] = {"name": name}
         for k in SUMMARY_COLS:
             if k == "name":
@@ -797,12 +1161,18 @@ def main():
     summary_no_ref_path = os.path.join(save_dir, "summary_metrics_no_ref.csv")
 
     ensure_parent_dir(summary_path)
-    summary_total_df.to_csv(summary_path, index=False, encoding="utf-8", float_format="%.4f")
-    summary_with_ref_df.to_csv(summary_with_ref_path, index=False, encoding="utf-8", float_format="%.4f")
-    summary_no_ref_df.to_csv(summary_no_ref_path, index=False, encoding="utf-8", float_format="%.4f")
-    print(f"\n[INFO] Saved summary CSV: {summary_path}")
-    print(f"[INFO] Saved summary CSV (with ref): {summary_with_ref_path}")
-    print(f"[INFO] Saved summary CSV (no ref): {summary_no_ref_path}")
+    if save_combined:
+        summary_total_df.to_csv(summary_path, index=False, encoding="utf-8", float_format="%.4f")
+        summary_with_ref_df.to_csv(summary_with_ref_path, index=False, encoding="utf-8", float_format="%.4f")
+        summary_no_ref_df.to_csv(summary_no_ref_path, index=False, encoding="utf-8", float_format="%.4f")
+        print(f"\n[INFO] Saved summary CSV: {summary_path}")
+        print(f"[INFO] Saved summary CSV (with ref): {summary_with_ref_path}")
+        print(f"[INFO] Saved summary CSV (no ref): {summary_no_ref_path}")
+    for group in active_groups:
+        _save_group_summary(summary_total_df, os.path.join(save_dir, f"summary_metrics_{group}.csv"), group)
+        _save_group_summary(summary_with_ref_df, os.path.join(save_dir, f"summary_metrics_with_ref_{group}.csv"), group)
+        if _group_has_meaningful_no_ref(group):
+            _save_group_summary(summary_no_ref_df, os.path.join(save_dir, f"summary_metrics_no_ref_{group}.csv"), group)
     # Plot generation is disabled by default; keep evaluation outputs CSV-only.
 
 

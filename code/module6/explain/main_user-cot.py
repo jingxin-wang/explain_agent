@@ -10,6 +10,74 @@ from tqdm import tqdm
 
 from call_llm_local import call_llm_no_image
 
+DEFAULT_DATASET = "amazon_industrial_and_scientific"
+
+
+def _with_dataset_subdir(path: str, dataset: str) -> str:
+    p = str(path or "").strip()
+    if (not p) or os.path.isabs(p):
+        return p
+    norm = p.replace("\\", "/")
+    for root in ("data/", "outputs/", "output/"):
+        if norm.startswith(root):
+            tail = norm[len(root):]
+            if tail == dataset or tail.startswith(dataset + "/"):
+                return p
+            candidate = f"{root}{dataset}/{tail}"
+            if (root == "data/") and os.path.exists(p) and (not os.path.exists(candidate)):
+                return p
+            return candidate
+    return p
+
+
+def _resolve_external_output_path(path: str, dataset: str) -> str:
+    p = str(path or "").strip()
+    if (not p) or os.path.exists(p):
+        return p
+    norm = p.replace("\\", "/")
+    if f"/output/{dataset}/" in norm or norm.startswith(f"output/{dataset}/"):
+        return p
+    if "/output/" in norm:
+        return p.replace("/output/", f"/output/{dataset}/", 1)
+    if norm.startswith("output/"):
+        return f"output/{dataset}/" + norm[len("output/"):]
+    return p
+
+
+def _resolve_recommendation_file(path: str, dataset: str) -> str:
+    p = _with_dataset_subdir(path, dataset)
+    if p and os.path.exists(p):
+        return p
+
+    candidates = [
+        os.path.join("data", dataset, f"{dataset}_top10.txt"),
+        os.path.join("data", dataset, f"{dataset.lower()}_top10.txt"),
+        os.path.join("data", dataset, "top10.txt"),
+        p,
+    ]
+    seen = set()
+    for candidate in candidates:
+        if not candidate:
+            continue
+        norm = candidate.replace("\\", "/")
+        if norm in seen:
+            continue
+        seen.add(norm)
+        if os.path.exists(candidate):
+            return candidate
+    return p
+
+
+def _apply_dataset_paths(args):
+    keys = ["meta_item_file", "history_file", "output_dir"]
+    for key in keys:
+        if hasattr(args, key):
+            setattr(args, key, _with_dataset_subdir(getattr(args, key), args.dataset))
+    if hasattr(args, "recommendation_file"):
+        args.recommendation_file = _resolve_recommendation_file(args.recommendation_file, args.dataset)
+    if hasattr(args, "user_cot_file"):
+        args.user_cot_file = _resolve_external_output_path(args.user_cot_file, args.dataset)
+
 en_template = {
     "explain": """You are writing a recommendation explanation.
 Use only the evidence provided below. Do not invent details.
@@ -184,9 +252,9 @@ def get_explain(args):
     num_workers = max(1, int(args.num_workers))
     max_inflight = max(num_workers * 4, num_workers)
 
-    meta_item_file = "data/meta_item.csv"
-    history_file = "data/history.csv"
-    recommendation_file = "data/amazon_industrial_and_scientific_top10.txt"
+    meta_item_file = args.meta_item_file
+    history_file = args.history_file
+    recommendation_file = args.recommendation_file
 
     meta_item_df = pd.read_csv(meta_item_file)
     meta_items = meta_item_df.set_index("item_id")[["title"]].to_dict("index")
@@ -306,6 +374,7 @@ def get_explain(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
+    parser.add_argument("--dataset", type=str, default=DEFAULT_DATASET)
     parser.add_argument("--user_top_pct", type=float, default=100.0)
     parser.add_argument("--item_top_pct", type=float, default=100.0)
     parser.add_argument("--batch_size", type=int, default=200)
@@ -317,5 +386,9 @@ if __name__ == "__main__":
     parser.add_argument("--user_cot_file", type=str, default="")
     parser.add_argument("--max_history_items", type=int, default=30)
     parser.add_argument("--max_user_cot_chars", type=int, default=600)
+    parser.add_argument("--meta_item_file", type=str, default="data/meta_item.csv")
+    parser.add_argument("--history_file", type=str, default="data/history.csv")
+    parser.add_argument("--recommendation_file", type=str, default="data/amazon_industrial_and_scientific_top10.txt")
     args = parser.parse_args()
+    _apply_dataset_paths(args)
     get_explain(args)

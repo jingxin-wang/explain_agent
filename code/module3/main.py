@@ -12,6 +12,40 @@ from review_feature import extract_review_feature
 from image_feature import extract_image_feature
 from combine_item_feature import get_finetune_data
 
+DEFAULT_DATASET = "amazon_industrial_and_scientific"
+
+
+def _with_dataset_subdir(path: str, dataset: str) -> str:
+    p = str(path or "").strip()
+    if (not p) or os.path.isabs(p):
+        return p
+    norm = p.replace("\\", "/")
+    for root in ("data/", "output/"):
+        if norm.startswith(root):
+            tail = norm[len(root):]
+            if tail == dataset or tail.startswith(dataset + "/"):
+                return p
+            candidate = f"{root}{dataset}/{tail}"
+            if (root == "data/") and os.path.exists(p) and (not os.path.exists(candidate)):
+                return p
+            return candidate
+    return p
+
+
+def _apply_dataset_paths(args):
+    keys = [
+        "meta_item_path",
+        "review_path",
+        "text_attribute_feature_save_path",
+        "num_attribute_feature_save_path",
+        "review_feature_save_path_prefix",
+        "image_feature_save_path_prefix",
+        "item_feature_finetune_data_save_path",
+    ]
+    for key in keys:
+        if hasattr(args, key):
+            setattr(args, key, _with_dataset_subdir(getattr(args, key), args.dataset))
+
 def read_meta_item(meta_item_path):
     meta_item_df = pd.read_csv(meta_item_path)
     meta_items = meta_item_df.set_index('item_id')[['title', 'imageURL', 'price', 'feature', 'description', 'brand']].fillna('').to_dict('index')
@@ -128,10 +162,10 @@ def combine_feature_file(args, type):
     df = df.sort_values(by='item_id')
     df.to_csv(save_path, index=False)
     # 将 temp 文件保存到 output/tmp目录下
-    tmp_path = 'output/tmp/'
+    tmp_path = f'output/{args.dataset}/tmp/'
     os.makedirs(tmp_path, exist_ok=True)
     for file_path in file_paths:
-        dest_path = f'output/tmp/{os.path.basename(file_path)}'
+        dest_path = f'{tmp_path}{os.path.basename(file_path)}'
         shutil.move(file_path, dest_path)
     print(f"The {type} feature has been saved to {save_path}, and the temporary files involved are also saved to {tmp_path}")
 
@@ -200,6 +234,8 @@ def save_adapted_attribute(args, type):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
+    parser.add_argument('--dataset', type=str, default=DEFAULT_DATASET,
+                        help='数据集名称，用于自动补全 data/<dataset>/ 与 output/<dataset>/ 路径')
     # 元数据读取
     parser.add_argument('--meta_item_path', type=str, default='data/meta_item.csv')
     parser.add_argument('--review_path', type=str, default='data/review.csv')
@@ -228,6 +264,7 @@ if __name__ == '__main__':
     parser.add_argument('--finetune_attribute_num', type=int, default=100)
     parser.add_argument('--item_feature_finetune_data_save_path', type=str, default='output/item_feature.json')
     args = parser.parse_args()
+    _apply_dataset_paths(args)
     
     # 读取数据
     meta_items = read_meta_item(args.meta_item_path)

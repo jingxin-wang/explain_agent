@@ -10,7 +10,10 @@
 #
 # 如果你的 served-model-name 不是 module2-base，请先：
 # export MODULE2_LOCAL_BASE_MODEL=<你的served-model-name>
+# 数据集名（会自动映射到 data/<dataset>/ 与 output/<dataset>/）
+DATASET=amazon_industrial_and_scientific
 python main-small.py \
+  --dataset "$DATASET" \
   --get_good_review \
   --api_type local \
   --num_workers 8 \
@@ -31,6 +34,7 @@ python main-small.py \
 # 如果你的 served-model-name 不是 module2-reasoning，请先：
 # export MODULE2_LOCAL_REASONING_MODEL=<你的served-model-name>
 python main-small.py \
+  --dataset "$DATASET" \
   --get_cot_from_good_review \
   --api_type local \
   --num_workers 8 \
@@ -40,14 +44,19 @@ python main-small.py \
 
 # 合并 COT 分片
 python main-small.py \
+  --dataset "$DATASET" \
   --combine \
   --user_top_pct 1 \
   --item_top_pct 1
 
 # 旧模式（不推荐显存紧张场景）：每条样本内同时走两个 API
 python main-small.py \
+  --dataset "$DATASET" \
   --get \
   --api_type local \
   --save_step 50 \
   --user_top_pct 1 \
   --item_top_pct 1
+
+# 典型产物路径（示例）
+# output/amazon_industrial_and_scientific/cot_1_XXXX.csv

@@ -1,0 +1,334 @@
+# 1) 预处理（prepare_data.py 里你已经切到 Video_Games）
+cd code/preprocess
+python prepare_data.py
+# 2) 生成 SASRec 训练输入 data/Video_Games.txt（user_id item_id）
+## 直接运行
+cd /home/jingxin-wang/paper/explain_agent
+bash code/module1/SASRec/SASRec.pytorch/preprocess/run_data_transfer.sh
+## 单独跑 Video_Games
+cd /home/jingxin-wang/paper/explain_agent
+python code/module1/SASRec/SASRec.pytorch/preprocess/data_transfer.py --dataset Video_Games
+# 3) 训练 SASRec（GPU）
+cd code/module1/SASRec/SASRec.pytorch/python
+python main.py \
+  --dataset=Video_Games \
+  --train_dir=default \
+  --device=cuda \
+  --batch_size=128 \
+  --lr=0.001 \
+  --maxlen=200 \
+  --hidden_units=64 \
+  --num_blocks=2 \
+  --num_heads=2 \
+  --dropout_rate=0.2 \
+  --num_epochs=100
+
+cd /home/jingxin-wang/paper/explain_agent/code/module1/SASRec/SASRec.pytorch/python
+python recommend.py \
+  --dataset=Video_Games \
+  --state_dict_path="Video_Games_default/SASRec.epoch=100.lr=0.001.layer=2.head=2.hidden=64.maxlen=200.pth" \
+  --device=cuda \
+  --topk=10 \
+  --maxlen=200 \
+  --hidden_units=64 \
+  --num_blocks=2 \
+  --num_heads=2 \
+  --dropout_rate=0.2
+cd /home/jingxin-wang/paper/explain_agent/code/module1/SASRec/SASRec.pytorch/python
+python recommend_random.py \
+  --dataset=Video_Games \
+  --device=cuda \
+  --topk=10 \
+  --maxlen=200 \
+  --hidden_units=64 \
+  --num_blocks=2 \
+  --num_heads=2 \
+  --dropout_rate=0.2
+
+
+cd /home/jingxin-wang/paper/explain_agent/code/module2
+DATASET=Video_Games
+# 1) 先起 base 服务（端口 6006，served-model-name=module2-base）
+python main-small.py \
+  --dataset "$DATASET" \
+  --get_good_review \
+  --api_type local \
+  --num_workers 256 \
+  --good_review_save_step 10000 \
+  --user_top_pct 10 \
+  --item_top_pct 10
+# 2) 再起 reasoning 服务（端口 6008，served-model-name=module2-reasoning）
+python main-small.py \
+  --dataset "$DATASET" \
+  --get_cot_from_good_review \
+  --api_type local \
+  --num_workers 256 \
+  --save_step 10000 \
+  --user_top_pct 10 \
+  --item_top_pct 10
+# 3) 合并 CoT 分片
+python main-small.py \
+  --dataset "$DATASET" \
+  --combine
+python main-small.py \
+  --dataset "$DATASET" \
+  --generate_finetune_data \
+  --cot_finetune_data_save_path "output/$DATASET/cot.json"
+
+# Base 模型（给 good_review 阶段）
+vllm serve Qwen/Qwen2.5-7B-Instruct \
+  --port 6006 \
+  --served-model-name module2-base \
+  --gpu-memory-utilization 0.8 \
+  --max-model-len 4096 \
+  --max-num-seqs 256 \
+  --enforce-eager
+
+# Reasoning 模型（给 cot 阶段）
+vllm serve deepseek-ai/DeepSeek-R1-Distill-Qwen-7B \
+  --port 6008 \
+  --served-model-name module2-reasoning \
+  --gpu-memory-utilization 0.8 \
+  --max-model-len 4096 \
+  --max-num-seqs 256 \
+  --enforce-eager
+
+
+cd /home/jingxin-wang/paper/explain_agent
+
+cp code/module2/output/Video_Games/cot.json \
+   code/module6/LLaMA-Factory/data/cot_video_games.json
+
+cd /home/jingxin-wang/paper/explain_agent/code/module6/LLaMA-Factory
+
+USE_TF=0 llamafactory-cli train \
+  examples/train_lora/explain_agent_user_cot_video_games_lora_sft.yaml
+
+cd /home/jingxin-wang/paper/explain_agent/code/module6/LLaMA-Factory
+
+USE_TF=0 llamafactory-cli export \
+  --model_name_or_path meta-llama/Meta-Llama-3.1-8B-Instruct \
+  --adapter_name_or_path /home/jingxin-wang/paper/explain_agent/code/module6/LLaMA-Factory/models/explain_agent/user-cot/Video_Games/lora \
+  --template llama3 \
+  --finetuning_type lora \
+  --export_dir /home/jingxin-wang/paper/explain_agent/code/module6/LLaMA-Factory/models/explain_agent/user-cot/Video_Games/merged
+
+vllm serve /home/jingxin-wang/paper/explain_agent/code/module6/LLaMA-Factory/models/explain_agent/user-cot/Video_Games/merged \
+  --port 6012 \
+  --served-model-name explain_user_cot \
+  --gpu-memory-utilization 0.8 \
+  --max-model-len 4096 \
+  --max-num-seqs 256 \
+  --enforce-eager
+
+cd /home/jingxin-wang/paper/explain_agent
+
+mkdir -p code/module6/explain/data/Video_Games
+
+cp code/preprocess/outputs/Video_Games/history.csv \
+   code/module6/explain/data/Video_Games/history.csv
+
+cp code/preprocess/outputs/Video_Games/meta_item.csv \
+   code/module6/explain/data/Video_Games/meta_item.csv
+
+cp code/preprocess/outputs/Video_Games/all_review_no_line.csv \
+   code/module6/explain/data/Video_Games/review.csv
+
+cp code/module1/SASRec/SASRec.pytorch/python/Video_Games_top10.txt \
+   code/module6/explain/data/Video_Games/Video_Games_top10.txt
+
+
+cd /home/jingxin-wang/paper/explain_agent/code/module6/explain
+
+COT_FILE=$(ls ../../module2/output/Video_Games/cot_1_*.csv | sort | tail -n 1)
+echo "$COT_FILE"
+
+python main_user-cot.py \
+  --dataset Video_Games \
+  --user_top_pct 10 --item_top_pct 10 \
+  --num_generations 2 \
+  --output_dir "outputs/Video_Games/user-cot/10+10" \
+  --api_port 6012 \
+  --api_model_name explain_user_cot \
+  --num_workers 256 \
+  --user_cot_file "$COT_FILE"
+
+vllm serve meta-llama/Meta-Llama-3.1-8B-Instruct \
+  --port 6010 \
+  --served-model-name llama_base \
+  --gpu-memory-utilization 0.8 \
+  --max-model-len 4096 \
+  --max-num-seqs 256 \
+  --enforce-eager
+
+python main_no-finetune.py \
+  --dataset Video_Games \
+  --user_top_pct 10 --item_top_pct 10 \
+  --num_generations 2 \
+  --output_dir "outputs/Video_Games/base-llama/10+10" \
+  --api_port 6010 \
+  --api_model_name llama_base \
+  --num_workers 256
+
+cd /home/jingxin-wang/paper/explain_agent/code/module6/explain
+
+python eval.py \
+  --dataset Video_Games \
+  --review_file data/Video_Games/review.csv \
+  --explain_pattern "outputs/Video_Games/base-llama/10+10/recommend_explain_gen*.csv" \
+  --use_llm_score \
+  --enable_bertscore --bert_lang en \
+  --enable_bartscore --bart_repo_path "evaluate/BARTScore" --device cpu \
+  --enable_bleurt --bleurt_checkpoint "evaluate/BLEURT-20" --bleurt_force_cpu \
+  --llm_port 6013 \
+  --llm_model_name eval_agent \
+  --num_workers 256 \
+  --save_dir "evaluate-result/Video_Games/base-llama/10+10/full-metrics-cpu-with-llm"
+
+python eval.py \
+  --dataset Video_Games \
+  --review_file data/Video_Games/review.csv \
+  --explain_pattern "outputs/Video_Games/user-cot/10+10/recommend_explain_gen*.csv" \
+  --use_llm_score \
+  --enable_bertscore --bert_lang en \
+  --enable_bartscore --bart_repo_path "evaluate/BARTScore" --device cpu \
+  --enable_bleurt --bleurt_checkpoint "evaluate/BLEURT-20" --bleurt_force_cpu \
+  --llm_port 6013 \
+  --llm_model_name eval_agent \
+  --num_workers 256 \
+  --save_dir "evaluate-result/Video_Games/user-cot/10+10/full-metrics-cpu-with-llm"
+
+python compare_model_quality.py \
+  --dataset Video_Games \
+  --eval_root evaluate-result \
+  --output_csv evaluate-result/model_quality_comparison.csv \
+  --output_plot_dir evaluate-result/model_quality_plots \
+  --min_generation_ratio 0.95
+
+vllm serve Qwen/Qwen2.5-7B-Instruct   --port 6013   --served-model-name eval_agent   --gpu-memory-utilization 0.8   --max-model-len 4096   --max-num-seqs 256
+
+
+
+cd /home/jingxin-wang/paper/explain_agent/code/module6/explain
+python compare_model_quality.py \
+  --dataset Video_Games \
+  --metric_group lexical \
+  --eval_root evaluate-result \
+  --output_csv evaluate-result/model_quality_comparison_lexical.csv \
+  --output_plot_dir evaluate-result/model_quality_plots_lexical \
+  --min_generation_ratio 0.95
+
+
+python compare_model_quality.py \
+  --dataset Video_Games \
+  --metric_group llm \
+  --eval_root evaluate-result \
+  --output_csv evaluate-result/model_quality_comparison_llm.csv \
+  --output_plot_dir evaluate-result/model_quality_plots_llm \
+  --min_generation_ratio 0.95
+
+
+python compare_model_quality.py \
+  --dataset Video_Games \
+  --metric_group semantic \
+  --eval_root evaluate-result \
+  --output_csv evaluate-result/model_quality_comparison_semantic.csv \
+  --output_plot_dir evaluate-result/model_quality_plots_semantic \
+  --min_generation_ratio 0.95
+
+cd /home/jingxin-wang/paper/explain_agent/code/module6/explain
+python eval.py \
+  --dataset Video_Games \
+  --metric_group lexical \
+  --review_file data/Video_Games/review.csv \
+  --explain_pattern "outputs/Video_Games/base-llama/10+10/recommend_explain_gen*.csv" \
+  --num_workers 256 \
+  --save_dir "evaluate-result/Video_Games/base-llama/10+10/lexical"
+python eval.py \
+  --dataset Video_Games \
+  --metric_group llm \
+  --review_file data/Video_Games/review.csv \
+  --explain_pattern "outputs/Video_Games/base-llama/10+10/recommend_explain_gen*.csv" \
+  --llm_port 6013 \
+  --llm_model_name eval_agent \
+  --num_workers 256 \
+  --save_dir "evaluate-result/Video_Games/base-llama/10+10/llm"
+python eval.py \
+  --dataset Video_Games \
+  --metric_group semantic_core \
+  --review_file data/Video_Games/review.csv \
+  --explain_pattern "outputs/Video_Games/base-llama/10+10/recommend_explain_gen*.csv" \
+  --bart_repo_path "evaluate/BARTScore" \
+  --device cuda:0 \
+  --num_workers 1 \
+  --save_dir "evaluate-result/Video_Games/base-llama/10+10/semantic"
+python eval.py \
+  --dataset Video_Games \
+  --metric_group bleurt \
+  --review_file data/Video_Games/review.csv \
+  --explain_pattern "outputs/Video_Games/base-llama/10+10/recommend_explain_gen*.csv" \
+  --bleurt_backend pytorch \
+  --bleurt_checkpoint "lucadiliello/BLEURT-20-D12" \
+  --device cuda:0 \
+  --num_workers 1 \
+  --save_dir "evaluate-result/Video_Games/base-llama/10+10/semantic"
+cd /home/jingxin-wang/paper/explain_agent/code/module6/explain/evaluate/GPTScore
+python recommend_gptscore.py \
+  --review_file "../../data/Video_Games/review.csv" \
+  --explain_pattern "../../outputs/Video_Games/base-llama/10+10/recommend_explain_gen*.csv" \
+  --output_dir "../../evaluate-result/Video_Games/base-llama/10+10/gptscore" \
+  --checkpoint "google/flan-t5-xl" \
+  --device "cuda:0" \
+  --batch_size 4 \
+  --aspect quality
+
+
+cd /home/jingxin-wang/paper/explain_agent/code/module6/explain
+python eval.py \
+  --dataset Video_Games \
+  --metric_group lexical \
+  --review_file data/Video_Games/review.csv \
+  --explain_pattern "outputs/Video_Games/user-cot/10+10/recommend_explain_gen*.csv" \
+  --num_workers 256 \
+  --save_dir "evaluate-result/Video_Games/user-cot/10+10/lexical"
+
+python eval.py \
+  --dataset Video_Games \
+  --metric_group llm \
+  --review_file data/Video_Games/review.csv \
+  --explain_pattern "outputs/Video_Games/user-cot/10+10/recommend_explain_gen*.csv" \
+  --llm_port 6013 \
+  --llm_model_name eval_agent \
+  --num_workers 256 \
+  --save_dir "evaluate-result/Video_Games/user-cot/10+10/llm"
+
+python eval.py \
+  --dataset Video_Games \
+  --metric_group semantic_core \
+  --review_file data/Video_Games/review.csv \
+  --explain_pattern "outputs/Video_Games/user-cot/10+10/recommend_explain_gen*.csv" \
+  --bart_repo_path "evaluate/BARTScore" \
+  --device cuda:0 \
+  --num_workers 1 \
+  --save_dir "evaluate-result/Video_Games/user-cot/10+10/semantic"
+
+python eval.py \
+  --dataset Video_Games \
+  --metric_group bleurt \
+  --review_file data/Video_Games/review.csv \
+  --explain_pattern "outputs/Video_Games/user-cot/10+10/recommend_explain_gen*.csv" \
+  --bleurt_backend pytorch \
+  --bleurt_checkpoint "lucadiliello/BLEURT-20-D12" \
+  --device cuda:0 \
+  --num_workers 1 \
+  --save_dir "evaluate-result/Video_Games/user-cot/10+10/semantic"
+cd /home/jingxin-wang/paper/explain_agent/code/module6/explain/evaluate/GPTScore
+python recommend_gptscore.py \
+  --review_file "../../data/Video_Games/review.csv" \
+  --explain_pattern "../../outputs/Video_Games/user-cot/10+10/recommend_explain_gen*.csv" \
+  --output_dir "../../evaluate-result/Video_Games/user-cot/10+10/gptscore" \
+  --checkpoint "google/flan-t5-xl" \
+  --device "cuda:0" \
+  --batch_size 4 \
+  --aspect quality
+

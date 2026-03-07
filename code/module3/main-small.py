@@ -16,6 +16,43 @@ from attribute_feature import extract_attribute_feature
 from review_feature import extract_review_feature
 from image_feature import extract_image_feature
 from combine_item_feature import get_finetune_data
+
+DEFAULT_DATASET = "amazon_industrial_and_scientific"
+
+
+def _with_dataset_subdir(path: str, dataset: str) -> str:
+    p = str(path or "").strip()
+    if (not p) or os.path.isabs(p):
+        return p
+    norm = p.replace("\\", "/")
+    for root in ("data/", "output/"):
+        if norm.startswith(root):
+            tail = norm[len(root):]
+            if tail == dataset or tail.startswith(dataset + "/"):
+                return p
+            candidate = f"{root}{dataset}/{tail}"
+            if (root == "data/") and os.path.exists(p) and (not os.path.exists(candidate)):
+                return p
+            return candidate
+    return p
+
+
+def _apply_dataset_paths(args):
+    keys = [
+        "meta_item_path",
+        "review_path",
+        "text_attribute_feature_save_path",
+        "num_attribute_feature_save_path",
+        "review_feature_save_path_prefix",
+        "image_feature_save_path_prefix",
+        "review_base_mid_save_path_prefix",
+        "review_vision_mid_save_path_prefix",
+        "image_vision_mid_save_path_prefix",
+        "item_feature_finetune_data_save_path",
+    ]
+    for key in keys:
+        if hasattr(args, key):
+            setattr(args, key, _with_dataset_subdir(getattr(args, key), args.dataset))
 from api_module3 import call_base_llm, call_vision_llm
 from review_feature import get_item_review, filter_review, str2bool_relevance
 from item_feature_prompt_template import en_prompt_template
@@ -598,10 +635,10 @@ def combine_feature_file(args, type):
     df_all.to_csv(save_path, index=False)
 
     # 归档原分片
-    tmp_path = 'output/tmp/'
+    tmp_path = f'output/{args.dataset}/tmp/'
     os.makedirs(tmp_path, exist_ok=True)
     for _, _, file_path in chain:
-        dest_path = f'output/tmp/{os.path.basename(file_path)}'
+        dest_path = f'{tmp_path}{os.path.basename(file_path)}'
         if os.path.abspath(file_path) != os.path.abspath(save_path):
             shutil.move(file_path, dest_path)
 
@@ -767,6 +804,8 @@ def resolve_attribute_slice(feature_path, item_top_pct, start_idx_1=None, num=No
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
+    parser.add_argument('--dataset', type=str, default=DEFAULT_DATASET,
+                        help='数据集名称，用于自动补全 data/<dataset>/ 与 output/<dataset>/ 路径')
     # 元数据与评论
     parser.add_argument('--meta_item_path', type=str, default='data/meta_item.csv')
     parser.add_argument('--review_path', type=str, default='data/review.csv')
@@ -817,6 +856,7 @@ if __name__ == '__main__':
     parser.add_argument('--item_feature_finetune_data_save_path', type=str, default='output/item_feature.json')
 
     args = parser.parse_args()
+    _apply_dataset_paths(args)
     if args.num_workers < 1:
         raise ValueError('--num_workers must be >= 1')
 

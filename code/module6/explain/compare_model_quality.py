@@ -6,8 +6,46 @@ import os
 from typing import Dict, List, Tuple
 import matplotlib.pyplot as plt
 
+DEFAULT_DATASET = "amazon_industrial_and_scientific"
+
+
+def _with_dataset_subdir(path: str, dataset: str) -> str:
+    p = str(path or "").strip()
+    if (not p) or os.path.isabs(p):
+        return p
+    norm = p.replace("\\", "/")
+    for root in ("evaluate-result/",):
+        if norm.startswith(root):
+            tail = norm[len(root):]
+            if tail == dataset or tail.startswith(dataset + "/"):
+                return p
+            return f"{root}{dataset}/{tail}"
+    return p
+
 
 GEN_PREFIX = "recommend_explain_gen"
+DETAIL_FILE_PATTERNS = {
+    "all": {
+        "total": "detail_recommend_explain_gen*.csv",
+        "with_ref": "detail_with_ref_recommend_explain_gen*.csv",
+        "no_ref": "detail_no_ref_recommend_explain_gen*.csv",
+    },
+    "lexical": {
+        "total": "lexical_detail_recommend_explain_gen*.csv",
+        "with_ref": "lexical_detail_with_ref_recommend_explain_gen*.csv",
+        "no_ref": "lexical_detail_no_ref_recommend_explain_gen*.csv",
+    },
+    "llm": {
+        "total": "llm_detail_recommend_explain_gen*.csv",
+        "with_ref": "llm_detail_with_ref_recommend_explain_gen*.csv",
+        "no_ref": "llm_detail_no_ref_recommend_explain_gen*.csv",
+    },
+    "semantic": {
+        "total": "semantic_detail_recommend_explain_gen*.csv",
+        "with_ref": "semantic_detail_with_ref_recommend_explain_gen*.csv",
+        "no_ref": "semantic_detail_no_ref_recommend_explain_gen*.csv",
+    },
+}
 
 
 def _to_float(x: str) -> float:
@@ -38,8 +76,8 @@ def _discover_summary_files(eval_root: str) -> List[str]:
     return sorted(glob.glob(pattern, recursive=True))
 
 
-def _discover_model_dirs(eval_root: str) -> List[str]:
-    pattern = os.path.join(eval_root, "**", "detail_recommend_explain_gen*.csv")
+def _discover_model_dirs(eval_root: str, detail_pattern: str) -> List[str]:
+    pattern = os.path.join(eval_root, "**", detail_pattern)
     files = sorted(glob.glob(pattern, recursive=True))
     return sorted(set(os.path.dirname(p) for p in files))
 
@@ -180,6 +218,12 @@ def main():
         description="Compare explanation quality across model directories by averaging gen1..genN rows from summary_metrics.csv."
     )
     parser.add_argument(
+        "--dataset",
+        type=str,
+        default=DEFAULT_DATASET,
+        help="Dataset name used in evaluate-result/<dataset>/...",
+    )
+    parser.add_argument(
         "--eval_root",
         type=str,
         default="evaluate-result",
@@ -215,33 +259,73 @@ def main():
         default=0.95,
         help="When skipping incomplete generations, keep files with rows >= max_rows * ratio.",
     )
+    parser.add_argument(
+        "--metric_group",
+        type=str,
+        default="all",
+        choices=["all", "lexical", "llm", "semantic"],
+        help="Which metric group/detail files to aggregate and plot.",
+    )
     args = parser.parse_args()
+    args.eval_root = _with_dataset_subdir(args.eval_root, args.dataset)
+    args.output_csv = _with_dataset_subdir(args.output_csv, args.dataset)
+    args.output_plot = _with_dataset_subdir(args.output_plot, args.dataset)
+    args.output_plot_dir = _with_dataset_subdir(args.output_plot_dir, args.dataset)
 
     eval_root = os.path.abspath(args.eval_root)
-    model_dirs = _discover_model_dirs(eval_root)
+    group_patterns = DETAIL_FILE_PATTERNS[args.metric_group]
+    model_dirs = _discover_model_dirs(eval_root, group_patterns["total"])
     if not model_dirs:
-        print(f"[WARN] No detail_recommend_explain_gen*.csv found under: {eval_root}")
+        print(f"[WARN] No {group_patterns['total']} found under: {eval_root}")
         return
 
-    # total rows from detail files directly (no dependency on summary_metrics.csv)
-    detail_metric_map = {
-        "bleu1": "BLEU-1",
-        "bleu2": "BLEU-2",
-        "bleu3": "BLEU-3",
-        "bleu4": "BLEU-4",
-        "rougeL": "ROUGE-L",
-        "bertscore_p": "BERTScore-P",
-        "bertscore_r": "BERTScore-R",
-        "bertscore_f1": "BERTScore-F1",
-        "bartscore": "BartScore",
-        "bleurt": "BLEURT",
-        "llm_relevance": "Relevance",
-        "llm_coherence": "Coherence",
-        "llm_faithfulness": "Faithfulness",
-        "llm_plausibility": "Plausibility",
-        "llm_helpfulness": "Helpfulness",
-        "llm_overall": "Overall",
+    detail_metric_maps = {
+        "all": {
+            "bleu1": "BLEU-1",
+            "bleu2": "BLEU-2",
+            "bleu3": "BLEU-3",
+            "bleu4": "BLEU-4",
+            "rougeL": "ROUGE-L",
+            "bertscore_p": "BERTScore-P",
+            "bertscore_r": "BERTScore-R",
+            "bertscore_f1": "BERTScore-F1",
+            "bartscore": "BartScore",
+            "bleurt": "BLEURT",
+            "llm_relevance": "Relevance",
+            "llm_coherence": "Coherence",
+            "llm_faithfulness": "Faithfulness",
+            "llm_plausibility": "Plausibility",
+            "llm_helpfulness": "Helpfulness",
+            "llm_overall": "Overall",
+        },
+        "lexical": {
+            "bleu1": "BLEU-1",
+            "bleu2": "BLEU-2",
+            "bleu3": "BLEU-3",
+            "bleu4": "BLEU-4",
+            "rougeL": "ROUGE-L",
+        },
+        "llm": {
+            "llm_relevance": "Relevance",
+            "llm_coherence": "Coherence",
+            "llm_faithfulness": "Faithfulness",
+            "llm_plausibility": "Plausibility",
+            "llm_helpfulness": "Helpfulness",
+            "llm_overall": "Overall",
+        },
+        "semantic": {
+            "bertscore_p": "BERTScore-P",
+            "bertscore_r": "BERTScore-R",
+            "bertscore_f1": "BERTScore-F1",
+            "bartscore": "BartScore",
+            "bleurt": "BLEURT",
+            "gptscore_ref_hypo": "GPTScore-RefHypo",
+            "gptscore_hypo_ref": "GPTScore-HypoRef",
+            "gptscore_avg_f": "GPTScore-AvgF",
+            "gptscore_harm_f": "GPTScore-HarmF",
+        },
     }
+    detail_metric_map = detail_metric_maps[args.metric_group]
 
     rows: List[Dict[str, float]] = []
     for d in model_dirs:
@@ -250,7 +334,7 @@ def main():
         agg, n = _aggregate_from_detail_files(
             summary_path=fake_summary,
             eval_root=eval_root,
-            file_pattern="detail_recommend_explain_gen*.csv",
+            file_pattern=group_patterns["total"],
             metric_map=detail_metric_map,
             require_complete_generations=(not args.allow_incomplete_generations),
             min_generation_ratio=args.min_generation_ratio,
@@ -281,6 +365,10 @@ def main():
         "BERTScore-F1",
         "BartScore",
         "BLEURT",
+        "GPTScore-RefHypo",
+        "GPTScore-HypoRef",
+        "GPTScore-AvgF",
+        "GPTScore-HarmF",
         "Relevance",
         "Coherence",
         "Faithfulness",
@@ -303,11 +391,7 @@ def main():
             writer.writerow({k: _fmt(r.get(k, "")) for k in header})
 
     # Build three plot groups: total / with_ref / no_ref.
-    groups = {
-        "total": "detail_recommend_explain_gen*.csv",
-        "with_ref": "detail_with_ref_recommend_explain_gen*.csv",
-        "no_ref": "detail_no_ref_recommend_explain_gen*.csv",
-    }
+    groups = group_patterns
 
     grouped_rows: Dict[str, List[Dict[str, float]]] = {}
     for group_name, pattern in groups.items():
@@ -329,24 +413,20 @@ def main():
         grouped_rows[group_name] = g_rows
 
     # Per-metric line plots: one figure per metric for each group.
-    core_metrics = [
-        "Overall",
-        "Relevance",
-        "Coherence",
-        "Faithfulness",
-        "Plausibility",
-        "Helpfulness",
-        "BERTScore-F1",
-        "BERTScore-P",
-        "BERTScore-R",
-        "BLEURT",
-        "BartScore",
-        "ROUGE-L",
-        "BLEU-1",
-        "BLEU-2",
-        "BLEU-3",
-        "BLEU-4",
-    ]
+    core_metrics_by_group = {
+        "all": [
+            "Overall", "Relevance", "Coherence", "Faithfulness", "Plausibility", "Helpfulness",
+            "BERTScore-F1", "BERTScore-P", "BERTScore-R", "BLEURT", "BartScore",
+            "ROUGE-L", "BLEU-1", "BLEU-2", "BLEU-3", "BLEU-4",
+        ],
+        "lexical": ["ROUGE-L", "BLEU-1", "BLEU-2", "BLEU-3", "BLEU-4"],
+        "llm": ["Overall", "Relevance", "Coherence", "Faithfulness", "Plausibility", "Helpfulness"],
+        "semantic": [
+            "BERTScore-F1", "BERTScore-P", "BERTScore-R", "BLEURT", "BartScore",
+            "GPTScore-RefHypo", "GPTScore-HypoRef", "GPTScore-AvgF", "GPTScore-HarmF",
+        ],
+    }
+    core_metrics = core_metrics_by_group[args.metric_group]
     core_metrics = [m for m in core_metrics if m in header]
 
     output_plot_dir = os.path.abspath(args.output_plot_dir)
@@ -405,7 +485,7 @@ def main():
 
     print(f"[OK] Compared model dirs: {len(rows)}")
     print(f"[OK] Saved: {output_csv}")
-    print(f"[OK] Saved grouped line plots: {saved_plots} -> {output_plot_dir}")
+    print(f"[OK] Saved grouped line plots ({args.metric_group}): {saved_plots} -> {output_plot_dir}")
     print("")
     print("Top by Overall:")
     for i, r in enumerate(rows[:10], start=1):

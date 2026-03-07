@@ -11,6 +11,39 @@ import glob
 import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
+DEFAULT_DATASET = "amazon_industrial_and_scientific"
+
+
+def _with_dataset_subdir(path: str, dataset: str) -> str:
+    p = str(path or "").strip()
+    if (not p) or os.path.isabs(p):
+        return p
+    norm = p.replace("\\", "/")
+    for root in ("data/", "output/"):
+        if norm.startswith(root):
+            tail = norm[len(root):]
+            if tail == dataset or tail.startswith(dataset + "/"):
+                return p
+            candidate = f"{root}{dataset}/{tail}"
+            if (root == "data/") and os.path.exists(p) and (not os.path.exists(candidate)):
+                return p
+            return candidate
+    return p
+
+
+def _apply_dataset_paths(args):
+    keys = [
+        "review_path",
+        "meta_item_path",
+        "history_path",
+        "good_review_save_path_prefix",
+        "cot_save_path_prefix",
+        "cot_finetune_data_save_path",
+    ]
+    for key in keys:
+        if hasattr(args, key):
+            setattr(args, key, _with_dataset_subdir(getattr(args, key), args.dataset))
+
 finetune_cn_template = {
     "instruction": [
         "给定用户评论及历史交互，推理用户决策过程。",
@@ -469,10 +502,10 @@ def combine_cot_file(args):
     df_all.to_csv(save_path, index=False)
 
     # 归档原分片
-    tmp_path = 'output/tmp/'
+    tmp_path = f'output/{args.dataset}/tmp/'
     os.makedirs(tmp_path, exist_ok=True)
     for _, _, file_path in chain:
-        dest_path = f'output/tmp/{os.path.basename(file_path)}'
+        dest_path = f'{tmp_path}{os.path.basename(file_path)}'
         if os.path.abspath(file_path) != os.path.abspath(save_path):
             shutil.move(file_path, dest_path)
 
@@ -555,6 +588,8 @@ def generate_finetune_data(user_inters, item_titles, args):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
+    parser.add_argument('--dataset', type=str, default=DEFAULT_DATASET,
+                        help='数据集名称，用于自动补全 data/<dataset>/ 与 output/<dataset>/ 路径')
     # 数据读取
     parser.add_argument('--get', action='store_true', default=False,
                         help='兼容旧流程：单次同时调base+reasoning（不推荐显存紧张场景）')
@@ -602,6 +637,7 @@ if __name__ == '__main__':
                         help='仅统计符合条件的样本数量与原因分布；若未指定其它动作则统计后退出')
 
     args = parser.parse_args()
+    _apply_dataset_paths(args)
 
     if args.num_workers < 1:
         raise ValueError('--num_workers must be >= 1')
