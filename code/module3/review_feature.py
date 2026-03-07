@@ -11,11 +11,22 @@ def str2bool_relevance(relevance_str):
     if isinstance(relevance_str, bool): 
         return relevance_str
     if isinstance(relevance_str, str):
+        text = relevance_str.strip()
+        lower = text.lower()
+        if lower in {"true", "yes", "1"}:
+            return True
+        if lower in {"false", "no", "0"}:
+            return False
+        # Be tolerant to extra generated text such as "True." / "False\nbecause ..."
+        if lower.startswith("true"):
+            return True
+        if lower.startswith("false"):
+            return False
         try:
-            relevance = ast.literal_eval(relevance_str.strip().capitalize())
+            relevance = ast.literal_eval(text.capitalize())
             if isinstance(relevance, bool):
                 return relevance
-        except SyntaxError:
+        except (SyntaxError, ValueError):
             pass
     return None
 

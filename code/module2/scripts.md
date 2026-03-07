@@ -1,43 +1,33 @@
-# 阶段1：只跑 base API，筛选 good_review（可提高并发打满单模型）
-# 先启动 base 服务（示例）：
-# vllm serve output/export/module2_base \
-#   --port 6006 \
-#   --served-model-name module2-base \
-#   --gpu-memory-utilization 0.72 \
-#   --max-model-len 512 \
-#   --max-num-seqs 2 \
-#   --enforce-eager
-#
-# 如果你的 served-model-name 不是 module2-base，请先：
-# export MODULE2_LOCAL_BASE_MODEL=<你的served-model-name>
-# 数据集名（会自动映射到 data/<dataset>/ 与 output/<dataset>/）
+# 推荐方式：module2 直接使用本地 vLLM Python API，不再依赖本地 HTTP 服务
 DATASET=amazon_industrial_and_scientific
+BASE_MODEL_PATH="<YOUR_MODULE2_BASE_MODEL_PATH>"
+REASONING_MODEL_PATH="<YOUR_MODULE2_REASONING_MODEL_PATH>"
+
+# 阶段1：只跑 base，筛选 good_review
 python main-small.py \
   --dataset "$DATASET" \
   --get_good_review \
   --api_type local \
-  --num_workers 8 \
+  --text_infer_backend vllm \
+  --vllm_model_path "$BASE_MODEL_PATH" \
+  --vllm_base_max_tokens 8 \
+  --vllm_max_model_len 4096 \
+  --vllm_max_num_seqs 256 \
   --good_review_save_step 1000 \
   --user_top_pct 1 \
   --item_top_pct 1
 
-# 阶段2：停掉 base 模型，启动 reasoning 模型后继续跑（读取阶段1中间结果）
-# 先启动 reasoning 服务（示例）：
-# vllm serve output/export/module2_reasoning \
-#   --port 6008 \
-#   --served-model-name module2-reasoning \
-#   --gpu-memory-utilization 0.72 \
-#   --max-model-len 512 \
-#   --max-num-seqs 2 \
-#   --enforce-eager
-#
-# 如果你的 served-model-name 不是 module2-reasoning，请先：
-# export MODULE2_LOCAL_REASONING_MODEL=<你的served-model-name>
+# 阶段2：切到 reasoning 模型继续跑（读取阶段1中间结果）
 python main-small.py \
   --dataset "$DATASET" \
   --get_cot_from_good_review \
   --api_type local \
-  --num_workers 8 \
+  --text_infer_backend vllm \
+  --vllm_model_path "$BASE_MODEL_PATH" \
+  --vllm_reasoning_model_path "$REASONING_MODEL_PATH" \
+  --vllm_reasoning_max_tokens 256 \
+  --vllm_max_model_len 4096 \
+  --vllm_max_num_seqs 256 \
   --save_step 50 \
   --user_top_pct 1 \
   --item_top_pct 1
@@ -49,11 +39,14 @@ python main-small.py \
   --user_top_pct 1 \
   --item_top_pct 1
 
-# 旧模式（不推荐显存紧张场景）：每条样本内同时走两个 API
+# 单阶段旧流程也可直连 vLLM，但仍推荐上面的两阶段
 python main-small.py \
   --dataset "$DATASET" \
   --get \
   --api_type local \
+  --text_infer_backend vllm \
+  --vllm_model_path "$BASE_MODEL_PATH" \
+  --vllm_reasoning_model_path "$REASONING_MODEL_PATH" \
   --save_step 50 \
   --user_top_pct 1 \
   --item_top_pct 1

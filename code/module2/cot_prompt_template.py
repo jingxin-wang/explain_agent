@@ -8,11 +8,11 @@ cn_prompt_template = {
         "判断评论质量。输出格式：严格为 True 或 False。\n评论文本：'{review}'",
     ],
     "cot": [
-        "给定某用户对于某物品的评论以及该用户交互过的物品列表，推理用户购买该物品的原因（请用简洁的思考过程）。\n物品：{item_title}\n评论：{review}\n历史交互物品列表：{hist_items}\n你需要用一段连贯、自然通顺的中文回答我，不要分点。",
-        "你是一位消费者行为分析师。请基于用户对'{item_title}'留下的评论'{review}'，并结合其历史交互物品列表（{hist_items}），深入分析其购买此产品的深层原因和潜在动机（请用简洁的思考过程）。你的回答应是一段连贯、自然且富有洞察力的中文分析，最终描绘出用户的决策逻辑。",
-        "基于以下信息推理用户购买特定物品的原因：\n物品标题：{item_title}\n用户评论：{review}\n用户历史交互物品列表：{hist_items}\n请将上述信息作为整体进行综合分析，并输出一段连贯、自然且通顺的中文文本，直接阐述用户的购买动机（请用简洁的思考过程）。避免列出原因，而是将其融合成一段完整的推理。"
-        "任务：根据评论和历史物品推理购买原因（请用简洁的思考过程）。\n输入：\n物品：{item_title}\n评论：{review}\n历史物品：{hist_items}\n要求：输出一段连贯的中文推理，直接说明原因。",
-        "请根据用户对'{item_title}'的评论：'{review}'，并参考其过往的兴趣物品（{hist_items}），解读他/她选择此物背后的故事与心意（请用简洁的思考过程）。请用一段连贯、通顺的中文，细腻地推理出用户可能的心路历程与购买原因。",
+        "给定某用户对某物品的评论以及该用户交互过的物品列表，推理用户购买该物品的原因。\n物品：{item_title}\n评论：{review}\n历史交互物品列表：{hist_items}\n请用简要的思考过程作答，避免展开过多细节。最终回答保持简短、连贯，不要分点。",
+        "你是一位消费者行为分析师。请基于用户对'{item_title}'留下的评论'{review}'，并结合其历史交互物品列表（{hist_items}），推理其购买此产品的主要原因。请用简要的思考过程回答，不要写得太长，聚焦关键动机。",
+        "基于以下信息推理用户购买特定物品的原因：\n物品标题：{item_title}\n用户评论：{review}\n用户历史交互物品列表：{hist_items}\n请综合分析并直接说明购买动机。思考过程和最终回答都要简洁，避免冗长描述。"
+        "任务：根据评论和历史物品推理购买原因。\n输入：\n物品：{item_title}\n评论：{review}\n历史物品：{hist_items}\n要求：输出简短、连贯的中文推理，直接说明原因，不要展开过多。",
+        "请根据用户对'{item_title}'的评论：'{review}'，并参考其过往的兴趣物品（{hist_items}），推理他/她选择此物的主要原因。请用简要、自然的中文回答，控制篇幅，不要写得太细。",
     ],
 }
 
@@ -25,10 +25,10 @@ en_prompt_template = {
         "Judge the quality of the review. \nReview text: '{review}'\n Output format: strictly True or False, no others!",
     ],
     "cot": [
-        "Given a user's review of an item and the list of items the user has interacted with, infer the reason why the user purchased the item.(Please use a concise thinking process)\nItem: {item_title}\nReview: {review}\nList of historically interacted items: {hist_items}\nYou need to provide a coherent and naturally fluent response in English without using bullet points.",
-        "You are a consumer behavior analyst. Based on the user's review '{review}' of '{item_title}', combined with their historical interaction item list ({hist_items}), conduct an in-depth analysis of the underlying reasons and potential motivations for their purchase of this product(Please use a concise thinking process). Your response should be a coherent, natural, and insightful analysis in English, ultimately outlining the user's decision-making logic.",
-        "Based on the following information, reason about the user's motivation for purchasing a specific item(Please use a concise thinking process):\nItem Title: {item_title}\nUser Review: {review}\nList of User's Historical Interaction Items: {hist_items}\nPlease comprehensively analyze the above information as a whole and output a coherent, natural, and smooth English text that directly explains the user's purchasing motivation. Avoid listing reasons; instead, integrate them into a cohesive narrative.",
-        "Task: Infer the reason for purchase based on reviews and historical items.(Please use a concise thinking process)\nInput:\nItem: {item_title}\nReview: {review}\nHistorical items: {hist_items}\nRequirement: Output a coherent reasoning in English, directly stating the reason.",
-        "Please interpret the story and sentiment behind the user's choice of '{item_title}' based on their review: '{review}', and by referring to their past items of interest ({hist_items}). Use a coherent and smooth paragraph in English to delicately infer the user's possible thought process and reasons for purchasing. (Please use a concise thinking process)",
+        "Given a user's review of an item and the list of items the user has interacted with, infer why the user purchased the item.\nItem: {item_title}\nReview: {review}\nList of historically interacted items: {hist_items}\nUse a brief thinking process. Keep the final answer short, coherent, and without bullet points.",
+        "You are a consumer behavior analyst. Based on the user's review '{review}' of '{item_title}' and their historical interaction item list ({hist_items}), infer the main reason for the purchase. Use a concise thinking process and keep the response brief, focusing only on the key motivation.",
+        "Based on the following information, reason about the user's motivation for purchasing a specific item:\nItem Title: {item_title}\nUser Review: {review}\nList of User's Historical Interaction Items: {hist_items}\nPlease directly explain the purchasing motivation. Keep both the thinking process and the final answer concise, and avoid unnecessary detail.",
+        "Task: Infer the reason for purchase based on reviews and historical items.\nInput:\nItem: {item_title}\nReview: {review}\nHistorical items: {hist_items}\nRequirement: Output a short and coherent reasoning in English, directly stating the main reason.",
+        "Please infer the main reason behind the user's choice of '{item_title}' based on their review '{review}' and their past items of interest ({hist_items}). Use a concise and natural paragraph in English. Keep it brief and do not over-elaborate.",
     ],
 }

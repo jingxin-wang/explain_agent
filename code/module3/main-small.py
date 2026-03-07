@@ -10,6 +10,7 @@ import random
 import math
 import glob
 import re
+import hashlib
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from attribute_feature import extract_attribute_feature
@@ -49,6 +50,7 @@ def _apply_dataset_paths(args):
         "review_vision_mid_save_path_prefix",
         "image_vision_mid_save_path_prefix",
         "item_feature_finetune_data_save_path",
+        "vision_image_cache_dir",
     ]
     for key in keys:
         if hasattr(args, key):
@@ -56,6 +58,7 @@ def _apply_dataset_paths(args):
 from api_module3 import call_base_llm, call_vision_llm
 from review_feature import get_item_review, filter_review, str2bool_relevance
 from item_feature_prompt_template import en_prompt_template
+from vllm_offline import OfflineTextLLM, OfflineVisionLLM, VLLMConfig
 
 # ===================== 读取 =====================
 
@@ -253,6 +256,93 @@ def _safe_review_image_urls(image_urls_raw):
         return []
     return [u for u in image_urls_raw if isinstance(u, str) and u.strip()]
 
+
+def _cache_path_for_url(image_url: str, cache_dir: str) -> str:
+    suffix = os.path.splitext(image_url.split("?")[0])[1].lower()
+    if suffix not in {".jpg", ".jpeg", ".png", ".webp", ".bmp"}:
+        suffix = ".jpg"
+    digest = hashlib.md5(image_url.encode("utf-8")).hexdigest()
+    return os.path.join(cache_dir, f"{digest}{suffix}")
+
+
+def _download_image_to_cache(image_url: str, cache_dir: str, timeout: int):
+    try:
+        import requests
+    except ImportError as exc:
+        raise ImportError("requests is required for threaded image prefetch.") from exc
+
+    save_path = _cache_path_for_url(image_url, cache_dir)
+    if os.path.exists(save_path):
+        return image_url, save_path, True, None
+
+    try:
+        response = requests.get(image_url, timeout=timeout)
+        response.raise_for_status()
+        os.makedirs(cache_dir, exist_ok=True)
+        with open(save_path, "wb") as f:
+            f.write(response.content)
+        return image_url, save_path, False, None
+    except Exception as exc:
+        return image_url, None, False, exc
+
+
+def _prefetch_images_to_local(image_urls, args, desc):
+    valid_urls = []
+    seen = set()
+    for url in image_urls:
+        if not isinstance(url, str) or not url.strip():
+            continue
+        if url in seen:
+            continue
+        seen.add(url)
+        valid_urls.append(url)
+
+    if not valid_urls:
+        return {}
+
+    print(f"[PREFETCH] {desc}: unique_images={len(valid_urls)}, workers={args.vision_download_workers}")
+    mapping = {}
+    success_count = 0
+    cache_hit_count = 0
+    fail_count = 0
+    fail_examples = []
+    with ThreadPoolExecutor(max_workers=max(1, args.vision_download_workers)) as executor:
+        futures = {
+            executor.submit(
+                _download_image_to_cache,
+                url,
+                args.vision_image_cache_dir,
+                args.vision_download_timeout,
+            ): url
+            for url in valid_urls
+        }
+        for future in tqdm(as_completed(futures), total=len(futures), desc=f"{desc} download_images"):
+            url = futures[future]
+            try:
+                _, local_path, from_cache, err = future.result()
+                if err is not None:
+                    fail_count += 1
+                    if len(fail_examples) < max(0, args.vision_download_log_examples):
+                        fail_examples.append((url, str(err)))
+                    continue
+                mapping[url] = local_path
+                success_count += 1
+                if from_cache:
+                    cache_hit_count += 1
+            except Exception as exc:
+                fail_count += 1
+                if len(fail_examples) < max(0, args.vision_download_log_examples):
+                    fail_examples.append((url, str(exc)))
+    print(
+        f"[PREFETCH] {desc} finished: "
+        f"requested={len(valid_urls)}, success={success_count}, failed={fail_count}, cache_hit={cache_hit_count}"
+    )
+    if fail_examples:
+        print(f"[WARN] {desc} image prefetch failures (showing {len(fail_examples)} example(s)):")
+        for url, err in fail_examples:
+            print(f"[WARN]   {url} ({err})")
+    return mapping
+
 def _run_in_workers(inputs, worker_fn, num_workers, desc):
     if not inputs:
         return []
@@ -276,6 +366,362 @@ def _run_in_workers(inputs, worker_fn, num_workers, desc):
                 print(f"[WARN] {desc} failed: {exc}")
     return [x for x in out if x is not None]
 
+
+_TEXT_LLM = None
+_VISION_LLM = None
+
+
+def _get_offline_text_llm(args):
+    global _TEXT_LLM
+    if _TEXT_LLM is None:
+        if not args.vllm_model_path:
+            raise ValueError(
+                "--vllm_model_path is required when --text_infer_backend vllm is used."
+            )
+        print(
+            "[vLLM] init text model:",
+            args.vllm_model_path,
+            f"(max_model_len={args.vllm_max_model_len}, max_num_seqs={args.vllm_max_num_seqs})",
+        )
+        _TEXT_LLM = OfflineTextLLM(
+            VLLMConfig(
+                model_path=args.vllm_model_path,
+                tensor_parallel_size=args.vllm_tensor_parallel_size,
+                gpu_memory_utilization=args.vllm_gpu_memory_utilization,
+                max_model_len=args.vllm_max_model_len,
+                max_num_seqs=args.vllm_max_num_seqs,
+                dtype=args.vllm_dtype,
+            )
+        )
+    return _TEXT_LLM
+
+
+def _get_offline_vision_llm(args):
+    global _VISION_LLM
+    if _VISION_LLM is None:
+        model_path = args.vllm_vision_model_path or args.vllm_model_path
+        if not model_path:
+            raise ValueError(
+                "--vllm_vision_model_path or --vllm_model_path is required when "
+                "--vision_infer_backend vllm is used."
+            )
+        print(
+            "[vLLM] init vision model:",
+            model_path,
+            f"(max_model_len={args.vllm_max_model_len}, max_num_seqs={args.vllm_max_num_seqs}, max_images={args.vllm_max_images_per_prompt})",
+        )
+        _VISION_LLM = OfflineVisionLLM(
+            VLLMConfig(
+                model_path=model_path,
+                tensor_parallel_size=args.vllm_tensor_parallel_size,
+                gpu_memory_utilization=args.vllm_gpu_memory_utilization,
+                max_model_len=args.vllm_max_model_len,
+                max_num_seqs=args.vllm_max_num_seqs,
+                dtype=args.vllm_dtype,
+                max_images_per_prompt=args.vllm_max_images_per_prompt,
+            )
+        )
+    return _VISION_LLM
+
+
+def _close_offline_llms():
+    global _TEXT_LLM, _VISION_LLM
+    for llm in (_TEXT_LLM, _VISION_LLM):
+        if llm is None:
+            continue
+        try:
+            llm.close()
+        except Exception:
+            pass
+    _TEXT_LLM = None
+    _VISION_LLM = None
+
+
+def _extract_bool(text: str) -> bool:
+    if not isinstance(text, str):
+        return False
+    parsed = str2bool_relevance(text)
+    return parsed is True
+
+
+def _build_review_base_rows_vllm(items_slice, review_df, args):
+    llm = _get_offline_text_llm(args)
+
+    rows = []
+    relevance_prompts = []
+    relevance_meta = []
+
+    for item_id, meta_item in items_slice:
+        item_title = meta_item['title']
+        reviews = get_item_review(review_df, item_id)
+        filtered_reviews = filter_review(reviews)
+        row = {
+            'item_id': item_id,
+            'item_title': item_title,
+            'base_features': [],
+            'vision_candidates': [],
+        }
+        rows.append(row)
+        for review in filtered_reviews:
+            review_text = review['text']
+            prompt = random.choice(en_prompt_template['item_relevance']).format(
+                item_title=item_title, review=review_text
+            )
+            relevance_prompts.append(prompt)
+            relevance_meta.append({
+                'row': row,
+                'item_title': item_title,
+                'review_text': review_text,
+                'has_image': 'image' in review,
+                'image_urls': _safe_review_image_urls(review.get('image')),
+            })
+
+    relevance_outputs = llm.generate_texts(
+        relevance_prompts,
+        max_new_tokens=args.vllm_relevance_max_tokens,
+        batch_size=args.vllm_batch_size,
+        desc="[REVIEW-BASE][vLLM] item_relevance",
+    )
+
+    feature_prompts = []
+    feature_meta = []
+    for meta, output in zip(relevance_meta, relevance_outputs):
+        if not _extract_bool(output):
+            continue
+        if meta['has_image']:
+            if meta['image_urls']:
+                meta['row']['vision_candidates'].append({
+                    'review_text': meta['review_text'],
+                    'image_urls': meta['image_urls'][:args.review_image_max_num],
+                })
+            continue
+        prompt = random.choice(en_prompt_template['single_review_no_image']).format(
+            item_title=meta['item_title'],
+            single_item_review=meta['review_text'],
+        )
+        feature_prompts.append(prompt)
+        feature_meta.append(meta)
+
+    feature_outputs = llm.generate_texts(
+        feature_prompts,
+        max_new_tokens=args.vllm_feature_max_tokens,
+        batch_size=args.vllm_batch_size,
+        desc="[REVIEW-BASE][vLLM] single_review_no_image",
+    )
+
+    for meta, output in zip(feature_meta, feature_outputs):
+        if isinstance(output, str) and output.strip():
+            meta['row']['base_features'].append(output.strip())
+
+    return [
+        {
+            'item_id': row['item_id'],
+            'item_title': row['item_title'],
+            'base_features': _json_dumps(row['base_features']),
+            'vision_candidates': _json_dumps(row['vision_candidates']),
+        }
+        for row in rows
+    ]
+
+
+def _build_review_finalize_results_vllm(records, args):
+    llm = _get_offline_text_llm(args)
+
+    prompts = []
+    item_ids = []
+    empty_item_ids = []
+    for row in records:
+        item_id = int(row['item_id'])
+        base_features = _json_loads(row['base_features'], [])
+        vision_features = _json_loads(row['vision_features'], [])
+        all_features = [x for x in (base_features + vision_features) if isinstance(x, str) and x.strip()]
+        max_features = max(1, int(args.vllm_finalize_max_features))
+        max_feature_chars = max(1, int(args.vllm_finalize_max_feature_chars))
+        all_features = [x[:max_feature_chars] for x in all_features[:max_features]]
+        if not all_features:
+            empty_item_ids.append(item_id)
+            continue
+        review_feature_str = ''.join([f'{idx+1}. {f}\n' for idx, f in enumerate(all_features)])
+        prompt = random.choice(en_prompt_template['review_summary']).format(review_features=review_feature_str)
+        prompts.append(prompt)
+        item_ids.append(item_id)
+
+    outputs = llm.generate_texts(
+        prompts,
+        max_new_tokens=args.vllm_summary_max_tokens,
+        batch_size=args.vllm_batch_size,
+        desc="[REVIEW-FINAL][vLLM] review_summary",
+    )
+
+    results = list(zip(item_ids, outputs))
+    results.extend((item_id, None) for item_id in empty_item_ids)
+    return results
+
+
+def _build_image_finalize_results_vllm(records, args):
+    llm = _get_offline_text_llm(args)
+
+    prompts = []
+    item_ids = []
+    empty_item_ids = []
+    for row in records:
+        item_id = int(row['item_id'])
+        item_title = row['item_title']
+        descriptions = _json_loads(row['descriptions'], [])
+        max_features = max(1, int(args.vllm_finalize_max_features))
+        max_feature_chars = max(1, int(args.vllm_finalize_max_feature_chars))
+        descriptions = [x[:max_feature_chars] for x in descriptions[:max_features] if isinstance(x, str) and x.strip()]
+        if not descriptions:
+            empty_item_ids.append(item_id)
+            continue
+        descriptions_str = ''.join([f'{idx+1}. {d}' for idx, d in enumerate(descriptions)])
+        prompt = random.choice(en_prompt_template['image_summary']).format(
+            item_title=item_title, descriptions=descriptions_str
+        )
+        prompts.append(prompt)
+        item_ids.append(item_id)
+
+    outputs = llm.generate_texts(
+        prompts,
+        max_new_tokens=args.vllm_summary_max_tokens,
+        batch_size=args.vllm_batch_size,
+        desc="[IMAGE-FINAL][vLLM] image_summary",
+    )
+
+    results = list(zip(item_ids, outputs))
+    results.extend((item_id, '') for item_id in empty_item_ids)
+    return results
+
+
+def _build_review_vision_rows_vllm(records, args, local_image_map):
+    rows = []
+    relevance_prompts = []
+    relevance_images = []
+    relevance_meta = []
+
+    for row in records:
+        item_id = int(row['item_id'])
+        item_title = row['item_title']
+        base_features = _json_loads(row['base_features'], [])
+        vision_candidates = _json_loads(row['vision_candidates'], [])
+        out_row = {
+            'item_id': item_id,
+            'item_title': item_title,
+            'base_features': base_features,
+            'vision_features': [],
+        }
+        rows.append(out_row)
+        for cand in vision_candidates:
+            if not isinstance(cand, dict):
+                continue
+            review_text = cand.get('review_text', '')
+            image_urls = _safe_review_image_urls(cand.get('image_urls'))
+            image_urls = [local_image_map.get(url) for url in image_urls[:args.review_image_max_num]]
+            image_urls = [u for u in image_urls if isinstance(u, str) and u.strip()]
+            if not image_urls:
+                continue
+            prompt = random.choice(en_prompt_template['image_relevance']).format(
+                item_title=item_title, review=review_text
+            )
+            relevance_prompts.append(prompt)
+            relevance_images.append(image_urls[:args.review_image_max_num])
+            relevance_meta.append({
+                'row': out_row,
+                'item_title': item_title,
+                'review_text': review_text,
+                'image_urls': image_urls[:args.review_image_max_num],
+            })
+
+    llm = _get_offline_vision_llm(args)
+    relevance_outputs = llm.generate_texts(
+        relevance_prompts,
+        relevance_images,
+        max_new_tokens=args.vllm_relevance_max_tokens,
+        batch_size=args.vllm_vision_batch_size,
+        desc="[REVIEW-VISION][vLLM] image_relevance",
+    )
+
+    feature_prompts = []
+    feature_images = []
+    feature_meta = []
+    for meta, output in zip(relevance_meta, relevance_outputs):
+        if not _extract_bool(output):
+            continue
+        prompt = random.choice(en_prompt_template['single_review_with_image']).format(
+            item_title=meta['item_title'],
+            single_item_review=meta['review_text'],
+        )
+        feature_prompts.append(prompt)
+        feature_images.append(meta['image_urls'])
+        feature_meta.append(meta)
+
+    feature_outputs = llm.generate_texts(
+        feature_prompts,
+        feature_images,
+        max_new_tokens=args.vllm_feature_max_tokens,
+        batch_size=args.vllm_vision_batch_size,
+        desc="[REVIEW-VISION][vLLM] single_review_with_image",
+    )
+
+    for meta, output in zip(feature_meta, feature_outputs):
+        if isinstance(output, str) and output.strip():
+            meta['row']['vision_features'].append(output.strip())
+
+    return [
+        {
+            'item_id': row['item_id'],
+            'item_title': row['item_title'],
+            'base_features': _json_dumps(row['base_features']),
+            'vision_features': _json_dumps(row['vision_features']),
+        }
+        for row in rows
+    ]
+
+
+def _build_image_vision_rows_vllm(items_slice, args, local_image_map):
+    rows = []
+    prompts = []
+    images = []
+    metas = []
+    for item_id, meta_item in items_slice:
+        item_title = meta_item['title']
+        image_urls = _safe_item_image_urls(meta_item.get('imageURL', ''))
+        row = {
+            'item_id': item_id,
+            'item_title': item_title,
+            'descriptions': [],
+        }
+        rows.append(row)
+        local_paths = [local_image_map.get(url) for url in image_urls[:args.item_image_max_num]]
+        local_paths = [u for u in local_paths if isinstance(u, str) and u.strip()]
+        for image_url in local_paths:
+            prompt = random.choice(en_prompt_template['image_unerstanding']).format(item_title=item_title)
+            prompts.append(prompt)
+            images.append([image_url])
+            metas.append(row)
+
+    llm = _get_offline_vision_llm(args)
+    outputs = llm.generate_texts(
+        prompts,
+        images,
+        max_new_tokens=args.vllm_feature_max_tokens,
+        batch_size=args.vllm_vision_batch_size,
+        desc="[IMAGE-VISION][vLLM] image_understanding",
+    )
+
+    for row, output in zip(metas, outputs):
+        if isinstance(output, str) and output.strip():
+            row['descriptions'].append(output.strip())
+
+    return [
+        {
+            'item_id': row['item_id'],
+            'item_title': row['item_title'],
+            'descriptions': _json_dumps(row['descriptions']),
+        }
+        for row in rows
+    ]
+
 def get_and_save_review_base_stage(top_items, review_df, args):
     """
     阶段1（base-only）：
@@ -298,51 +744,54 @@ def get_and_save_review_base_stage(top_items, review_df, args):
         current_end_idx = min(current_start_idx + save_step, end_idx_total)
         items_slice = top_items[current_start_idx:current_end_idx]
 
-        def worker(x):
-            item_id, meta_item = x
-            item_title = meta_item['title']
-            reviews = get_item_review(review_df, item_id)
-            filtered_reviews = filter_review(reviews)
+        if args.text_infer_backend == 'vllm':
+            rows = _build_review_base_rows_vllm(items_slice, review_df, args)
+        else:
+            def worker(x):
+                item_id, meta_item = x
+                item_title = meta_item['title']
+                reviews = get_item_review(review_df, item_id)
+                filtered_reviews = filter_review(reviews)
 
-            base_features = []
-            vision_candidates = []
-            for review in filtered_reviews:
-                review_text = review['text']
-                item_relevance_prompt = random.choice(en_prompt_template['item_relevance']).format(
-                    item_title=item_title, review=review_text
-                )
-                is_item_relevance_str = call_base_llm(args.api_type, item_relevance_prompt)
-                is_item_relevance = str2bool_relevance(is_item_relevance_str)
-                if is_item_relevance is not True:
-                    continue
-
-                if 'image' in review:
-                    safe_urls = _safe_review_image_urls(review.get('image'))
-                    if not safe_urls:
-                        continue
-                    vision_candidates.append({
-                        'review_text': review_text,
-                        'image_urls': safe_urls[:args.review_image_max_num]
-                    })
-                else:
-                    prompt = random.choice(en_prompt_template['single_review_no_image']).format(
-                        item_title=item_title, single_item_review=review_text
+                base_features = []
+                vision_candidates = []
+                for review in filtered_reviews:
+                    review_text = review['text']
+                    item_relevance_prompt = random.choice(en_prompt_template['item_relevance']).format(
+                        item_title=item_title, review=review_text
                     )
-                    base_features.append(call_base_llm(args.api_type, prompt))
+                    is_item_relevance_str = call_base_llm(args.api_type, item_relevance_prompt)
+                    is_item_relevance = str2bool_relevance(is_item_relevance_str)
+                    if is_item_relevance is not True:
+                        continue
 
-            return {
-                'item_id': item_id,
-                'item_title': item_title,
-                'base_features': _json_dumps(base_features),
-                'vision_candidates': _json_dumps(vision_candidates),
-            }
+                    if 'image' in review:
+                        safe_urls = _safe_review_image_urls(review.get('image'))
+                        if not safe_urls:
+                            continue
+                        vision_candidates.append({
+                            'review_text': review_text,
+                            'image_urls': safe_urls[:args.review_image_max_num]
+                        })
+                    else:
+                        prompt = random.choice(en_prompt_template['single_review_no_image']).format(
+                            item_title=item_title, single_item_review=review_text
+                        )
+                        base_features.append(call_base_llm(args.api_type, prompt))
 
-        rows = _run_in_workers(
-            inputs=items_slice,
-            worker_fn=worker,
-            num_workers=args.num_workers,
-            desc=f"[REVIEW-BASE] {current_start_idx+1}-{current_end_idx}"
-        )
+                return {
+                    'item_id': item_id,
+                    'item_title': item_title,
+                    'base_features': _json_dumps(base_features),
+                    'vision_candidates': _json_dumps(vision_candidates),
+                }
+
+            rows = _run_in_workers(
+                inputs=items_slice,
+                worker_fn=worker,
+                num_workers=args.num_workers,
+                desc=f"[REVIEW-BASE] {current_start_idx+1}-{current_end_idx}"
+            )
 
         df = pd.DataFrame(rows, columns=['item_id', 'item_title', 'base_features', 'vision_candidates'])
         save_path = f'{args.review_base_mid_save_path_prefix}_{current_start_idx+1}_{current_end_idx}.{args.feature_save_path_suffix}'
@@ -372,50 +821,60 @@ def get_and_save_review_vision_stage(args):
     for s, e, fp in chain:
         in_df = pd.read_csv(fp)
         records = list(in_df.to_dict('records'))
+        if args.vision_infer_backend == 'vllm':
+            urls = []
+            for row in records:
+                vision_candidates = _json_loads(row['vision_candidates'], [])
+                for cand in vision_candidates:
+                    if not isinstance(cand, dict):
+                        continue
+                    urls.extend(_safe_review_image_urls(cand.get('image_urls'))[:args.review_image_max_num])
+            local_image_map = _prefetch_images_to_local(urls, args, desc=f"[REVIEW-VISION] {s}-{e}")
+            out_rows = _build_review_vision_rows_vllm(records, args, local_image_map)
+        else:
+            def worker(row):
+                item_id = int(row['item_id'])
+                item_title = row['item_title']
+                base_features = _json_loads(row['base_features'], [])
+                vision_candidates = _json_loads(row['vision_candidates'], [])
 
-        def worker(row):
-            item_id = int(row['item_id'])
-            item_title = row['item_title']
-            base_features = _json_loads(row['base_features'], [])
-            vision_candidates = _json_loads(row['vision_candidates'], [])
+                vision_features = []
+                for cand in vision_candidates:
+                    if not isinstance(cand, dict):
+                        continue
+                    review_text = cand.get('review_text', '')
+                    image_urls = _safe_review_image_urls(cand.get('image_urls'))
+                    if not image_urls:
+                        continue
+                    image_relevance_prompt = random.choice(en_prompt_template['image_relevance']).format(
+                        item_title=item_title, review=review_text
+                    )
+                    is_image_rel_str = call_vision_llm(args.api_type, image_relevance_prompt, image_urls[:args.review_image_max_num])
+                    if not is_image_rel_str:
+                        continue
+                    is_image_rel = str2bool_relevance(is_image_rel_str)
+                    if is_image_rel is not True:
+                        continue
+                    prompt = random.choice(en_prompt_template['single_review_with_image']).format(
+                        item_title=item_title, single_item_review=review_text
+                    )
+                    feature = call_vision_llm(args.api_type, prompt, image_urls[:args.review_image_max_num])
+                    if feature:
+                        vision_features.append(feature)
 
-            vision_features = []
-            for cand in vision_candidates:
-                if not isinstance(cand, dict):
-                    continue
-                review_text = cand.get('review_text', '')
-                image_urls = _safe_review_image_urls(cand.get('image_urls'))
-                if not image_urls:
-                    continue
-                image_relevance_prompt = random.choice(en_prompt_template['image_relevance']).format(
-                    item_title=item_title, review=review_text
-                )
-                is_image_rel_str = call_vision_llm(args.api_type, image_relevance_prompt, image_urls[:args.review_image_max_num])
-                if not is_image_rel_str:
-                    continue
-                is_image_rel = str2bool_relevance(is_image_rel_str)
-                if is_image_rel is not True:
-                    continue
-                prompt = random.choice(en_prompt_template['single_review_with_image']).format(
-                    item_title=item_title, single_item_review=review_text
-                )
-                feature = call_vision_llm(args.api_type, prompt, image_urls[:args.review_image_max_num])
-                if feature:
-                    vision_features.append(feature)
+                return {
+                    'item_id': item_id,
+                    'item_title': item_title,
+                    'base_features': _json_dumps(base_features),
+                    'vision_features': _json_dumps(vision_features),
+                }
 
-            return {
-                'item_id': item_id,
-                'item_title': item_title,
-                'base_features': _json_dumps(base_features),
-                'vision_features': _json_dumps(vision_features),
-            }
-
-        out_rows = _run_in_workers(
-            inputs=records,
-            worker_fn=worker,
-            num_workers=args.num_workers,
-            desc=f"[REVIEW-VISION] {s}-{e}"
-        )
+            out_rows = _run_in_workers(
+                inputs=records,
+                worker_fn=worker,
+                num_workers=args.num_workers,
+                desc=f"[REVIEW-VISION] {s}-{e}"
+            )
 
         out_df = pd.DataFrame(out_rows, columns=['item_id', 'item_title', 'base_features', 'vision_features'])
         save_path = f'{args.review_vision_mid_save_path_prefix}_{s}_{e}.{args.feature_save_path_suffix}'
@@ -446,23 +905,26 @@ def get_and_save_review_finalize_stage(args):
         in_df = pd.read_csv(fp)
         records = list(in_df.to_dict('records'))
 
-        def worker(row):
-            item_id = int(row['item_id'])
-            base_features = _json_loads(row['base_features'], [])
-            vision_features = _json_loads(row['vision_features'], [])
-            all_features = [x for x in (base_features + vision_features) if isinstance(x, str) and x.strip()]
-            if all_features:
-                review_feature_str = ''.join([f'{idx+1}. {f}\n' for idx, f in enumerate(all_features)])
-                summary_prompt = random.choice(en_prompt_template['review_summary']).format(review_features=review_feature_str)
-                return item_id, call_base_llm(args.api_type, summary_prompt)
-            return item_id, None
+        if args.text_infer_backend == 'vllm':
+            results = _build_review_finalize_results_vllm(records, args)
+        else:
+            def worker(row):
+                item_id = int(row['item_id'])
+                base_features = _json_loads(row['base_features'], [])
+                vision_features = _json_loads(row['vision_features'], [])
+                all_features = [x for x in (base_features + vision_features) if isinstance(x, str) and x.strip()]
+                if all_features:
+                    review_feature_str = ''.join([f'{idx+1}. {f}\n' for idx, f in enumerate(all_features)])
+                    summary_prompt = random.choice(en_prompt_template['review_summary']).format(review_features=review_feature_str)
+                    return item_id, call_base_llm(args.api_type, summary_prompt)
+                return item_id, None
 
-        results = _run_in_workers(
-            inputs=records,
-            worker_fn=worker,
-            num_workers=args.num_workers,
-            desc=f"[REVIEW-FINAL] {s}-{e}"
-        )
+            results = _run_in_workers(
+                inputs=records,
+                worker_fn=worker,
+                num_workers=args.num_workers,
+                desc=f"[REVIEW-FINAL] {s}-{e}"
+            )
         features = {item_id: feature for item_id, feature in results}
 
         batch_save_feature(
@@ -492,29 +954,39 @@ def get_and_save_image_vision_stage(top_items, args):
     for current_start_idx in range(start_idx, end_idx_total, save_step):
         current_end_idx = min(current_start_idx + save_step, end_idx_total)
         items_slice = top_items[current_start_idx:current_end_idx]
+        if args.vision_infer_backend == 'vllm':
+            urls = []
+            for _, meta_item in items_slice:
+                urls.extend(_safe_item_image_urls(meta_item.get('imageURL', ''))[:args.item_image_max_num])
+            local_image_map = _prefetch_images_to_local(
+                urls,
+                args,
+                desc=f"[IMAGE-VISION] {current_start_idx+1}-{current_end_idx}",
+            )
+            rows = _build_image_vision_rows_vllm(items_slice, args, local_image_map)
+        else:
+            def worker(x):
+                item_id, meta_item = x
+                item_title = meta_item['title']
+                image_urls = _safe_item_image_urls(meta_item.get('imageURL', ''))
+                descriptions = []
+                for image_url in image_urls[:args.item_image_max_num]:
+                    prompt = random.choice(en_prompt_template['image_unerstanding']).format(item_title=item_title)
+                    desc = call_vision_llm(args.api_type, prompt, [image_url])
+                    if desc:
+                        descriptions.append(desc)
+                return {
+                    'item_id': item_id,
+                    'item_title': item_title,
+                    'descriptions': _json_dumps(descriptions),
+                }
 
-        def worker(x):
-            item_id, meta_item = x
-            item_title = meta_item['title']
-            image_urls = _safe_item_image_urls(meta_item.get('imageURL', ''))
-            descriptions = []
-            for image_url in image_urls[:args.item_image_max_num]:
-                prompt = random.choice(en_prompt_template['image_unerstanding']).format(item_title=item_title)
-                desc = call_vision_llm(args.api_type, prompt, [image_url])
-                if desc:
-                    descriptions.append(desc)
-            return {
-                'item_id': item_id,
-                'item_title': item_title,
-                'descriptions': _json_dumps(descriptions),
-            }
-
-        rows = _run_in_workers(
-            inputs=items_slice,
-            worker_fn=worker,
-            num_workers=args.num_workers,
-            desc=f"[IMAGE-VISION] {current_start_idx+1}-{current_end_idx}"
-        )
+            rows = _run_in_workers(
+                inputs=items_slice,
+                worker_fn=worker,
+                num_workers=args.num_workers,
+                desc=f"[IMAGE-VISION] {current_start_idx+1}-{current_end_idx}"
+            )
 
         df = pd.DataFrame(rows, columns=['item_id', 'item_title', 'descriptions'])
         save_path = f'{args.image_vision_mid_save_path_prefix}_{current_start_idx+1}_{current_end_idx}.{args.feature_save_path_suffix}'
@@ -544,24 +1016,27 @@ def get_and_save_image_finalize_stage(args):
         in_df = pd.read_csv(fp)
         records = list(in_df.to_dict('records'))
 
-        def worker(row):
-            item_id = int(row['item_id'])
-            item_title = row['item_title']
-            descriptions = _json_loads(row['descriptions'], [])
-            if descriptions:
-                descriptions_str = ''.join([f'{idx+1}. {d}' for idx, d in enumerate(descriptions)])
-                summary_prompt = random.choice(en_prompt_template['image_summary']).format(
-                    item_title=item_title, descriptions=descriptions_str
-                )
-                return item_id, call_base_llm(args.api_type, summary_prompt)
-            return item_id, ''
+        if args.text_infer_backend == 'vllm':
+            results = _build_image_finalize_results_vllm(records, args)
+        else:
+            def worker(row):
+                item_id = int(row['item_id'])
+                item_title = row['item_title']
+                descriptions = _json_loads(row['descriptions'], [])
+                if descriptions:
+                    descriptions_str = ''.join([f'{idx+1}. {d}' for idx, d in enumerate(descriptions)])
+                    summary_prompt = random.choice(en_prompt_template['image_summary']).format(
+                        item_title=item_title, descriptions=descriptions_str
+                    )
+                    return item_id, call_base_llm(args.api_type, summary_prompt)
+                return item_id, ''
 
-        results = _run_in_workers(
-            inputs=records,
-            worker_fn=worker,
-            num_workers=args.num_workers,
-            desc=f"[IMAGE-FINAL] {s}-{e}"
-        )
+            results = _run_in_workers(
+                inputs=records,
+                worker_fn=worker,
+                num_workers=args.num_workers,
+                desc=f"[IMAGE-FINAL] {s}-{e}"
+            )
         features = {item_id: feature for item_id, feature in results}
 
         batch_save_feature(
@@ -641,6 +1116,29 @@ def combine_feature_file(args, type):
         dest_path = f'{tmp_path}{os.path.basename(file_path)}'
         if os.path.abspath(file_path) != os.path.abspath(save_path):
             shutil.move(file_path, dest_path)
+
+    # 归档对应链路的中间结果
+    if type == 'review':
+        mid_prefixes = [
+            args.review_base_mid_save_path_prefix,
+            args.review_vision_mid_save_path_prefix,
+        ]
+        mid_start_idx = args.item_review_start_idx
+    else:
+        mid_prefixes = [
+            args.image_vision_mid_save_path_prefix,
+        ]
+        mid_start_idx = args.item_image_start_idx
+
+    for mid_prefix in mid_prefixes:
+        try:
+            _, _, mid_chain = _combine_chain(mid_prefix, save_path_suffix, mid_start_idx)
+        except FileNotFoundError:
+            continue
+        for _, _, file_path in mid_chain:
+            dest_path = f'{tmp_path}{os.path.basename(file_path)}'
+            if os.path.exists(file_path) and os.path.abspath(file_path) != os.path.abspath(dest_path):
+                shutil.move(file_path, dest_path)
 
     print(f"The {type} feature has been saved to {save_path}, and the temporary files involved are also saved to {tmp_path}")
 
@@ -824,20 +1322,48 @@ if __name__ == '__main__':
     parser.add_argument('--get_image_finalize_stage', action='store_true', default=False)
 
     parser.add_argument('--api_type', type=str, default='local', choices=['local', 'qwen', 'deepseek'])
+    parser.add_argument('--text_infer_backend', type=str, default='api', choices=['api', 'vllm'],
+                        help='纯文本阶段（review base/finalize）使用 API 还是直接本地 vLLM 离线批推理')
+    parser.add_argument('--vision_infer_backend', type=str, default='api', choices=['api', 'vllm'],
+                        help='多模态阶段（review/image vision）使用 API 还是直接本地 vLLM 离线批推理')
     parser.add_argument('--num_workers', type=int, default=1,
                         help='同一阶段内并发请求数（按 item 并发）')
+    parser.add_argument('--vllm_model_path', type=str, default='',
+                        help='--text_infer_backend vllm 时使用的本地模型路径或 HF 模型名')
+    parser.add_argument('--vllm_vision_model_path', type=str, default='',
+                        help='--vision_infer_backend vllm 时使用的本地视觉模型路径或 HF 模型名')
+    parser.add_argument('--vllm_batch_size', type=int, default=256)
+    parser.add_argument('--vllm_vision_batch_size', type=int, default=64)
+    parser.add_argument('--vllm_tensor_parallel_size', type=int, default=1)
+    parser.add_argument('--vllm_gpu_memory_utilization', type=float, default=0.85)
+    parser.add_argument('--vllm_max_model_len', type=int, default=4096)
+    parser.add_argument('--vllm_max_num_seqs', type=int, default=256)
+    parser.add_argument('--vllm_max_images_per_prompt', type=int, default=4)
+    parser.add_argument('--vllm_dtype', type=str, default='auto')
+    parser.add_argument('--vllm_relevance_max_tokens', type=int, default=8)
+    parser.add_argument('--vllm_feature_max_tokens', type=int, default=192)
+    parser.add_argument('--vllm_summary_max_tokens', type=int, default=256)
+    parser.add_argument('--vllm_finalize_max_features', type=int, default=48,
+                        help='finalize 阶段最多保留多少条 feature / description 参与汇总')
+    parser.add_argument('--vllm_finalize_max_feature_chars', type=int, default=240,
+                        help='finalize 阶段每条 feature / description 最多保留多少字符')
+    parser.add_argument('--vision_image_cache_dir', type=str, default='output/tmp/vision_image_cache')
+    parser.add_argument('--vision_download_workers', type=int, default=16)
+    parser.add_argument('--vision_download_timeout', type=int, default=15)
+    parser.add_argument('--vision_download_log_examples', type=int, default=5,
+                        help='预下载失败时最多打印多少条失败示例；其余仅做数量汇总')
     parser.add_argument('--item_image_max_num', type=int, default=sys.maxsize)
     parser.add_argument('--review_image_max_num', type=int, default=sys.maxsize)
 
     # 特征数据保存
-    parser.add_argument('--text_attribute_feature_save_path', type=str, default='output/text_attribute_feature.csv')
-    parser.add_argument('--num_attribute_feature_save_path', type=str, default='output/num_attribute_feature.csv')
+    parser.add_argument('--text_attribute_feature_save_path', type=str, default='output/tmp/text_attribute_feature.csv')
+    parser.add_argument('--num_attribute_feature_save_path', type=str, default='output/tmp/num_attribute_feature.csv')
     parser.add_argument('--review_feature_save_path_prefix', type=str, default='output/review_feature')  # 分片前缀
     parser.add_argument('--image_feature_save_path_prefix', type=str, default='output/image_feature')    # 分片前缀
     # 串行流水中间结果前缀
-    parser.add_argument('--review_base_mid_save_path_prefix', type=str, default='output/review_base_mid')
-    parser.add_argument('--review_vision_mid_save_path_prefix', type=str, default='output/review_vision_mid')
-    parser.add_argument('--image_vision_mid_save_path_prefix', type=str, default='output/image_vision_mid')
+    parser.add_argument('--review_base_mid_save_path_prefix', type=str, default='output/tmp/review_base_mid')
+    parser.add_argument('--review_vision_mid_save_path_prefix', type=str, default='output/tmp/review_vision_mid')
+    parser.add_argument('--image_vision_mid_save_path_prefix', type=str, default='output/tmp/image_vision_mid')
     parser.add_argument('--feature_save_path_suffix', type=str, default='csv')  # 后缀
     parser.add_argument('--item_review_start_idx', type=int, default=0)  # 起始下标（相对于筛后 top 列表）
     parser.add_argument('--item_image_start_idx', type=int, default=0)   # 起始下标（相对于筛后 top 列表）
@@ -860,48 +1386,51 @@ if __name__ == '__main__':
     if args.num_workers < 1:
         raise ValueError('--num_workers must be >= 1')
 
-    # 读取
-    meta_items = read_meta_item(args.meta_item_path)
-    review_df = read_review(args.review_path)
+    try:
+        # 读取
+        meta_items = read_meta_item(args.meta_item_path)
+        review_df = read_review(args.review_path)
 
-    # Top 物品列表（用于 review/image）
-    top_items = select_top_items(meta_items, args.item_top_pct)  # list[(item_id, meta_item)]
+        # Top 物品列表（用于 review/image）
+        top_items = select_top_items(meta_items, args.item_top_pct)  # list[(item_id, meta_item)]
 
-    # 获取与保存特征
-    feature_types = args.feature_types
-    if 'attribute' in feature_types:
-        # 属性特征对 Top 过滤通常不必做（保留全量更利于下游）；若需要也可在此加选择器
-        num_features, text_features = get_feature_directly(meta_items)
-        save_attribute_feature(args.num_attribute_feature_save_path, num_features, type='num')
-        save_attribute_feature(args.text_attribute_feature_save_path, text_features, type='text')
+        # 获取与保存特征
+        feature_types = args.feature_types
+        if 'attribute' in feature_types:
+            # 属性特征对 Top 过滤通常不必做（保留全量更利于下游）；若需要也可在此加选择器
+            num_features, text_features = get_feature_directly(meta_items)
+            save_attribute_feature(args.num_attribute_feature_save_path, num_features, type='num')
+            save_attribute_feature(args.text_attribute_feature_save_path, text_features, type='text')
 
-    if 'review' in feature_types:
-        get_and_save_feature_with_llm(top_items, args, type='review', review_df=review_df)
+        if 'review' in feature_types:
+            get_and_save_feature_with_llm(top_items, args, type='review', review_df=review_df)
 
-    if 'image' in feature_types:
-        get_and_save_feature_with_llm(top_items, args, type='image')
+        if 'image' in feature_types:
+            get_and_save_feature_with_llm(top_items, args, type='image')
 
-    # 串行 API 流水（与 feature_types 独立，可单独执行）
-    if args.get_review_base_stage:
-        get_and_save_review_base_stage(top_items, review_df, args)
-    if args.get_review_vision_stage:
-        get_and_save_review_vision_stage(args)
-    if args.get_review_finalize_stage:
-        get_and_save_review_finalize_stage(args)
+        # 串行 API 流水（与 feature_types 独立，可单独执行）
+        if args.get_review_base_stage:
+            get_and_save_review_base_stage(top_items, review_df, args)
+        if args.get_review_vision_stage:
+            get_and_save_review_vision_stage(args)
+        if args.get_review_finalize_stage:
+            get_and_save_review_finalize_stage(args)
 
-    if args.get_image_vision_stage:
-        get_and_save_image_vision_stage(top_items, args)
-    if args.get_image_finalize_stage:
-        get_and_save_image_finalize_stage(args)
+        if args.get_image_vision_stage:
+            get_and_save_image_vision_stage(top_items, args)
+        if args.get_image_finalize_stage:
+            get_and_save_image_finalize_stage(args)
 
-    # 合并（连续链式）
-    if args.combine:
-        combine_types = args.combine_types
-        if 'review' in combine_types:
-            combine_feature_file(args, type='review')
-        if 'image' in combine_types:
-            combine_feature_file(args, type='image')
+        # 合并（连续链式）
+        if args.combine:
+            combine_types = args.combine_types
+            if 'review' in combine_types:
+                combine_feature_file(args, type='review')
+            if 'image' in combine_types:
+                combine_feature_file(args, type='image')
 
-    # 生成微调数据
-    if args.generate_finetune_data:
-        generate_finetune_data(meta_items, args)
+        # 生成微调数据
+        if args.generate_finetune_data:
+            generate_finetune_data(meta_items, args)
+    finally:
+        _close_offline_llms()

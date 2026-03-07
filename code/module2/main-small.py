@@ -1,7 +1,25 @@
 import argparse
 import pandas as pd
 from tqdm import tqdm
-from cot import extract_cot, judge_review_with_base_llm, extract_cot_from_reasoning
+from cot import (
+    extract_cot,
+    judge_review_with_base_llm,
+    extract_cot_from_reasoning,
+    str2bool_good_review,
+    build_good_review_prompt,
+    build_cot_prompt,
+    postprocess_reasoning_pair,
+    GOOD_REVIEW_KEEP_RATIOS,
+    REASONING_KEEP_RATIOS,
+)
+from api_module2 import (
+    configure_local_vllm,
+    close_local_vllm,
+    call_base_llm_batch,
+    call_reasoning_llm_batch,
+    is_local_vllm_enabled,
+    warmup_local_vllm,
+)
 import os
 import shutil
 import random
@@ -248,7 +266,9 @@ def get_and_save_good_review(user_inters, item_titles, review_arr, args):
                 continue
             samples.append((sample_idx, ctx['user_id'], ctx['item_id'], ctx['review']))
 
-        if args.num_workers > 1 and len(samples) > 1:
+        if is_local_vllm_enabled(args.api_type) and samples:
+            rows.extend(_run_good_review_batch_vllm(samples, args))
+        elif args.num_workers > 1 and len(samples) > 1:
             with ThreadPoolExecutor(max_workers=args.num_workers) as executor:
                 future_map = {
                     executor.submit(judge_review_with_base_llm, review_text, args.api_type): (sample_idx, user_id, item_id, review_text)
@@ -305,6 +325,137 @@ def _is_true_like(value):
     return False
 
 
+def _batched(seq, batch_size):
+    batch_size = max(1, int(batch_size))
+    for start in range(0, len(seq), batch_size):
+        yield seq[start:start + batch_size]
+
+
+def _run_good_review_batch_vllm(samples, args):
+    rows = []
+    pending = {}
+    for sample_idx, user_id, item_id, review_text in samples:
+        pending[sample_idx] = {
+            'sample_idx': sample_idx,
+            'user_id': user_id,
+            'item_id': item_id,
+            'review': review_text,
+            'is_eligible': True,
+            'is_good_review': False,
+        }
+
+    progress = tqdm(total=len(samples), desc="[GOOD][vLLM]", leave=True)
+    try:
+        for keep_ratio in GOOD_REVIEW_KEEP_RATIOS:
+            if not pending:
+                break
+            ordered_ids = list(pending.keys())
+            next_pending = {}
+            progress.set_postfix_str(f"keep={keep_ratio:.2f} pending={len(ordered_ids)}")
+            for batch_ids in _batched(ordered_ids, args.vllm_batch_size):
+                prompts = [
+                    build_good_review_prompt(pending[sample_idx]['review'], keep_ratio)
+                    for sample_idx in batch_ids
+                ]
+                try:
+                    outputs = call_base_llm_batch(args.api_type, prompts)
+                except Exception as exc:
+                    tqdm.write(f"[GOOD][WARN] batch keep_ratio={keep_ratio} failed: {exc}")
+                    for sample_idx in batch_ids:
+                        next_pending[sample_idx] = pending[sample_idx]
+                    continue
+                finalized_now = 0
+                for sample_idx, output in zip(batch_ids, outputs):
+                    parsed = str2bool_good_review(output)
+                    if parsed is None:
+                        next_pending[sample_idx] = pending[sample_idx]
+                        continue
+                    row = pending[sample_idx]
+                    row['is_good_review'] = bool(parsed)
+                    rows.append(row)
+                    finalized_now += 1
+                if finalized_now:
+                    progress.update(finalized_now)
+                progress.refresh()
+            pending = next_pending
+    finally:
+        unresolved = len(pending)
+        if unresolved:
+            progress.update(unresolved)
+        progress.close()
+
+    rows.extend(pending.values())
+    rows.sort(key=lambda x: x['sample_idx'])
+    return rows
+
+
+def _run_reasoning_batch_vllm(chunk_samples, args):
+    rows = []
+    pending = {}
+    meta = {}
+
+    for idx, (user_id, item_id, review_text, item_title, hist_items) in enumerate(chunk_samples):
+        pending[idx] = {
+            'user_id': user_id,
+            'item_id': item_id,
+            'review': review_text,
+        }
+        meta[idx] = {
+            'item_title': item_title,
+            'hist_items': hist_items,
+            'review': review_text,
+        }
+
+    progress = tqdm(total=len(chunk_samples), desc="[COT][vLLM]", leave=True)
+    try:
+        for keep_ratio in REASONING_KEEP_RATIOS:
+            if not pending:
+                break
+            ordered_ids = list(pending.keys())
+            next_pending = {}
+            progress.set_postfix_str(f"keep={keep_ratio:.2f} pending={len(ordered_ids)}")
+            for batch_ids in _batched(ordered_ids, args.vllm_reasoning_batch_size):
+                prompts = [
+                    build_cot_prompt(
+                        meta[row_id]['item_title'],
+                        meta[row_id]['hist_items'],
+                        meta[row_id]['review'],
+                        keep_ratio,
+                    )
+                    for row_id in batch_ids
+                ]
+                try:
+                    outputs = call_reasoning_llm_batch(args.api_type, prompts)
+                except Exception as exc:
+                    tqdm.write(f"[COT][WARN] batch keep_ratio={keep_ratio} failed: {exc}")
+                    for row_id in batch_ids:
+                        next_pending[row_id] = pending[row_id]
+                    continue
+                finalized_now = 0
+                for row_id, output in zip(batch_ids, outputs):
+                    cot, answer = output
+                    cot, answer = postprocess_reasoning_pair(cot, answer)
+                    if (not cot) and (not answer):
+                        next_pending[row_id] = pending[row_id]
+                        continue
+                    row = pending[row_id]
+                    row['cot'] = cot
+                    row['answer'] = answer
+                    rows.append(row)
+                    finalized_now += 1
+                if finalized_now:
+                    progress.update(finalized_now)
+                progress.refresh()
+            pending = next_pending
+    finally:
+        unresolved = len(pending)
+        if unresolved:
+            progress.set_postfix_str(f"dropped={unresolved}")
+        progress.close()
+
+    return rows
+
+
 def get_and_save_cot_from_good_review(user_inters, item_titles, args):
     """
     阶段2：读取阶段1结果，仅对 good_review==True 的样本调用 reasoning API。
@@ -348,7 +499,9 @@ def get_and_save_cot_from_good_review(user_inters, item_titles, args):
             chunk_samples.append((ctx['user_id'], ctx['item_id'], ctx['review'], ctx['item_title'], ctx['hist_items']))
 
         cot_rows = []
-        if args.num_workers > 1 and len(chunk_samples) > 1:
+        if is_local_vllm_enabled(args.api_type) and chunk_samples:
+            cot_rows = _run_reasoning_batch_vllm(chunk_samples, args)
+        elif args.num_workers > 1 and len(chunk_samples) > 1:
             with ThreadPoolExecutor(max_workers=args.num_workers) as executor:
                 future_map = {
                     executor.submit(extract_cot_from_reasoning, item_title, hist_items, review_text, args.api_type):
@@ -469,9 +622,13 @@ def combine_cot_file(args):
     save_path_prefix = args.cot_save_path_prefix
     save_path_suffix = args.cot_save_path_suffix
     start_idx_plus_1 = args.cot_start_idx + 1
+    good_review_prefix = args.good_review_save_path_prefix
+    good_review_suffix = args.good_review_save_path_suffix
 
     all_chunks = _discover_chunks(save_path_prefix, save_path_suffix)
     by_start = {s: (e, fp) for s, e, fp in all_chunks}
+    good_review_chunks = _discover_chunks(good_review_prefix, good_review_suffix)
+    good_review_by_range = {(s, e): fp for s, e, fp in good_review_chunks}
 
     chain = []
     cur_start = start_idx_plus_1
@@ -509,7 +666,19 @@ def combine_cot_file(args):
         if os.path.abspath(file_path) != os.path.abspath(save_path):
             shutil.move(file_path, dest_path)
 
-    print(f"[COMBINE] saved: {save_path} | rows={len(df_all)} | archived to {tmp_path}")
+    archived_good_review = 0
+    for s, e, _ in chain:
+        good_review_path = good_review_by_range.get((s, e))
+        if not good_review_path:
+            continue
+        dest_path = f'{tmp_path}{os.path.basename(good_review_path)}'
+        shutil.move(good_review_path, dest_path)
+        archived_good_review += 1
+
+    print(
+        f"[COMBINE] saved: {save_path} | rows={len(df_all)} | "
+        f"archived_cot_chunks={len(chain)} | archived_good_review_chunks={archived_good_review} | archived to {tmp_path}"
+    )
 
 # ===================== 生成微调数据（自动定位合并成果） =====================
 
@@ -551,7 +720,11 @@ def generate_finetune_data(user_inters, item_titles, args):
     for _, row in df.iterrows():
         user_id, item_id = int(row['user_id']), int(row['item_id'])
         review_text = row['review']
-        cot, answer = row['cot'], row['answer']
+        cot = "" if pd.isna(row['cot']) else str(row['cot']).strip()
+        answer = "" if pd.isna(row['answer']) else str(row['answer']).strip()
+
+        if (not cot) or (not answer) or (len(cot) <= len(answer)):
+            continue
 
         if item_id not in item_titles or user_id not in user_inters:
             continue
@@ -610,8 +783,25 @@ if __name__ == '__main__':
 
     # API与并发
     parser.add_argument('--api_type', type=str, default='local', choices=['local', 'qwen', 'deepseek'])
+    parser.add_argument('--text_infer_backend', type=str, default='api', choices=['api', 'vllm'],
+                        help='local 模式下使用 OpenAI 兼容 API 或直接使用本地 vLLM')
     parser.add_argument('--num_workers', type=int, default=1,
                         help='同一阶段内并发请求数（单模型多请求），用于提升GPU利用率')
+    parser.add_argument('--vllm_model_path', type=str, default='',
+                        help='--text_infer_backend vllm 时使用的 base 模型路径')
+    parser.add_argument('--vllm_reasoning_model_path', type=str, default='',
+                        help='reasoning 模型路径；为空时复用 --vllm_model_path')
+    parser.add_argument('--vllm_tensor_parallel_size', type=int, default=1)
+    parser.add_argument('--vllm_gpu_memory_utilization', type=float, default=0.85)
+    parser.add_argument('--vllm_max_model_len', type=int, default=4096)
+    parser.add_argument('--vllm_max_num_seqs', type=int, default=256)
+    parser.add_argument('--vllm_dtype', type=str, default='auto')
+    parser.add_argument('--vllm_base_max_tokens', type=int, default=8)
+    parser.add_argument('--vllm_reasoning_max_tokens', type=int, default=256)
+    parser.add_argument('--vllm_batch_size', type=int, default=64,
+                        help='离线 vLLM 在 good_review 阶段单次 generate 的内部批大小')
+    parser.add_argument('--vllm_reasoning_batch_size', type=int, default=32,
+                        help='离线 vLLM 在 cot 阶段单次 generate 的内部批大小')
 
     # good_review 阶段落盘
     parser.add_argument('--good_review_save_path_prefix', type=str, default='output/good_review')
@@ -645,55 +835,85 @@ if __name__ == '__main__':
         raise ValueError('--good_review_save_step must be >= 1')
     if args.save_step < 1:
         raise ValueError('--save_step must be >= 1')
+    if args.vllm_batch_size < 1:
+        raise ValueError('--vllm_batch_size must be >= 1')
+    if args.vllm_reasoning_batch_size < 1:
+        raise ValueError('--vllm_reasoning_batch_size must be >= 1')
+    if args.api_type == 'local' and args.text_infer_backend == 'vllm' and args.num_workers > 1:
+        print('[vLLM] text backend is vllm; force num_workers=1 to avoid concurrent access to one offline engine.')
+        args.num_workers = 1
 
-    # 读取数据
-    item_titles = read_item_title(args.meta_item_path)
-    review_arr = read_review_info(args.review_path)
-    user_inters = read_user_inters(args.history_path)
-
-    # 范围计算与过滤
-    kept_user_ids, kept_item_ids, total_users, total_items, keep_users, keep_items = compute_top_id_sets(
-        user_inters=user_inters,
-        item_titles=item_titles,
-        user_top_pct=args.user_top_pct,
-        item_top_pct=args.item_top_pct
+    configure_local_vllm(
+        enabled=(args.api_type == 'local' and args.text_infer_backend == 'vllm'),
+        base_model_path=args.vllm_model_path,
+        reasoning_model_path=args.vllm_reasoning_model_path,
+        tensor_parallel_size=args.vllm_tensor_parallel_size,
+        gpu_memory_utilization=args.vllm_gpu_memory_utilization,
+        max_model_len=args.vllm_max_model_len,
+        max_num_seqs=args.vllm_max_num_seqs,
+        dtype=args.vllm_dtype,
+        base_max_tokens=args.vllm_base_max_tokens,
+        reasoning_max_tokens=args.vllm_reasoning_max_tokens,
     )
-    review_arr = filter_reviews_by_range(review_arr, kept_user_ids, kept_item_ids)
 
-    # 统计（可与其它动作并存；若仅stat则退出）
-    if args.stat:
-        stats = stat_eligible_counts(review_arr, user_inters, item_titles)
-        print("[STAT] After pct-filter:")
-        print(f"  reviews_total_after_filter = {stats['total_after_filter']}")
-        print(f"  eligible_for_cot          = {stats['eligible']}")
-        print(f"  eligible_unique_users     = {stats['eligible_unique_users']}")
-        print(f"  eligible_unique_items     = {stats['eligible_unique_items']}")
-        print("[STAT] Exclusion breakdown:")
-        print(f"  miss_user            = {stats['miss_user']}")
-        print(f"  miss_item            = {stats['miss_item']}")
-        print(f"  not_in_user_history  = {stats['not_in_user_history']}")
-        print("[STAT] Range summary:")
-        print(f"  users_kept / total = {keep_users} / {total_users}")
-        print(f"  items_kept / total = {keep_items} / {total_items}")
-        if not (args.get or args.get_good_review or args.get_cot_from_good_review or args.combine or args.generate_finetune_data):
-            raise SystemExit(0)
+    try:
+        if args.get_good_review:
+            warmup_local_vllm(args.api_type, 'base')
+        elif args.get_cot_from_good_review:
+            warmup_local_vllm(args.api_type, 'reasoning')
+        elif args.get:
+            warmup_local_vllm(args.api_type, 'base')
 
-    # 单阶段（旧）
-    if args.get:
-        get_and_save_cot(user_inters, item_titles, review_arr, args)
+        # 读取数据
+        item_titles = read_item_title(args.meta_item_path)
+        review_arr = read_review_info(args.review_path)
+        user_inters = read_user_inters(args.history_path)
 
-    # 两阶段：第一阶段
-    if args.get_good_review:
-        get_and_save_good_review(user_inters, item_titles, review_arr, args)
+        # 范围计算与过滤
+        kept_user_ids, kept_item_ids, total_users, total_items, keep_users, keep_items = compute_top_id_sets(
+            user_inters=user_inters,
+            item_titles=item_titles,
+            user_top_pct=args.user_top_pct,
+            item_top_pct=args.item_top_pct
+        )
+        review_arr = filter_reviews_by_range(review_arr, kept_user_ids, kept_item_ids)
 
-    # 两阶段：第二阶段
-    if args.get_cot_from_good_review:
-        get_and_save_cot_from_good_review(user_inters, item_titles, args)
+        # 统计（可与其它动作并存；若仅stat则退出）
+        if args.stat:
+            stats = stat_eligible_counts(review_arr, user_inters, item_titles)
+            print("[STAT] After pct-filter:")
+            print(f"  reviews_total_after_filter = {stats['total_after_filter']}")
+            print(f"  eligible_for_cot          = {stats['eligible']}")
+            print(f"  eligible_unique_users     = {stats['eligible_unique_users']}")
+            print(f"  eligible_unique_items     = {stats['eligible_unique_items']}")
+            print("[STAT] Exclusion breakdown:")
+            print(f"  miss_user            = {stats['miss_user']}")
+            print(f"  miss_item            = {stats['miss_item']}")
+            print(f"  not_in_user_history  = {stats['not_in_user_history']}")
+            print("[STAT] Range summary:")
+            print(f"  users_kept / total = {keep_users} / {total_users}")
+            print(f"  items_kept / total = {keep_items} / {total_items}")
+            if not (args.get or args.get_good_review or args.get_cot_from_good_review or args.combine or args.generate_finetune_data):
+                raise SystemExit(0)
 
-    # 合并（连续链条）
-    if args.combine:
-        combine_cot_file(args)
+        # 单阶段（旧）
+        if args.get:
+            get_and_save_cot(user_inters, item_titles, review_arr, args)
 
-    # 生成微调数据（基于合并成果）
-    if args.generate_finetune_data:
-        generate_finetune_data(user_inters, item_titles, args)
+        # 两阶段：第一阶段
+        if args.get_good_review:
+            get_and_save_good_review(user_inters, item_titles, review_arr, args)
+
+        # 两阶段：第二阶段
+        if args.get_cot_from_good_review:
+            get_and_save_cot_from_good_review(user_inters, item_titles, args)
+
+        # 合并（连续链条）
+        if args.combine:
+            combine_cot_file(args)
+
+        # 生成微调数据（基于合并成果）
+        if args.generate_finetune_data:
+            generate_finetune_data(user_inters, item_titles, args)
+    finally:
+        close_local_vllm()
