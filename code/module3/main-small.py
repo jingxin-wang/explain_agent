@@ -11,6 +11,7 @@ import math
 import glob
 import re
 import hashlib
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from attribute_feature import extract_attribute_feature
@@ -72,18 +73,66 @@ def read_review(review_path):
 
 # ===================== Top 物品筛选 =====================
 
-def select_top_items(meta_items: dict, item_top_pct: float):
-    """按 item_id 升序，取前 item_top_pct% 物品，返回 [(item_id, meta_item), ...] 的列表"""
-    all_items = sorted(meta_items.items(), key=lambda x: x[0])  # 按 item_id 升序
-    total = len(all_items)
-    if item_top_pct >= 100:
-        keep_n = total
-    else:
-        keep_n = math.ceil(total * max(0.0, item_top_pct) / 100.0)
-    kept = all_items[:keep_n]
+def _spread_select(sorted_ids, keep_n):
+    if keep_n <= 0:
+        return []
+    if keep_n >= len(sorted_ids):
+        return list(sorted_ids)
+    positions = [round(i * (len(sorted_ids) - 1) / max(1, keep_n - 1)) for i in range(keep_n)]
+    out, seen = [], set()
+    for pos in positions:
+        cur_id = sorted_ids[pos]
+        if cur_id not in seen:
+            out.append(cur_id)
+            seen.add(cur_id)
+    if len(out) < keep_n:
+        for cur_id in sorted_ids:
+            if cur_id not in seen:
+                out.append(cur_id)
+                seen.add(cur_id)
+                if len(out) == keep_n:
+                    break
+    return out
+
+
+def _select_ids(all_ids, keep_n, activity_map, strategy):
+    sorted_ids = sorted(all_ids)
+    if keep_n >= len(sorted_ids):
+        return set(sorted_ids)
+    if strategy == 'range':
+        return set(sorted_ids[:keep_n])
+    if strategy == 'spread':
+        return set(_spread_select(sorted_ids, keep_n))
+    coverage_n = min(keep_n, max(1, int(round(keep_n * 0.7))))
+    spread_selected = _spread_select(sorted_ids, coverage_n)
+    selected = set(spread_selected)
+    remaining_ranked = sorted(
+        (cur_id for cur_id in sorted_ids if cur_id not in selected),
+        key=lambda cur_id: (-activity_map.get(cur_id, 0), cur_id)
+    )
+    for cur_id in remaining_ranked[:keep_n - len(selected)]:
+        selected.add(cur_id)
+    return selected
+
+
+def select_top_items(meta_items: dict, item_top_pct: float, strategy: str = 'hybrid', review_df=None):
+    """选择 item_top_pct% 物品。
+
+    strategy:
+    - range: 原逻辑，按 item_id 升序取前 X%
+    - spread: 在全 ID 范围均匀抽样
+    - hybrid: 默认。70% 均匀覆盖 + 30% 活跃度优先
+    """
+    all_item_ids = sorted(meta_items.keys())
+    total = len(all_item_ids)
+    keep_n = total if item_top_pct >= 100 else math.ceil(total * max(0.0, item_top_pct) / 100.0)
+    item_activity = Counter(review_df['item_id'].tolist()) if review_df is not None and 'item_id' in review_df.columns else Counter()
+    kept_item_ids = _select_ids(all_item_ids, keep_n, item_activity, strategy)
+    kept = [(item_id, meta_items[item_id]) for item_id in all_item_ids if item_id in kept_item_ids]
+    avg_activity = (sum(item_activity.get(item_id, 0) for item_id in kept_item_ids) / len(kept_item_ids)) if kept_item_ids else 0.0
     print(f"[Top Items] total={total}, keep_pct={item_top_pct}%, keep_count={keep_n}, "
-          f"max_item_id_kept={kept[-1][0] if kept else None}")
-    return kept  # list[(item_id, meta_item dict)]
+          f"strategy={strategy}, avg_item_activity={avg_activity:.2f}")
+    return kept
 
 # ===================== 属性特征（直接计算） =====================
 
@@ -1311,6 +1360,8 @@ if __name__ == '__main__':
     # Top 百分比控制（核心改动）
     parser.add_argument('--item_top_pct', type=float, default=100.0,
                         help='仅保留 item_id 升序前 X%% 的物品（用于 review/image 特征获取）')
+    parser.add_argument('--subset_strategy', type=str, default='hybrid', choices=['range', 'spread', 'hybrid'],
+                        help='top%% 子集选择策略：range=按最小ID截前X%%；spread=全范围均匀抽样；hybrid=70%%覆盖+30%%活跃优先')
 
     # 特征数据获取
     parser.add_argument('--feature_types', nargs='*', default=[], choices=['attribute', 'review', 'image'])
@@ -1392,7 +1443,7 @@ if __name__ == '__main__':
         review_df = read_review(args.review_path)
 
         # Top 物品列表（用于 review/image）
-        top_items = select_top_items(meta_items, args.item_top_pct)  # list[(item_id, meta_item)]
+        top_items = select_top_items(meta_items, args.item_top_pct, strategy=args.subset_strategy, review_df=review_df)
 
         # 获取与保存特征
         feature_types = args.feature_types

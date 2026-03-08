@@ -2,6 +2,7 @@ import argparse
 import json
 import math
 import os
+from collections import Counter
 from typing import Dict, List
 
 import pandas as pd
@@ -76,12 +77,60 @@ def _read_user_history(path: str) -> Dict[int, List[int]]:
     return user_hist
 
 
-def _compute_top_ids(user_ids, item_ids, user_top_pct: float, item_top_pct: float):
-    user_ids = sorted(user_ids)
+def _spread_select(sorted_ids, keep_n):
+    if keep_n <= 0:
+        return []
+    if keep_n >= len(sorted_ids):
+        return list(sorted_ids)
+    positions = [round(i * (len(sorted_ids) - 1) / max(1, keep_n - 1)) for i in range(keep_n)]
+    out, seen = [], set()
+    for pos in positions:
+        cur_id = sorted_ids[pos]
+        if cur_id not in seen:
+            out.append(cur_id)
+            seen.add(cur_id)
+    if len(out) < keep_n:
+        for cur_id in sorted_ids:
+            if cur_id not in seen:
+                out.append(cur_id)
+                seen.add(cur_id)
+                if len(out) == keep_n:
+                    break
+    return out
+
+
+def _select_ids(all_ids, keep_n, activity_map, strategy):
+    sorted_ids = sorted(all_ids)
+    if keep_n >= len(sorted_ids):
+        return set(sorted_ids)
+    if strategy == "range":
+        return set(sorted_ids[:keep_n])
+    if strategy == "spread":
+        return set(_spread_select(sorted_ids, keep_n))
+    coverage_n = min(keep_n, max(1, int(round(keep_n * 0.7))))
+    kept = set(_spread_select(sorted_ids, coverage_n))
+    ranked_remaining = sorted(
+        (cur_id for cur_id in sorted_ids if cur_id not in kept),
+        key=lambda cur_id: (-activity_map.get(cur_id, 0), cur_id)
+    )
+    for cur_id in ranked_remaining[:keep_n - len(kept)]:
+        kept.add(cur_id)
+    return kept
+
+
+def _compute_top_ids(user_hist, item_ids, user_top_pct: float, item_top_pct: float, strategy: str):
+    user_ids = sorted(user_hist.keys())
     item_ids = sorted(item_ids)
     keep_users = len(user_ids) if user_top_pct >= 100 else math.ceil(len(user_ids) * max(0.0, user_top_pct) / 100.0)
     keep_items = len(item_ids) if item_top_pct >= 100 else math.ceil(len(item_ids) * max(0.0, item_top_pct) / 100.0)
-    return set(user_ids[:keep_users]), set(item_ids[:keep_items])
+    user_activity = {user_id: len(items) for user_id, items in user_hist.items()}
+    item_activity = Counter()
+    for items in user_hist.values():
+        item_activity.update(items)
+    return (
+        _select_ids(user_ids, keep_users, user_activity, strategy),
+        _select_ids(item_ids, keep_items, item_activity, strategy),
+    )
 
 
 def _load_user_cot_map(path: str, max_chars: int) -> Dict[int, str]:
@@ -180,10 +229,11 @@ def build_datasets(args):
     user_hist = _read_user_history(args.history_file)
 
     kept_users, kept_items = _compute_top_ids(
-        user_hist.keys(),
+        user_hist,
         meta_items.keys(),
         args.user_top_pct,
         args.item_top_pct,
+        args.subset_strategy,
     )
 
     user_cot_map = _load_user_cot_map(args.user_cot_file, args.max_user_cot_chars)
@@ -283,6 +333,7 @@ if __name__ == "__main__":
     parser.add_argument("--dataset", type=str, default=DEFAULT_DATASET)
     parser.add_argument("--user_top_pct", type=float, default=100.0)
     parser.add_argument("--item_top_pct", type=float, default=100.0)
+    parser.add_argument("--subset_strategy", type=str, default="hybrid", choices=["range", "spread", "hybrid"])
     parser.add_argument("--review_file", type=str, default="data/review.csv")
     parser.add_argument("--meta_item_file", type=str, default="data/meta_item.csv")
     parser.add_argument("--history_file", type=str, default="data/history.csv")

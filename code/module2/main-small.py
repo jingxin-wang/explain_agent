@@ -27,6 +27,7 @@ import json
 import math
 import glob
 import re
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 DEFAULT_DATASET = "amazon_industrial_and_scientific"
@@ -123,25 +124,92 @@ def read_user_inters(path):
 
 # ===================== 范围计算与过滤 =====================
 
-def compute_top_id_sets(user_inters, item_titles, user_top_pct, item_top_pct):
-    """根据百分比，计算应保留的用户/物品ID集合（按ID升序排名取前X%）"""
-    # 用户集合
+def _spread_select(sorted_ids, keep_n):
+    if keep_n <= 0:
+        return []
+    if keep_n >= len(sorted_ids):
+        return list(sorted_ids)
+    positions = [round(i * (len(sorted_ids) - 1) / max(1, keep_n - 1)) for i in range(keep_n)]
+    out, seen = [], set()
+    for pos in positions:
+        cur_id = sorted_ids[pos]
+        if cur_id not in seen:
+            out.append(cur_id)
+            seen.add(cur_id)
+    if len(out) < keep_n:
+        for cur_id in sorted_ids:
+            if cur_id not in seen:
+                out.append(cur_id)
+                seen.add(cur_id)
+                if len(out) == keep_n:
+                    break
+    return out
+
+
+def _select_ids(all_ids, keep_n, activity_map, strategy):
+    sorted_ids = sorted(all_ids)
+    if keep_n >= len(sorted_ids):
+        return set(sorted_ids)
+    if strategy == 'range':
+        return set(sorted_ids[:keep_n])
+    if strategy == 'spread':
+        return set(_spread_select(sorted_ids, keep_n))
+
+    # hybrid: 70% 均匀覆盖，30% 优先活跃样本
+    coverage_n = min(keep_n, max(1, int(round(keep_n * 0.7))))
+    spread_selected = _spread_select(sorted_ids, coverage_n)
+    selected = set(spread_selected)
+    remaining_ranked = sorted(
+        (cur_id for cur_id in sorted_ids if cur_id not in selected),
+        key=lambda cur_id: (-activity_map.get(cur_id, 0), cur_id)
+    )
+    need = keep_n - len(selected)
+    for cur_id in remaining_ranked[:need]:
+        selected.add(cur_id)
+    if len(selected) < keep_n:
+        for cur_id in sorted_ids:
+            if cur_id not in selected:
+                selected.add(cur_id)
+                if len(selected) == keep_n:
+                    break
+    return selected
+
+
+def _activity_stats(selected_ids, activity_map):
+    if not selected_ids:
+        return 0.0, 0, 0
+    values = [int(activity_map.get(cur_id, 0)) for cur_id in selected_ids]
+    return sum(values) / len(values), min(values), max(values)
+
+
+def compute_top_id_sets(user_inters, item_titles, review_arr, user_top_pct, item_top_pct, strategy='hybrid'):
+    """根据百分比计算保留的用户/物品集合。
+
+    strategy:
+    - range: 原逻辑，按 ID 升序取前 X%
+    - spread: 在全 ID 范围均匀抽样
+    - hybrid: 默认。70% 均匀覆盖 + 30% 活跃度优先
+    """
     all_user_ids = sorted(list(user_inters.keys()))
     total_users = len(all_user_ids)
     keep_users = total_users if user_top_pct >= 100 else math.ceil(total_users * (max(0.0, user_top_pct) / 100.0))
-    kept_user_ids = set(all_user_ids[:keep_users])
+    user_activity = {user_id: len(items) for user_id, items in user_inters.items()}
+    kept_user_ids = _select_ids(all_user_ids, keep_users, user_activity, strategy)
 
-    # 物品集合
     all_item_ids = sorted(list(item_titles.keys()))
     total_items = len(all_item_ids)
     keep_items = total_items if item_top_pct >= 100 else math.ceil(total_items * (max(0.0, item_top_pct) / 100.0))
-    kept_item_ids = set(all_item_ids[:keep_items])
+    item_activity_counter = Counter(int(row[1]) for row in review_arr) if len(review_arr) > 0 else Counter()
+    kept_item_ids = _select_ids(all_item_ids, keep_items, item_activity_counter, strategy)
 
-    print("[Range Check] Users: total={}, keep_pct={}%, keep_count={}, max_id_kept={}".format(
-        total_users, user_top_pct, keep_users, max(all_user_ids[:keep_users]) if keep_users > 0 else None
+    user_avg_act, user_min_act, user_max_act = _activity_stats(kept_user_ids, user_activity)
+    item_avg_act, item_min_act, item_max_act = _activity_stats(kept_item_ids, item_activity_counter)
+
+    print("[Range Check] Users: total={}, keep_pct={}%, keep_count={}, strategy={}, activity(avg/min/max)={:.2f}/{}/{}".format(
+        total_users, user_top_pct, keep_users, strategy, user_avg_act, user_min_act, user_max_act
     ))
-    print("[Range Check] Items: total={}, keep_pct={}%, keep_count={}, max_id_kept={}".format(
-        total_items, item_top_pct, keep_items, max(all_item_ids[:keep_items]) if keep_items > 0 else None
+    print("[Range Check] Items: total={}, keep_pct={}%, keep_count={}, strategy={}, activity(avg/min/max)={:.2f}/{}/{}".format(
+        total_items, item_top_pct, keep_items, strategy, item_avg_act, item_min_act, item_max_act
     ))
 
     return kept_user_ids, kept_item_ids, total_users, total_items, keep_users, keep_items
@@ -780,6 +848,8 @@ if __name__ == '__main__':
                         help='仅保留用户ID升序前X%%，默认100表示不过滤')
     parser.add_argument('--item_top_pct', type=float, default=100.0,
                         help='仅保留物品ID升序前Y%%，默认100表示不过滤')
+    parser.add_argument('--subset_strategy', type=str, default='hybrid', choices=['range', 'spread', 'hybrid'],
+                        help='top%% 子集选择策略：range=按最小ID截前X%%；spread=全范围均匀抽样；hybrid=70%%覆盖+30%%活跃优先')
 
     # API与并发
     parser.add_argument('--api_type', type=str, default='local', choices=['local', 'qwen', 'deepseek'])
@@ -873,8 +943,10 @@ if __name__ == '__main__':
         kept_user_ids, kept_item_ids, total_users, total_items, keep_users, keep_items = compute_top_id_sets(
             user_inters=user_inters,
             item_titles=item_titles,
+            review_arr=review_arr,
             user_top_pct=args.user_top_pct,
-            item_top_pct=args.item_top_pct
+            item_top_pct=args.item_top_pct,
+            strategy=args.subset_strategy,
         )
         review_arr = filter_reviews_by_range(review_arr, kept_user_ids, kept_item_ids)
 

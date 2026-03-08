@@ -2,6 +2,7 @@ import argparse
 import math
 import os
 import re
+from collections import Counter
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from typing import Dict, Iterable, List
 
@@ -136,18 +137,50 @@ def extract_answer(text: str) -> str:
     return s
 
 
-def top_ids_by_pct(all_ids, pct):
+def _spread_select(sorted_ids, keep_n):
+    if keep_n <= 0:
+        return []
+    if keep_n >= len(sorted_ids):
+        return list(sorted_ids)
+    positions = [round(i * (len(sorted_ids) - 1) / max(1, keep_n - 1)) for i in range(keep_n)]
+    out, seen = [], set()
+    for pos in positions:
+        cur_id = sorted_ids[pos]
+        if cur_id not in seen:
+            out.append(cur_id)
+            seen.add(cur_id)
+    if len(out) < keep_n:
+        for cur_id in sorted_ids:
+            if cur_id not in seen:
+                out.append(cur_id)
+                seen.add(cur_id)
+                if len(out) == keep_n:
+                    break
+    return out
+
+
+def top_ids_by_pct(all_ids, pct, activity_map=None, strategy="hybrid"):
     all_sorted = sorted(all_ids)
     n = len(all_sorted)
-    if pct >= 100:
-        keep_n = n
+    keep_n = n if pct >= 100 else math.ceil(n * max(0.0, pct) / 100.0)
+    activity_map = activity_map or {}
+    if keep_n >= n:
+        kept = set(all_sorted)
+    elif strategy == "range":
+        kept = set(all_sorted[:keep_n])
+    elif strategy == "spread":
+        kept = set(_spread_select(all_sorted, keep_n))
     else:
-        keep_n = math.ceil(n * max(0.0, pct) / 100.0)
-    kept = set(all_sorted[:keep_n])
-    print(
-        f"[Top Filter] total={n}, keep_pct={pct}%, keep_count={keep_n}, "
-        f"max_kept={(max(kept) if kept else None)}"
-    )
+        coverage_n = min(keep_n, max(1, int(round(keep_n * 0.7))))
+        kept = set(_spread_select(all_sorted, coverage_n))
+        ranked_remaining = sorted(
+            (cur_id for cur_id in all_sorted if cur_id not in kept),
+            key=lambda cur_id: (-activity_map.get(cur_id, 0), cur_id)
+        )
+        for cur_id in ranked_remaining[:keep_n - len(kept)]:
+            kept.add(cur_id)
+    avg_activity = (sum(activity_map.get(cur_id, 0) for cur_id in kept) / len(kept)) if kept else 0.0
+    print(f"[Top Filter] total={n}, keep_pct={pct}%, keep_count={keep_n}, strategy={strategy}, avg_activity={avg_activity:.2f}")
     return kept
 
 
@@ -368,10 +401,14 @@ def get_explain(args):
         item_feature_map = {}
     print(f"[Extra Input] item_feature_items={len(item_feature_map)}, item_feature_files={len(feature_paths)}")
 
+    user_activity = {user_id: len(items) for user_id, items in user_hist.items()}
+    item_activity = Counter()
+    for items in user_hist.values():
+        item_activity.update(items)
     print("[Top Filter] users:", end=" ")
-    kept_user_ids = top_ids_by_pct(all_user_ids, args.user_top_pct)
+    kept_user_ids = top_ids_by_pct(all_user_ids, args.user_top_pct, activity_map=user_activity, strategy=args.subset_strategy)
     print("[Top Filter] items:", end=" ")
-    kept_item_ids = top_ids_by_pct(all_item_ids, args.item_top_pct)
+    kept_item_ids = top_ids_by_pct(all_item_ids, args.item_top_pct, activity_map=item_activity, strategy=args.subset_strategy)
     kept_users_sorted = sorted(kept_user_ids)
 
     request_count = 0
@@ -478,6 +515,7 @@ if __name__ == "__main__":
     parser.add_argument("--dataset", type=str, default=DEFAULT_DATASET)
     parser.add_argument("--user_top_pct", type=float, default=100.0)
     parser.add_argument("--item_top_pct", type=float, default=100.0)
+    parser.add_argument("--subset_strategy", type=str, default="hybrid", choices=["range", "spread", "hybrid"])
     parser.add_argument("--batch_size", type=int, default=200)
     parser.add_argument("--num_generations", type=int, default=1)
     parser.add_argument("--output_dir", type=str, default="outputs")

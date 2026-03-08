@@ -1,0 +1,58 @@
+
+# 预处理
+cd /home/jingxin-wang/paper/explain_agent/code/preprocess
+python prepare_data.py --dataset Office_Products
+
+mkdir -p /home/jingxin-wang/paper/explain_agent/code/module2/data/Office_Products
+mkdir -p /home/jingxin-wang/paper/explain_agent/code/module3/data/Office_Products
+mkdir -p /home/jingxin-wang/paper/explain_agent/code/module6/explain/data/Office_Products
+
+cp /home/jingxin-wang/paper/explain_agent/code/preprocess/outputs/Office_Products/history.csv \
+   /home/jingxin-wang/paper/explain_agent/code/module2/data/Office_Products/history.csv
+
+cp /home/jingxin-wang/paper/explain_agent/code/preprocess/outputs/Office_Products/meta_item.csv \
+   /home/jingxin-wang/paper/explain_agent/code/module2/data/Office_Products/meta_item.csv
+
+cp /home/jingxin-wang/paper/explain_agent/code/preprocess/outputs/Office_Products/all_review_no_line.csv \
+   /home/jingxin-wang/paper/explain_agent/code/module2/data/Office_Products/review.csv
+
+cp /home/jingxin-wang/paper/explain_agent/code/preprocess/outputs/Office_Products/meta_item.csv \
+   /home/jingxin-wang/paper/explain_agent/code/module3/data/Office_Products/meta_item.csv
+
+cp /home/jingxin-wang/paper/explain_agent/code/preprocess/outputs/Office_Products/all_review_no_line.csv \
+   /home/jingxin-wang/paper/explain_agent/code/module3/data/Office_Products/review.csv
+
+cp /home/jingxin-wang/paper/explain_agent/code/preprocess/outputs/Office_Products/history.csv \
+   /home/jingxin-wang/paper/explain_agent/code/module6/explain/data/Office_Products/history.csv
+
+cp /home/jingxin-wang/paper/explain_agent/code/preprocess/outputs/Office_Products/meta_item.csv \
+   /home/jingxin-wang/paper/explain_agent/code/module6/explain/data/Office_Products/meta_item.csv
+
+cp /home/jingxin-wang/paper/explain_agent/code/preprocess/outputs/Office_Products/all_review_no_line.csv \
+   /home/jingxin-wang/paper/explain_agent/code/module6/explain/data/Office_Products/review.csv
+
+
+# 训练推荐模型并生成推荐
+
+cd /home/jingxin-wang/paper/explain_agent
+
+python code/module1/SASRec/SASRec.pytorch/preprocess/data_transfer.py \
+  --dataset Office_Products
+
+cd /home/jingxin-wang/paper/explain_agent/code/module1/SASRec/SASRec.pytorch/python
+
+python main.py \
+  --dataset Office_Products \
+  --train_dir lr0.0005 \
+  --num_epochs 100 \
+  --device cuda
+
+python recommend.py \
+  --dataset Office_Products \
+  --device cuda \
+  --state_dict_path Office_Products_lr0.0005/SASRec.epoch=100.lr=0.0005.layer=2.head=1.hidden=50.maxlen=200.pth
+
+cp /home/jingxin-wang/paper/explain_agent/code/module1/SASRec/SASRec.pytorch/python/Office_Products_top10.txt \
+   /home/jingxin-wang/paper/explain_agent/code/module6/explain/data/Office_Products/Office_Products_top10.txt
+
+

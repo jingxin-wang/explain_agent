@@ -1,6 +1,7 @@
 import gzip
 import json
 import os
+import argparse
 import pandas as pd
 import numpy as np
 from collections import defaultdict
@@ -179,16 +180,45 @@ def prepare(inter_path, meta_path):
   print("review with image num: ", len(triplet_votes[triplet_votes['image'].notna()]))
 
 
-# python prepare_data.py
-if __name__ == '__main__':
-  # 下载地址：https://cseweb.ucsd.edu/~jmcauley/datasets/amazon_v2/
-  # inter_path = 'datasets/Industrial_and_Scientific/Industrial_and_Scientific_5.json.gz'  # 10k左右量级
-  # meta_path = 'datasets/Industrial_and_Scientific/meta_Industrial_and_Scientific.json.gz'
-  inter_path = 'datasets/Video_Games/Video_Games_5.json.gz'  # 50k左右量级
-  meta_path = 'datasets/Video_Games/meta_Video_Games.json.gz'
-  # inter_path = 'datasets/Office_Products/Office_Products_5.json.gz'  # 100k量级
-  # meta_path = 'datasets/Office_Products/meta_Office_Products.json.gz'
-  # inter_path = 'datasets/Movies_and_TV/Movies_and_TV_5.json.gz'  # 300k量级
-  # meta_path = 'datasets/Movies_and_TV/meta_Movies_and_TV.json.gz'
+def build_default_paths(dataset):
+  dataset = str(dataset).strip()
+  inter_path = os.path.join('datasets', dataset, f'{dataset}_5.json.gz')
+  meta_path = os.path.join('datasets', dataset, f'meta_{dataset}.json.gz')
+  return inter_path, meta_path
 
+
+if __name__ == '__main__':
+  parser = argparse.ArgumentParser()
+  parser.add_argument(
+    '--dataset',
+    type=str,
+    default='Office_Products',
+    help='数据集名称，例如 Office_Products / Video_Games / Industrial_and_Scientific'
+  )
+  parser.add_argument(
+    '--inter_path',
+    type=str,
+    default='',
+    help='可选：交互文件路径；为空时自动使用 datasets/<dataset>/<dataset>_5.json.gz'
+  )
+  parser.add_argument(
+    '--meta_path',
+    type=str,
+    default='',
+    help='可选：meta 文件路径；为空时自动使用 datasets/<dataset>/meta_<dataset>.json.gz'
+  )
+  args = parser.parse_args()
+
+  default_inter_path, default_meta_path = build_default_paths(args.dataset)
+  inter_path = args.inter_path or default_inter_path
+  meta_path = args.meta_path or default_meta_path
+
+  if not os.path.exists(inter_path):
+    raise FileNotFoundError(f'inter file not found: {inter_path}')
+  if not os.path.exists(meta_path):
+    raise FileNotFoundError(f'meta file not found: {meta_path}')
+
+  print(f'dataset: {args.dataset}')
+  print(f'inter_path: {inter_path}')
+  print(f'meta_path: {meta_path}')
   prepare(inter_path, meta_path)
