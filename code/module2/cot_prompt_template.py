@@ -8,11 +8,11 @@ cn_prompt_template = {
         "判断评论质量。输出格式：严格为 True 或 False。\n评论文本：'{review}'",
     ],
     "cot": [
-        "给定某用户对某物品的评论以及该用户交互过的物品列表，推理用户购买该物品的原因。\n物品：{item_title}\n评论：{review}\n历史交互物品列表：{hist_items}\n请用简要的思考过程作答，避免展开过多细节。最终回答保持简短、连贯，不要分点。",
-        "你是一位消费者行为分析师。请基于用户对'{item_title}'留下的评论'{review}'，并结合其历史交互物品列表（{hist_items}），推理其购买此产品的主要原因。请用简要的思考过程回答，不要写得太长，聚焦关键动机。",
-        "基于以下信息推理用户购买特定物品的原因：\n物品标题：{item_title}\n用户评论：{review}\n用户历史交互物品列表：{hist_items}\n请综合分析并直接说明购买动机。思考过程和最终回答都要简洁，避免冗长描述。"
-        "任务：根据评论和历史物品推理购买原因。\n输入：\n物品：{item_title}\n评论：{review}\n历史物品：{hist_items}\n要求：输出简短、连贯的中文推理，直接说明原因，不要展开过多。",
-        "请根据用户对'{item_title}'的评论：'{review}'，并参考其过往的兴趣物品（{hist_items}），推理他/她选择此物的主要原因。请用简要、自然的中文回答，控制篇幅，不要写得太细。",
+        "给定某用户对某物品的评论以及该用户交互过的物品列表，推理用户购买该物品的原因。\n物品：{item_title}\n评论：{review}\n历史交互物品列表：{hist_items}\n请先进行非常简短的思考。最终输出必须是三行结构化摘要：\npreference_focus: 用户偏好的核心点\ndecision_basis: 做决定时最看重的依据\nfit_signal: 该物品与偏好的匹配点\n每行都要简短，不要分点，不要额外解释。",
+        "你是一位消费者行为分析师。请基于用户对'{item_title}'留下的评论'{review}'，并结合其历史交互物品列表（{hist_items}），推理其购买此产品的主要原因。请只保留关键动机。最终回答必须严格写成三行：preference_focus / decision_basis / fit_signal，每行一句，简短自然。",
+        "基于以下信息推理用户购买特定物品的原因：\n物品标题：{item_title}\n用户评论：{review}\n用户历史交互物品列表：{hist_items}\n请综合分析，但最终只输出一个结构化偏好摘要：\npreference_focus: ...\ndecision_basis: ...\nfit_signal: ...\n不要输出多余说明。",
+        "任务：根据评论和历史物品推理购买原因。\n输入：\n物品：{item_title}\n评论：{review}\n历史物品：{hist_items}\n要求：简要思考后，只保留三行结论：preference_focus、decision_basis、fit_signal。每行聚焦一个要点，避免冗长。",
+        "请根据用户对'{item_title}'的评论：'{review}'，并参考其过往的兴趣物品（{hist_items}），推理他/她选择此物的主要原因。最终请输出结构化用户偏好摘要，而不是长段落：preference_focus / decision_basis / fit_signal。",
     ],
 }
 
@@ -25,10 +25,10 @@ en_prompt_template = {
         "Judge the quality of the review. \nReview text: '{review}'\n Output format: strictly True or False, no others!",
     ],
     "cot": [
-        "Given a user's review of an item and the list of items the user has interacted with, infer why the user purchased the item.\nItem: {item_title}\nReview: {review}\nList of historically interacted items: {hist_items}\nUse a brief thinking process. Keep the final answer short, coherent, and without bullet points.",
-        "You are a consumer behavior analyst. Based on the user's review '{review}' of '{item_title}' and their historical interaction item list ({hist_items}), infer the main reason for the purchase. Use a concise thinking process and keep the response brief, focusing only on the key motivation.",
-        "Based on the following information, reason about the user's motivation for purchasing a specific item:\nItem Title: {item_title}\nUser Review: {review}\nList of User's Historical Interaction Items: {hist_items}\nPlease directly explain the purchasing motivation. Keep both the thinking process and the final answer concise, and avoid unnecessary detail.",
-        "Task: Infer the reason for purchase based on reviews and historical items.\nInput:\nItem: {item_title}\nReview: {review}\nHistorical items: {hist_items}\nRequirement: Output a short and coherent reasoning in English, directly stating the main reason.",
-        "Please infer the main reason behind the user's choice of '{item_title}' based on their review '{review}' and their past items of interest ({hist_items}). Use a concise and natural paragraph in English. Keep it brief and do not over-elaborate.",
+        "Given a user's review of an item and the list of items the user has interacted with, infer why the user purchased the item.\nItem: {item_title}\nReview: {review}\nList of historically interacted items: {hist_items}\nUse a very brief thinking process. The final answer must be a 3-line structured preference summary:\npreference_focus: the user's core preference\ndecision_basis: what the user values most in the decision\nfit_signal: how this item fits that preference\nKeep each line short and do not add extra text.",
+        "You are a consumer behavior analyst. Based on the user's review '{review}' of '{item_title}' and their historical interaction item list ({hist_items}), infer the main reason for the purchase. Keep only the essential motivation. Final answer format must be exactly three short lines: preference_focus / decision_basis / fit_signal.",
+        "Based on the following information, reason about the user's motivation for purchasing a specific item:\nItem Title: {item_title}\nUser Review: {review}\nList of User's Historical Interaction Items: {hist_items}\nAnalyze briefly, then output only a structured preference summary:\npreference_focus: ...\ndecision_basis: ...\nfit_signal: ...",
+        "Task: Infer the reason for purchase based on reviews and historical items.\nInput:\nItem: {item_title}\nReview: {review}\nHistorical items: {hist_items}\nRequirement: after brief reasoning, keep only three concise lines: preference_focus, decision_basis, fit_signal. No bullet points and no extra commentary.",
+        "Please infer the main reason behind the user's choice of '{item_title}' based on their review '{review}' and their past items of interest ({hist_items}). Do not return a long paragraph. Return a short structured user preference summary with three lines: preference_focus, decision_basis, fit_signal.",
     ],
 }

@@ -61,8 +61,79 @@ def _normalize_text(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
+def _split_sentences(text: str):
+    text = _normalize_text(text)
+    if not text:
+        return []
+    parts = re.split(r"(?<=[.!?])\s+", text)
+    out = [p.strip(" \"'") for p in parts if p.strip(" \"'")]
+    return out
+
+
+def _clip_sentence(text: str, max_chars: int = 160) -> str:
+    text = _normalize_text(text)
+    if len(text) <= max_chars:
+        return text
+    clipped = text[:max_chars].rstrip()
+    last_space = clipped.rfind(" ")
+    if last_space >= max_chars * 0.6:
+        clipped = clipped[:last_space]
+    return clipped.rstrip(" ,;:-")
+
+
+def format_user_preference_summary(text: str) -> str:
+    text = str(text or "").strip()
+    if not text:
+        return ""
+
+    # Preserve already-structured outputs while normalizing values.
+    structured = {}
+    for line in str(text).splitlines():
+        clean = line.strip()
+        if ":" not in clean:
+            continue
+        key, value = clean.split(":", 1)
+        key_norm = key.strip().lower().replace(" ", "_")
+        if key_norm in {"preference_focus", "decision_basis", "fit_signal"}:
+            structured[key_norm] = _clip_sentence(value)
+    if structured:
+        pref = structured.get("preference_focus", "")
+        basis = structured.get("decision_basis", pref)
+        fit = structured.get("fit_signal", basis or pref)
+        if pref or basis or fit:
+            return (
+                f"preference_focus: {pref}\n"
+                f"decision_basis: {basis}\n"
+                f"fit_signal: {fit}"
+            ).strip()
+
+    sentences = _split_sentences(text)
+    if not sentences:
+        sentence = _clip_sentence(text)
+        return (
+            f"preference_focus: {sentence}\n"
+            f"decision_basis: {sentence}\n"
+            f"fit_signal: {sentence}"
+        )
+
+    pref = _clip_sentence(sentences[0])
+    basis = _clip_sentence(sentences[1] if len(sentences) > 1 else sentences[0])
+    if len(sentences) > 2:
+        fit = _clip_sentence(" ".join(sentences[2:]))
+    else:
+        fit = _clip_sentence(sentences[-1])
+    return (
+        f"preference_focus: {pref}\n"
+        f"decision_basis: {basis}\n"
+        f"fit_signal: {fit}"
+    )
+
+
 def _postprocess_cot_and_answer(cot: str, answer: str):
-    return _normalize_text(cot), _normalize_text(answer)
+    cot = _normalize_text(cot)
+    answer_source = answer if _normalize_text(answer) else cot
+    answer = format_user_preference_summary(answer_source)
+    return cot, answer
 
 
 def build_good_review_prompt(review_text, keep_ratio=1.0):

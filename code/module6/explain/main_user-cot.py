@@ -16,6 +16,7 @@ from call_llm_local import (
     is_local_vllm_enabled,
     warmup_local_vllm,
 )
+from summary_utils import format_user_preference_summary
 
 DEFAULT_DATASET = "amazon_industrial_and_scientific"
 
@@ -90,10 +91,13 @@ en_template = {
 Use only the evidence provided below. Do not invent details.
 
 Recommended item: "{item_title}"
-User's historical interaction records: "{history}"
-User decision logic summary: "{user_cot}"
+User's historical interaction records:
+{history}
+Structured user preference summary:
+{user_cot}
 
 Write 1-2 sentences in English (max 80 words), objective and concise.
+The explanation must explicitly reflect the user's preference summary instead of copying it verbatim.
 Return ONLY one line starting with 'answer: ' followed by the explanation. Do NOT include any chain-of-thought, analysis, or extra text."""
 }
 
@@ -179,7 +183,7 @@ def _load_user_cot_map(path: str, max_chars: int) -> Dict[int, str]:
                 text = val
                 break
         if text:
-            out[uid] = _clip_text(text, max_chars)
+            out[uid] = _clip_text(format_user_preference_summary(text), max_chars)
     return out
 
 

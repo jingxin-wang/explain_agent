@@ -741,7 +741,7 @@ def generate_finetune_data(user_inters, item_titles, args):
         hist_items = [item_titles[cur_item_id]['title'] for cur_item_id in user_hists if cur_item_id in item_titles]
 
         input_text = f'item title: {item_title}\nreview: {review_text}\nhistorical interactions: {hist_items}'
-        output_text = f'chain of thought: {cot}\nanswer: {answer}'
+        output_text = f'user preference summary:\n{answer}'
 
         finetune_jsons.append({
             'instruction': random.choice(finetune_en_template['instruction']),
