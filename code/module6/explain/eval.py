@@ -18,7 +18,14 @@ try:
 except Exception:
     rouge_scorer = None
 
-from call_llm_local import call_llm_no_image
+from call_llm_local import (
+    call_llm_no_image,
+    call_llm_no_image_batch,
+    close_local_vllm,
+    configure_local_vllm,
+    is_local_vllm_enabled,
+    warmup_local_vllm,
+)
 
 DEFAULT_DATASET = "amazon_industrial_and_scientific"
 
@@ -167,26 +174,23 @@ def compute_rouge_l(ref: str, hyp: str) -> float:
 
 # ===================== LLM scoring =====================
 
-def call_llm_score(
+def _build_llm_score_prompt(
     explanation: str,
     review: Optional[str] = None,
     with_ref: bool = True,
-    llm_port: int = 6009,
-    llm_model_name: str = "review_summary_agent",
-) -> Dict[str, float]:
+) -> str:
     if with_ref and review is not None and str(review).strip():
-        prompt = EVAL_PROMPT_WITH_REF.format(
+        return EVAL_PROMPT_WITH_REF.format(
             review=str(review).strip(),
             explanation=str(explanation).strip(),
         )
-    else:
-        prompt = EVAL_PROMPT_NO_REF.format(
-            explanation=str(explanation).strip()
-        )
+    return EVAL_PROMPT_NO_REF.format(
+        explanation=str(explanation).strip()
+    )
 
-    resp = call_llm_no_image(prompt, llm_port, llm_model_name)
-    text = str(resp).strip()
 
+def _parse_llm_score_response(text: str) -> Dict[str, float]:
+    text = str(text).strip()
     try:
         data = json.loads(text)
     except json.JSONDecodeError:
@@ -205,6 +209,43 @@ def call_llm_score(
             continue
     return result
 
+def call_llm_score(
+    explanation: str,
+    review: Optional[str] = None,
+    with_ref: bool = True,
+    llm_port: int = 6009,
+    llm_model_name: str = "review_summary_agent",
+    infer_backend: str = "api",
+) -> Dict[str, float]:
+    prompt = _build_llm_score_prompt(explanation, review, with_ref)
+    resp = call_llm_no_image(prompt, llm_port, llm_model_name, infer_backend=infer_backend)
+    return _parse_llm_score_response(resp)
+
+def call_llm_score_batch(
+    jobs: List[Tuple[int, str, Optional[str], bool]],
+    *,
+    llm_port: int,
+    llm_model_name: str,
+    infer_backend: str,
+    batch_size: int,
+) -> List[Tuple[int, bool, Dict[str, float]]]:
+    results: List[Tuple[int, bool, Dict[str, float]]] = []
+    for start in tqdm(range(0, len(jobs), max(1, batch_size)), total=(len(jobs) + max(1, batch_size) - 1) // max(1, batch_size), desc="LLM score"):
+        batch_jobs = jobs[start:start + max(1, batch_size)]
+        prompts = [
+            _build_llm_score_prompt(expl, rev, with_ref)
+            for _, expl, rev, with_ref in batch_jobs
+        ]
+        responses = call_llm_no_image_batch(
+            prompts,
+            llm_port,
+            llm_model_name,
+            infer_backend=infer_backend,
+        )
+        for (idx, _, _, with_ref), resp in zip(batch_jobs, responses):
+            results.append((idx, with_ref, _parse_llm_score_response(resp)))
+    return results
+
 
 def _llm_score_job(
     idx: int,
@@ -213,6 +254,7 @@ def _llm_score_job(
     with_ref: bool,
     llm_port: int,
     llm_model_name: str,
+    infer_backend: str,
 ) -> Tuple[int, bool, Dict[str, float]]:
     scores = call_llm_score(
         explanation=explanation,
@@ -220,6 +262,7 @@ def _llm_score_job(
         with_ref=with_ref,
         llm_port=llm_port,
         llm_model_name=llm_model_name,
+        infer_backend=infer_backend,
     )
     return idx, with_ref, scores
 
@@ -715,6 +758,8 @@ def evaluate_one_file(
     batch_size_bleurt: int = 64,
     llm_port: int = 6009,
     llm_model_name: str = "review_summary_agent",
+    llm_infer_backend: str = "api",
+    llm_batch_size: int = 32,
     num_workers: int = 1,
     active_groups: Optional[List[str]] = None,
     save_combined: bool = True,
@@ -793,23 +838,27 @@ def evaluate_one_file(
 
     if use_llm_score and llm_jobs:
         workers = max(1, int(num_workers))
-        print(
-            f"[INFO] LLM scoring jobs={len(llm_jobs)}, "
-            f"num_workers={workers}, model={llm_model_name}, port={llm_port}"
-        )
-        with ThreadPoolExecutor(max_workers=workers) as executor:
-            futures = [
-                executor.submit(
-                    _llm_score_job, idx, expl, rev, with_ref, llm_port, llm_model_name
-                )
-                for idx, expl, rev, with_ref in llm_jobs
-            ]
-            for fut in tqdm(as_completed(futures), total=len(futures), desc="LLM score"):
-                try:
-                    idx, with_ref, llm_scores = fut.result()
-                except Exception:
-                    continue
-
+        if is_local_vllm_enabled(llm_infer_backend):
+            workers = 1
+        if is_local_vllm_enabled(llm_infer_backend):
+            print(
+                f"[INFO] LLM scoring jobs={len(llm_jobs)}, "
+                f"backend=vllm, num_workers={workers}, batch_size={llm_batch_size}"
+            )
+        else:
+            print(
+                f"[INFO] LLM scoring jobs={len(llm_jobs)}, "
+                f"backend=api, num_workers={workers}, model={llm_model_name}, port={llm_port}"
+            )
+        if is_local_vllm_enabled(llm_infer_backend):
+            batch_results = call_llm_score_batch(
+                llm_jobs,
+                llm_port=llm_port,
+                llm_model_name=llm_model_name,
+                infer_backend=llm_infer_backend,
+                batch_size=llm_batch_size,
+            )
+            for idx, with_ref, llm_scores in batch_results:
                 if with_ref:
                     count_llm_with_ref += 1
                     if "relevance" in llm_scores:
@@ -830,6 +879,40 @@ def evaluate_one_file(
                         df.at[idx, "llm_helpfulness"] = llm_scores["helpfulness"]
                     if "overall" in llm_scores:
                         df.at[idx, "llm_overall"] = llm_scores["overall"]
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as executor:
+                futures = [
+                    executor.submit(
+                        _llm_score_job, idx, expl, rev, with_ref, llm_port, llm_model_name, llm_infer_backend
+                    )
+                    for idx, expl, rev, with_ref in llm_jobs
+                ]
+                for fut in tqdm(as_completed(futures), total=len(futures), desc="LLM score"):
+                    try:
+                        idx, with_ref, llm_scores = fut.result()
+                    except Exception:
+                        continue
+
+                    if with_ref:
+                        count_llm_with_ref += 1
+                        if "relevance" in llm_scores:
+                            df.at[idx, "llm_relevance"] = llm_scores["relevance"]
+                        if "coherence" in llm_scores:
+                            df.at[idx, "llm_coherence"] = llm_scores["coherence"]
+                        if "faithfulness" in llm_scores:
+                            df.at[idx, "llm_faithfulness"] = llm_scores["faithfulness"]
+                        if "overall" in llm_scores:
+                            df.at[idx, "llm_overall"] = llm_scores["overall"]
+                    else:
+                        count_llm_no_ref += 1
+                        if "plausibility" in llm_scores:
+                            df.at[idx, "llm_plausibility"] = llm_scores["plausibility"]
+                        if "coherence" in llm_scores:
+                            df.at[idx, "llm_coherence"] = llm_scores["coherence"]
+                        if "helpfulness" in llm_scores:
+                            df.at[idx, "llm_helpfulness"] = llm_scores["helpfulness"]
+                        if "overall" in llm_scores:
+                            df.at[idx, "llm_overall"] = llm_scores["overall"]
 
     if len(idx_with_ref) > 0:
         refs = df.loc[idx_with_ref, "reviewText"].astype(str).tolist()
@@ -1054,6 +1137,15 @@ def main():
     parser.add_argument("--batch_size_bleurt", type=int, default=64)
     parser.add_argument("--llm_port", type=int, default=6009)
     parser.add_argument("--llm_model_name", type=str, default="review_summary_agent")
+    parser.add_argument("--llm_infer_backend", type=str, default="api", choices=["api", "vllm"])
+    parser.add_argument("--vllm_model_path", type=str, default="")
+    parser.add_argument("--vllm_tensor_parallel_size", type=int, default=1)
+    parser.add_argument("--vllm_gpu_memory_utilization", type=float, default=0.85)
+    parser.add_argument("--vllm_max_model_len", type=int, default=4096)
+    parser.add_argument("--vllm_max_num_seqs", type=int, default=256)
+    parser.add_argument("--vllm_dtype", type=str, default="auto")
+    parser.add_argument("--vllm_max_new_tokens", type=int, default=256)
+    parser.add_argument("--llm_batch_size", type=int, default=32)
     parser.add_argument("--num_workers", type=int, default=1)
 
     args = parser.parse_args()
@@ -1092,65 +1184,83 @@ def main():
             raise ValueError("Must provide either --explain_file or --explain_pattern")
         files = [args.explain_file]
 
-    summaries_total: List[Dict[str, float]] = []
-    summaries_with_ref: List[Dict[str, float]] = []
-    summaries_no_ref: List[Dict[str, float]] = []
+    configure_local_vllm(
+        enabled=args.use_llm_score and is_local_vllm_enabled(args.llm_infer_backend),
+        model_path=args.vllm_model_path,
+        tensor_parallel_size=args.vllm_tensor_parallel_size,
+        gpu_memory_utilization=args.vllm_gpu_memory_utilization,
+        max_model_len=args.vllm_max_model_len,
+        max_num_seqs=args.vllm_max_num_seqs,
+        dtype=args.vllm_dtype,
+        max_new_tokens=args.vllm_max_new_tokens,
+    )
+    try:
+        if args.use_llm_score and is_local_vllm_enabled(args.llm_infer_backend):
+            warmup_local_vllm()
 
-    for f in files:
-        _, s_total, s_with_ref, s_no_ref = evaluate_one_file(
-            review_file=args.review_file,
-            explain_file=f,
-            save_dir=save_dir,
-            max_samples=args.max_samples,
-            use_llm_score=args.use_llm_score,
-            enable_bartscore=args.enable_bartscore,
-            enable_bertscore=args.enable_bertscore,
-            enable_bleurt=args.enable_bleurt,
-            bart_repo_path=bart_repo_path,
-            bart_checkpoint=args.bart_checkpoint,
-            device=args.device,
-            bert_lang=args.bert_lang,
-            bleurt_checkpoint=bleurt_checkpoint,
-            bleurt_force_cpu=args.bleurt_force_cpu,
-            bleurt_backend=args.bleurt_backend,
-            batch_size_bart=args.batch_size_bart,
-            batch_size_bert=args.batch_size_bert,
-            batch_size_bleurt=args.batch_size_bleurt,
-            llm_port=args.llm_port,
-            llm_model_name=args.llm_model_name,
-            num_workers=args.num_workers,
-            active_groups=active_groups,
-            save_combined=save_combined,
-        )
+        summaries_total: List[Dict[str, float]] = []
+        summaries_with_ref: List[Dict[str, float]] = []
+        summaries_no_ref: List[Dict[str, float]] = []
 
-        name = os.path.splitext(os.path.basename(f))[0]
-        if (not save_combined) and len(active_groups) == 1:
-            group = active_groups[0]
-            paths = _group_detail_paths(save_dir, name, group)
-            s_total = _summarize_group_detail_file(paths["total"], group)
-            s_with_ref = _summarize_group_detail_file(paths["with_ref"], group)
-            s_no_ref = _summarize_group_detail_file(paths["no_ref"], group) if _group_has_meaningful_no_ref(group) else {}
+        for f in files:
+            _, s_total, s_with_ref, s_no_ref = evaluate_one_file(
+                review_file=args.review_file,
+                explain_file=f,
+                save_dir=save_dir,
+                max_samples=args.max_samples,
+                use_llm_score=args.use_llm_score,
+                enable_bartscore=args.enable_bartscore,
+                enable_bertscore=args.enable_bertscore,
+                enable_bleurt=args.enable_bleurt,
+                bart_repo_path=bart_repo_path,
+                bart_checkpoint=args.bart_checkpoint,
+                device=args.device,
+                bert_lang=args.bert_lang,
+                bleurt_checkpoint=bleurt_checkpoint,
+                bleurt_force_cpu=args.bleurt_force_cpu,
+                bleurt_backend=args.bleurt_backend,
+                batch_size_bart=args.batch_size_bart,
+                batch_size_bert=args.batch_size_bert,
+                batch_size_bleurt=args.batch_size_bleurt,
+                llm_port=args.llm_port,
+                llm_model_name=args.llm_model_name,
+                llm_infer_backend=args.llm_infer_backend,
+                llm_batch_size=args.llm_batch_size,
+                num_workers=args.num_workers,
+                active_groups=active_groups,
+                save_combined=save_combined,
+            )
 
-        row: Dict[str, float] = {"name": name}
-        for k in SUMMARY_COLS:
-            if k == "name":
-                continue
-            row[k] = s_total.get(k, np.nan)
-        summaries_total.append(row)
+            name = os.path.splitext(os.path.basename(f))[0]
+            if (not save_combined) and len(active_groups) == 1:
+                group = active_groups[0]
+                paths = _group_detail_paths(save_dir, name, group)
+                s_total = _summarize_group_detail_file(paths["total"], group)
+                s_with_ref = _summarize_group_detail_file(paths["with_ref"], group)
+                s_no_ref = _summarize_group_detail_file(paths["no_ref"], group) if _group_has_meaningful_no_ref(group) else {}
 
-        row_with_ref: Dict[str, float] = {"name": name}
-        for k in SUMMARY_COLS:
-            if k == "name":
-                continue
-            row_with_ref[k] = s_with_ref.get(k, np.nan)
-        summaries_with_ref.append(row_with_ref)
+            row: Dict[str, float] = {"name": name}
+            for k in SUMMARY_COLS:
+                if k == "name":
+                    continue
+                row[k] = s_total.get(k, np.nan)
+            summaries_total.append(row)
 
-        row_no_ref: Dict[str, float] = {"name": name}
-        for k in SUMMARY_COLS:
-            if k == "name":
-                continue
-            row_no_ref[k] = s_no_ref.get(k, np.nan)
-        summaries_no_ref.append(row_no_ref)
+            row_with_ref: Dict[str, float] = {"name": name}
+            for k in SUMMARY_COLS:
+                if k == "name":
+                    continue
+                row_with_ref[k] = s_with_ref.get(k, np.nan)
+            summaries_with_ref.append(row_with_ref)
+
+            row_no_ref: Dict[str, float] = {"name": name}
+            for k in SUMMARY_COLS:
+                if k == "name":
+                    continue
+                row_no_ref[k] = s_no_ref.get(k, np.nan)
+            summaries_no_ref.append(row_no_ref)
+    finally:
+        close_local_vllm()
 
     summary_total_df = _build_summary_df(summaries_total)
     summary_with_ref_df = _build_summary_df(summaries_with_ref)

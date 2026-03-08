@@ -8,7 +8,14 @@ from typing import Dict, Iterable, List
 import pandas as pd
 from tqdm import tqdm
 
-from call_llm_local import call_llm_no_image
+from call_llm_local import (
+    call_llm_no_image,
+    call_llm_no_image_batch,
+    close_local_vllm,
+    configure_local_vllm,
+    is_local_vllm_enabled,
+    warmup_local_vllm,
+)
 
 DEFAULT_DATASET = "amazon_industrial_and_scientific"
 
@@ -77,6 +84,11 @@ def _apply_dataset_paths(args):
         args.recommendation_file = _resolve_recommendation_file(args.recommendation_file, args.dataset)
     if hasattr(args, "item_feature_file"):
         args.item_feature_file = _resolve_external_output_path(args.item_feature_file, args.dataset)
+    if hasattr(args, "item_feature_files") and args.item_feature_files:
+        args.item_feature_files = [
+            _resolve_external_output_path(path, args.dataset)
+            for path in args.item_feature_files
+        ]
 
 en_template = {
     "explain": """You are writing a recommendation explanation.
@@ -176,6 +188,28 @@ def _load_item_feature_map(path: str, max_chars: int) -> Dict[int, str]:
     return out
 
 
+def _feature_source_name(path: str) -> str:
+    name = os.path.splitext(os.path.basename(str(path or "")))[0].lower()
+    if "review" in name:
+        return "review"
+    if "image" in name:
+        return "image"
+    if "text_attribute" in name or "text_feature" in name or "attribute" in name:
+        return "text_attribute"
+    return name or "feature"
+
+
+def _merge_item_feature_maps(paths: List[str], max_chars: int) -> Dict[int, str]:
+    merged: Dict[int, List[str]] = {}
+    for path in paths:
+        source = _feature_source_name(path)
+        single_map = _load_item_feature_map(path, max_chars)
+        for item_id, text in single_map.items():
+            merged.setdefault(item_id, [])
+            merged[item_id].append(f"{source}: {text}")
+    return {item_id: "\n".join(parts) for item_id, parts in merged.items() if parts}
+
+
 def _append_rows_to_csv(csv_path: str, rows: List[Dict], header_cols: List[str]):
     if not rows:
         return
@@ -243,6 +277,50 @@ def _run_one_job(job: Dict, api_port: int, api_model_name: str):
     }
 
 
+def _run_jobs_vllm(jobs: List[Dict], args, out_file: str, cols: List[str], gen_idx: int):
+    rows_buffer: List[Dict] = []
+    rows_this_gen = 0
+    failed_this_gen = 0
+    pbar = tqdm(total=len(jobs), desc=f"Gen {gen_idx}/{args.num_generations}")
+    try:
+        for start in range(0, len(jobs), max(1, args.vllm_batch_size)):
+            batch_jobs = jobs[start:start + max(1, args.vllm_batch_size)]
+            prompts = [job["prompt"] for job in batch_jobs]
+            try:
+                outputs = call_llm_no_image_batch(
+                    prompts,
+                    args.api_port,
+                    args.api_model_name,
+                    infer_backend=args.text_infer_backend,
+                )
+            except Exception as exc:
+                failed_this_gen += len(batch_jobs)
+                tqdm.write(f"[WARN] Gen {gen_idx} batch failed: {exc}")
+                pbar.update(len(batch_jobs))
+                continue
+            for job, explain_raw in zip(batch_jobs, outputs):
+                row = {
+                    "user_id": job["user_id"],
+                    "item_id": job["item_id"],
+                    "have_review": job["have_review"],
+                    "explain": str(extract_answer(explain_raw)).strip(),
+                    "history": job["history"],
+                    "item_title": job["item_title"],
+                    "item_feature": job["item_feature"],
+                }
+                rows_buffer.append(row)
+                rows_this_gen += 1
+            if len(rows_buffer) >= args.batch_size:
+                _append_rows_to_csv(out_file, rows_buffer, cols)
+                rows_buffer = []
+            pbar.update(len(batch_jobs))
+    finally:
+        pbar.close()
+    if rows_buffer:
+        _append_rows_to_csv(out_file, rows_buffer, cols)
+    return rows_this_gen, rows_this_gen, failed_this_gen
+
+
 def get_explain(args):
     output_dir = args.output_dir
     os.makedirs(output_dir, exist_ok=True)
@@ -276,8 +354,15 @@ def get_explain(args):
             items = [int(x) for x in items_str.split(" ") if x]
             user_recommend_items[int(user_id_str)] = items
 
-    item_feature_map = _load_item_feature_map(args.item_feature_file, args.max_item_feature_chars)
-    print(f"[Extra Input] item_feature_items={len(item_feature_map)}")
+    feature_paths = list(args.item_feature_files or [])
+    if args.item_feature_file:
+        feature_paths.append(args.item_feature_file)
+    feature_paths = [path for path in feature_paths if path]
+    if feature_paths:
+        item_feature_map = _merge_item_feature_maps(feature_paths, args.max_item_feature_chars)
+    else:
+        item_feature_map = {}
+    print(f"[Extra Input] item_feature_items={len(item_feature_map)}, item_feature_files={len(feature_paths)}")
 
     print("[Top Filter] users:", end=" ")
     kept_user_ids = top_ids_by_pct(all_user_ids, args.user_top_pct)
@@ -291,10 +376,16 @@ def get_explain(args):
         request_count += sum(1 for it in rec_list if (it in kept_item_ids and it in meta_items))
 
     cols = ["user_id", "item_id", "have_review", "explain", "history", "item_title", "item_feature"]
-    print(
-        f"[API] base_url=http://127.0.0.1:{args.api_port}/v1, "
-        f"model={args.api_model_name}, num_workers={num_workers}, requests_per_gen={request_count}"
-    )
+    if is_local_vllm_enabled(args.text_infer_backend):
+        print(
+            f"[vLLM] model_path={args.vllm_model_path}, batch_size={args.vllm_batch_size}, "
+            f"requests_per_gen={request_count}"
+        )
+    else:
+        print(
+            f"[API] base_url=http://127.0.0.1:{args.api_port}/v1, "
+            f"model={args.api_model_name}, num_workers={num_workers}, requests_per_gen={request_count}"
+        )
 
     total_rows_all = 0
     total_llm_calls_all = 0
@@ -309,7 +400,7 @@ def get_explain(args):
         llm_calls_this_gen = 0
         failed_this_gen = 0
 
-        jobs_iter = iter(
+        jobs = list(
             _build_jobs(
                 kept_users_sorted,
                 user_hist,
@@ -321,42 +412,48 @@ def get_explain(args):
             )
         )
 
-        with ThreadPoolExecutor(max_workers=num_workers) as executor:
-            pending = set()
-            for _ in range(max_inflight):
-                try:
-                    job = next(jobs_iter)
-                except StopIteration:
-                    break
-                pending.add(executor.submit(_run_one_job, job, args.api_port, args.api_model_name))
-
-            pbar = tqdm(total=request_count, desc=f"Gen {gen_idx}/{num_generations}")
-            while pending:
-                done, pending = wait(pending, return_when=FIRST_COMPLETED)
-                for fut in done:
-                    try:
-                        row = fut.result()
-                        rows_buffer.append(row)
-                        rows_this_gen += 1
-                        llm_calls_this_gen += 1
-                        if len(rows_buffer) >= batch_size:
-                            _append_rows_to_csv(out_file, rows_buffer, cols)
-                            rows_buffer = []
-                    except Exception as e:
-                        failed_this_gen += 1
-                        print(f"[WARN] Gen {gen_idx} request failed: {e}")
-                    finally:
-                        pbar.update(1)
-
+        if is_local_vllm_enabled(args.text_infer_backend):
+            rows_this_gen, llm_calls_this_gen, failed_this_gen = _run_jobs_vllm(
+                jobs, args, out_file, cols, gen_idx
+            )
+        else:
+            jobs_iter = iter(jobs)
+            with ThreadPoolExecutor(max_workers=num_workers) as executor:
+                pending = set()
+                for _ in range(max_inflight):
                     try:
                         job = next(jobs_iter)
-                        pending.add(executor.submit(_run_one_job, job, args.api_port, args.api_model_name))
                     except StopIteration:
-                        pass
-            pbar.close()
+                        break
+                    pending.add(executor.submit(_run_one_job, job, args.api_port, args.api_model_name))
 
-        if rows_buffer:
-            _append_rows_to_csv(out_file, rows_buffer, cols)
+                pbar = tqdm(total=request_count, desc=f"Gen {gen_idx}/{num_generations}")
+                while pending:
+                    done, pending = wait(pending, return_when=FIRST_COMPLETED)
+                    for fut in done:
+                        try:
+                            row = fut.result()
+                            rows_buffer.append(row)
+                            rows_this_gen += 1
+                            llm_calls_this_gen += 1
+                            if len(rows_buffer) >= batch_size:
+                                _append_rows_to_csv(out_file, rows_buffer, cols)
+                                rows_buffer = []
+                        except Exception as e:
+                            failed_this_gen += 1
+                            print(f"[WARN] Gen {gen_idx} request failed: {e}")
+                        finally:
+                            pbar.update(1)
+
+                        try:
+                            job = next(jobs_iter)
+                            pending.add(executor.submit(_run_one_job, job, args.api_port, args.api_model_name))
+                        except StopIteration:
+                            pass
+                pbar.close()
+
+            if rows_buffer:
+                _append_rows_to_csv(out_file, rows_buffer, cols)
 
         total_rows_all += rows_this_gen
         total_llm_calls_all += llm_calls_this_gen
@@ -382,8 +479,18 @@ if __name__ == "__main__":
     parser.add_argument("--output_dir", type=str, default="outputs")
     parser.add_argument("--api_port", type=int, default=6011)
     parser.add_argument("--api_model_name", type=str, default="review_summary_agent")
+    parser.add_argument("--text_infer_backend", type=str, default="api", choices=["api", "vllm"])
+    parser.add_argument("--vllm_model_path", type=str, default="")
+    parser.add_argument("--vllm_tensor_parallel_size", type=int, default=1)
+    parser.add_argument("--vllm_gpu_memory_utilization", type=float, default=0.85)
+    parser.add_argument("--vllm_max_model_len", type=int, default=4096)
+    parser.add_argument("--vllm_max_num_seqs", type=int, default=256)
+    parser.add_argument("--vllm_dtype", type=str, default="auto")
+    parser.add_argument("--vllm_max_new_tokens", type=int, default=128)
+    parser.add_argument("--vllm_batch_size", type=int, default=64)
     parser.add_argument("--num_workers", type=int, default=32)
     parser.add_argument("--item_feature_file", type=str, default="")
+    parser.add_argument("--item_feature_files", type=str, nargs="*", default=[])
     parser.add_argument("--max_history_items", type=int, default=30)
     parser.add_argument("--max_item_feature_chars", type=int, default=600)
     parser.add_argument("--meta_item_file", type=str, default="data/meta_item.csv")
@@ -391,4 +498,19 @@ if __name__ == "__main__":
     parser.add_argument("--recommendation_file", type=str, default="data/amazon_industrial_and_scientific_top10.txt")
     args = parser.parse_args()
     _apply_dataset_paths(args)
-    get_explain(args)
+    configure_local_vllm(
+        enabled=is_local_vllm_enabled(args.text_infer_backend),
+        model_path=args.vllm_model_path,
+        tensor_parallel_size=args.vllm_tensor_parallel_size,
+        gpu_memory_utilization=args.vllm_gpu_memory_utilization,
+        max_model_len=args.vllm_max_model_len,
+        max_num_seqs=args.vllm_max_num_seqs,
+        dtype=args.vllm_dtype,
+        max_new_tokens=args.vllm_max_new_tokens,
+    )
+    try:
+        if is_local_vllm_enabled(args.text_infer_backend):
+            warmup_local_vllm()
+        get_explain(args)
+    finally:
+        close_local_vllm()

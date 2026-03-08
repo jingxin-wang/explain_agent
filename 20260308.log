@@ -1,0 +1,159 @@
+# 解释
+cd /home/jingxin-wang/paper/explain_agent/code/module6/explain
+
+DATASET=Video_Games
+OUT_ROOT="/home/jingxin-wang/paper/explain_agent/code/module6/explain/outputs/${DATASET}"
+USER_COT_MODEL_PATH="/home/jingxin-wang/paper/explain_agent/code/module6/LLaMA-Factory/models/explain_agent/user-cot/Video_Games/merged"
+ITEM_FEATURE_MODEL_PATH="/home/jingxin-wang/paper/explain_agent/code/module6/LLaMA-Factory/models/explain_agent/item-feature/Video_Games/merged"
+COT_AND_ITEM_MODEL_PATH="/home/jingxin-wang/paper/explain_agent/code/module6/LLaMA-Factory/models/explain_agent/user-cot-and-item-feature/Video_Games/merged"
+BASE_LLAMA_MODEL_PATH="meta-llama/Meta-Llama-3.1-8B-Instruct"
+
+python main_no-finetune.py \
+  --dataset "$DATASET" \
+  --text_infer_backend vllm \
+  --vllm_model_path "$BASE_LLAMA_MODEL_PATH" \
+  --vllm_batch_size 64 \
+  --vllm_gpu_memory_utilization 0.85 \
+  --vllm_max_model_len 4096 \
+  --vllm_max_num_seqs 128 \
+  --vllm_max_new_tokens 1024 \
+  --user_top_pct 10 --item_top_pct 10 \
+  --num_generations 1 \
+  --output_dir "${OUT_ROOT}/base-llama/10+10"
+
+python main_user-cot.py \
+  --dataset "$DATASET" \
+  --text_infer_backend vllm \
+  --vllm_model_path "$USER_COT_MODEL_PATH" \
+  --vllm_batch_size 64 \
+  --vllm_gpu_memory_utilization 0.85 \
+  --vllm_max_model_len 4096 \
+  --vllm_max_num_seqs 128 \
+  --vllm_max_new_tokens 1024 \
+  --user_top_pct 10 --item_top_pct 10 \
+  --num_generations 1 \
+  --output_dir "${OUT_ROOT}/user-cot/10+10" \
+  --user_cot_file "/home/jingxin-wang/paper/explain_agent/code/module2/output/${DATASET}/cot_1_24549.csv"
+
+python main_item-feature.py \
+  --dataset "$DATASET" \
+  --text_infer_backend vllm \
+  --vllm_model_path "$ITEM_FEATURE_MODEL_PATH" \
+  --vllm_batch_size 64 \
+  --vllm_gpu_memory_utilization 0.85 \
+  --vllm_max_model_len 4096 \
+  --vllm_max_num_seqs 128 \
+  --vllm_max_new_tokens 1024 \
+  --user_top_pct 10 --item_top_pct 10 \
+  --num_generations 1 \
+  --output_dir "${OUT_ROOT}/item-feature/10+10" \
+  --item_feature_files \
+    "/home/jingxin-wang/paper/explain_agent/code/module3/output/${DATASET}/review_feature_1_1741.csv" \
+    "/home/jingxin-wang/paper/explain_agent/code/module3/output/${DATASET}/image_feature_1_1741.csv" \
+    "/home/jingxin-wang/paper/explain_agent/code/module3/output/${DATASET}/text_attribute_feature_1_1741.csv"
+
+python main_user-cot-and-item-feature.py \
+  --dataset "$DATASET" \
+  --text_infer_backend vllm \
+  --vllm_model_path "$COT_AND_ITEM_MODEL_PATH" \
+  --vllm_batch_size 64 \
+  --vllm_gpu_memory_utilization 0.85 \
+  --vllm_max_model_len 4096 \
+  --vllm_max_num_seqs 128 \
+  --vllm_max_new_tokens 1024 \
+  --user_top_pct 10 --item_top_pct 10 \
+  --num_generations 1 \
+  --output_dir "${OUT_ROOT}/user-cot-and-item-feature/10+10" \
+  --user_cot_file "/home/jingxin-wang/paper/explain_agent/code/module2/output/${DATASET}/cot_1_24549.csv" \
+  --item_feature_files \
+    "/home/jingxin-wang/paper/explain_agent/code/module3/output/${DATASET}/review_feature_1_1741.csv" \
+    "/home/jingxin-wang/paper/explain_agent/code/module3/output/${DATASET}/image_feature_1_1741.csv" \
+    "/home/jingxin-wang/paper/explain_agent/code/module3/output/${DATASET}/text_attribute_feature_1_1741.csv"
+
+# 评估
+cd /home/jingxin-wang/paper/explain_agent
+
+DATASET=Video_Games
+OUT_ROOT="/home/jingxin-wang/paper/explain_agent/code/module6/explain/outputs/${DATASET}"
+EVAL_ROOT="/home/jingxin-wang/paper/explain_agent/code/module6/explain/evaluate-result/${DATASET}"
+JUDGE_MODEL_PATH="Qwen/Qwen2.5-7B-Instruct"
+
+for MODEL_NAME in base-llama user-cot item-feature user-cot-and-item-feature; do
+  EXPLAIN_PATTERN="${OUT_ROOT}/${MODEL_NAME}/10+10/recommend_explain_gen*.csv"
+  SAVE_BASE="${EVAL_ROOT}/${MODEL_NAME}/10+10"
+
+  python code/module6/explain/eval.py \
+    --dataset "$DATASET" \
+    --review_file "/home/jingxin-wang/paper/explain_agent/code/module6/explain/data/${DATASET}/review.csv" \
+    --explain_pattern "$EXPLAIN_PATTERN" \
+    --metric_group lexical \
+    --save_dir "${SAVE_BASE}/lexical"
+
+  python code/module6/explain/eval.py \
+    --dataset "$DATASET" \
+    --review_file "/home/jingxin-wang/paper/explain_agent/code/module6/explain/data/${DATASET}/review.csv" \
+    --explain_pattern "$EXPLAIN_PATTERN" \
+    --metric_group llm \
+    --use_llm_score \
+    --llm_infer_backend vllm \
+    --vllm_model_path "$JUDGE_MODEL_PATH" \
+    --vllm_gpu_memory_utilization 0.85 \
+    --vllm_max_model_len 2048 \
+    --vllm_max_num_seqs 128 \
+    --vllm_max_new_tokens 64 \
+    --llm_batch_size 128 \
+    --save_dir "${SAVE_BASE}/llm"
+
+  python code/module6/explain/eval.py \
+    --dataset "$DATASET" \
+    --review_file "/home/jingxin-wang/paper/explain_agent/code/module6/explain/data/${DATASET}/review.csv" \
+    --explain_pattern "$EXPLAIN_PATTERN" \
+    --metric_group semantic_core \
+    --enable_bertscore --bert_lang en \
+    --enable_bartscore --bart_repo_path "/home/jingxin-wang/paper/explain_agent/code/module6/explain/evaluate/BARTScore" \
+    --device cuda:0 \
+    --save_dir "${SAVE_BASE}/semantic"
+
+  python code/module6/explain/eval.py \
+    --dataset "$DATASET" \
+    --review_file "/home/jingxin-wang/paper/explain_agent/code/module6/explain/data/${DATASET}/review.csv" \
+    --explain_pattern "$EXPLAIN_PATTERN" \
+    --metric_group bleurt \
+    --enable_bleurt \
+    --bleurt_backend pytorch \
+    --bleurt_checkpoint "lucadiliello/BLEURT-20-D12" \
+    --device cuda:0 \
+    --save_dir "${SAVE_BASE}/semantic"
+
+  python code/module6/explain/evaluate/GPTScore/recommend_gptscore.py \
+    --review_file "/home/jingxin-wang/paper/explain_agent/code/module6/explain/data/${DATASET}/review.csv" \
+    --explain_pattern "$EXPLAIN_PATTERN" \
+    --semantic_dir "${SAVE_BASE}/semantic" \
+    --output_dir "${SAVE_BASE}/gptscore" \
+    --device cuda:0 \
+    --batch_size 4 \
+    --aspect quality \
+    --write_separate_files
+done
+
+# 对比
+python /home/jingxin-wang/paper/explain_agent/code/module6/explain/compare_model_quality.py \
+  --dataset "$DATASET" \
+  --metric_group lexical \
+  --eval_root "/home/jingxin-wang/paper/explain_agent/code/module6/explain/evaluate-result" \
+  --output_csv "/home/jingxin-wang/paper/explain_agent/code/module6/explain/evaluate-result/${DATASET}/compare_model_quality/model_quality_comparison_lexical.csv" \
+  --output_plot_dir "/home/jingxin-wang/paper/explain_agent/code/module6/explain/evaluate-result/${DATASET}/compare_model_quality/model_quality_plots_lexical"
+
+python /home/jingxin-wang/paper/explain_agent/code/module6/explain/compare_model_quality.py \
+  --dataset "$DATASET" \
+  --metric_group llm \
+  --eval_root "/home/jingxin-wang/paper/explain_agent/code/module6/explain/evaluate-result" \
+  --output_csv "/home/jingxin-wang/paper/explain_agent/code/module6/explain/evaluate-result/${DATASET}/compare_model_quality/model_quality_comparison_llm.csv" \
+  --output_plot_dir "/home/jingxin-wang/paper/explain_agent/code/module6/explain/evaluate-result/${DATASET}/compare_model_quality/model_quality_plots_llm"
+
+python /home/jingxin-wang/paper/explain_agent/code/module6/explain/compare_model_quality.py \
+  --dataset "$DATASET" \
+  --metric_group semantic \
+  --eval_root "/home/jingxin-wang/paper/explain_agent/code/module6/explain/evaluate-result" \
+  --output_csv "/home/jingxin-wang/paper/explain_agent/code/module6/explain/evaluate-result/${DATASET}/compare_model_quality/model_quality_comparison_semantic.csv" \
+  --output_plot_dir "/home/jingxin-wang/paper/explain_agent/code/module6/explain/evaluate-result/${DATASET}/compare_model_quality/model_quality_plots_semantic"
