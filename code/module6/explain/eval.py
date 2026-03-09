@@ -2,6 +2,7 @@ import argparse
 import glob
 import json
 import os
+import re
 import sys
 import warnings
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -23,6 +24,7 @@ from call_llm_local import (
     call_llm_no_image_batch,
     close_local_vllm,
     configure_local_vllm,
+    get_local_vllm_last_stats,
     is_local_vllm_enabled,
     warmup_local_vllm,
 )
@@ -48,7 +50,7 @@ def _with_dataset_subdir(path: str, dataset: str) -> str:
 
 
 def _apply_dataset_paths(args):
-    for key in ["review_file", "explain_file", "explain_pattern", "save_dir"]:
+    for key in ["review_file", "reference_file", "explain_file", "explain_pattern", "save_dir"]:
         if hasattr(args, key):
             v = getattr(args, key)
             if v:
@@ -59,6 +61,30 @@ def _apply_dataset_paths(args):
 
 EVAL_PROMPT_WITH_REF = """
 You are an expert evaluator for recommendation explanations.
+
+The explanation should be judged from both the user-interest perspective and the item-feature perspective whenever such evidence is available.
+You must explicitly check whether the explanation uses the user-interest evidence and the item-feature evidence in a sensible way.
+If one side is ignored without a clear reason, or if the explanation forces an unnatural connection between the two sides, you should lower the score.
+
+A recommended item is:
+[ITEM]
+{item_title}
+[/ITEM]
+
+The user's historical interaction records are:
+[HISTORY]
+{history}
+[/HISTORY]
+
+User preference evidence:
+[USER_INTEREST]
+{user_interest}
+[/USER_INTEREST]
+
+Recommended item feature evidence:
+[ITEM_FEATURE]
+{item_feature}
+[/ITEM_FEATURE]
 
 A user wrote the following review about an item:
 [REVIEW]
@@ -72,10 +98,10 @@ The system generated the following explanation for why this item was recommended
 
 Please evaluate the explanation compared with the review along four dimensions:
 
-1. Relevance: how relevant the explanation is to the content and intent of the review.
+1. Relevance: how relevant the explanation is to the review, and how well it connects the recommendation to both the provided user-interest evidence and the item-feature evidence.
 2. Coherence: how clear and logically organized the explanation is.
-3. Faithfulness: how well the explanation is supported by the information implied in the review (avoid hallucination).
-4. Overall: your overall judgment of the explanation quality.
+3. Faithfulness: how well the explanation is supported by the review and by the provided user-interest and item-feature evidence, without hallucination or forced links.
+4. Overall: your overall judgment of the explanation quality, considering whether it makes good use of both the user-interest evidence and the item-feature evidence.
 
 For each dimension, give a score from 0 to 10 (integer), where:
 0 = very bad, 10 = excellent.
@@ -94,6 +120,30 @@ Do not add any extra text.
 EVAL_PROMPT_NO_REF = """
 You are an expert evaluator for recommendation explanations.
 
+The explanation should be judged from both the user-interest perspective and the item-feature perspective whenever such evidence is available.
+You must explicitly check whether the explanation uses the user-interest evidence and the item-feature evidence in a sensible way.
+If one side is ignored without a clear reason, or if the explanation forces an unnatural connection between the two sides, you should lower the score.
+
+The recommended item is:
+[ITEM]
+{item_title}
+[/ITEM]
+
+The user's historical interaction records are:
+[HISTORY]
+{history}
+[/HISTORY]
+
+User preference evidence:
+[USER_INTEREST]
+{user_interest}
+[/USER_INTEREST]
+
+Recommended item feature evidence:
+[ITEM_FEATURE]
+{item_feature}
+[/ITEM_FEATURE]
+
 The system generated the following explanation for why an item was recommended:
 [EXPLANATION]
 {explanation}
@@ -101,10 +151,10 @@ The system generated the following explanation for why an item was recommended:
 
 There is NO reference review available. Please judge the explanation only by its intrinsic quality:
 
-1. Plausibility: how reasonable and believable the explanation is as a recommendation rationale.
+1. Plausibility: how reasonable and believable the explanation is as a recommendation rationale given the user-interest evidence and the item-feature evidence together.
 2. Coherence: how clear and logically organized the explanation is.
-3. Helpfulness: how much the explanation could help a user understand the recommendation.
-4. Overall: your overall judgment of the explanation quality.
+3. Helpfulness: how much the explanation could help a user understand the recommendation by showing how the user's interests and the item's traits match each other.
+4. Overall: your overall judgment of the explanation quality, considering whether it makes good use of both the user-interest evidence and the item-feature evidence.
 
 For each dimension, give a score from 0 to 10 (integer), where:
 0 = very bad, 10 = excellent.
@@ -127,7 +177,7 @@ _rouge_scorer = rouge_scorer.RougeScorer(["rougeL"], use_stemmer=True) if rouge_
 
 
 def _tokenize(text: str) -> List[str]:
-    return str(text).strip().split()
+    return re.findall(r"[A-Za-z0-9']+", str(text).lower())
 
 
 def compute_bleu_scores(ref: str, hyp: str) -> Dict[str, float]:
@@ -147,6 +197,8 @@ def compute_bleu_scores(ref: str, hyp: str) -> Dict[str, float]:
 
 
 def compute_rouge_l(ref: str, hyp: str) -> float:
+    ref = " ".join(_tokenize(ref))
+    hyp = " ".join(_tokenize(hyp))
     if _rouge_scorer is not None:
         scores = _rouge_scorer.score(ref, hyp)
         return float(scores["rougeL"].fmeasure)
@@ -178,13 +230,25 @@ def _build_llm_score_prompt(
     explanation: str,
     review: Optional[str] = None,
     with_ref: bool = True,
+    item_title: str = "",
+    history: str = "",
+    user_interest: str = "",
+    item_feature: str = "",
 ) -> str:
     if with_ref and review is not None and str(review).strip():
         return EVAL_PROMPT_WITH_REF.format(
+            item_title=str(item_title).strip() or "N/A",
+            history=str(history).strip() or "N/A",
+            user_interest=str(user_interest).strip() or "N/A",
+            item_feature=str(item_feature).strip() or "N/A",
             review=str(review).strip(),
             explanation=str(explanation).strip(),
         )
     return EVAL_PROMPT_NO_REF.format(
+        item_title=str(item_title).strip() or "N/A",
+        history=str(history).strip() or "N/A",
+        user_interest=str(user_interest).strip() or "N/A",
+        item_feature=str(item_feature).strip() or "N/A",
         explanation=str(explanation).strip()
     )
 
@@ -213,16 +277,28 @@ def call_llm_score(
     explanation: str,
     review: Optional[str] = None,
     with_ref: bool = True,
+    item_title: str = "",
+    history: str = "",
+    user_interest: str = "",
+    item_feature: str = "",
     llm_port: int = 6009,
     llm_model_name: str = "review_summary_agent",
     infer_backend: str = "api",
 ) -> Dict[str, float]:
-    prompt = _build_llm_score_prompt(explanation, review, with_ref)
+    prompt = _build_llm_score_prompt(
+        explanation,
+        review,
+        with_ref,
+        item_title=item_title,
+        history=history,
+        user_interest=user_interest,
+        item_feature=item_feature,
+    )
     resp = call_llm_no_image(prompt, llm_port, llm_model_name, infer_backend=infer_backend)
     return _parse_llm_score_response(resp)
 
 def call_llm_score_batch(
-    jobs: List[Tuple[int, str, Optional[str], bool]],
+    jobs: List[Tuple[int, str, Optional[str], bool, str, str, str, str]],
     *,
     llm_port: int,
     llm_model_name: str,
@@ -230,11 +306,24 @@ def call_llm_score_batch(
     batch_size: int,
 ) -> List[Tuple[int, bool, Dict[str, float]]]:
     results: List[Tuple[int, bool, Dict[str, float]]] = []
-    for start in tqdm(range(0, len(jobs), max(1, batch_size)), total=(len(jobs) + max(1, batch_size) - 1) // max(1, batch_size), desc="LLM score"):
+    pbar = tqdm(
+        range(0, len(jobs), max(1, batch_size)),
+        total=(len(jobs) + max(1, batch_size) - 1) // max(1, batch_size),
+        desc="LLM score",
+    )
+    for start in pbar:
         batch_jobs = jobs[start:start + max(1, batch_size)]
         prompts = [
-            _build_llm_score_prompt(expl, rev, with_ref)
-            for _, expl, rev, with_ref in batch_jobs
+            _build_llm_score_prompt(
+                expl,
+                rev,
+                with_ref,
+                item_title=item_title,
+                history=history,
+                user_interest=user_interest,
+                item_feature=item_feature,
+            )
+            for _, expl, rev, with_ref, item_title, history, user_interest, item_feature in batch_jobs
         ]
         responses = call_llm_no_image_batch(
             prompts,
@@ -242,7 +331,15 @@ def call_llm_score_batch(
             llm_model_name,
             infer_backend=infer_backend,
         )
-        for (idx, _, _, with_ref), resp in zip(batch_jobs, responses):
+        stats = get_local_vllm_last_stats()
+        if stats:
+            pbar.set_postfix_str(
+                f"tok/s in={stats.get('prompt_tok_s', 0.0):.0f} "
+                f"out={stats.get('output_tok_s', 0.0):.0f} "
+                f"total={stats.get('total_tok_s', 0.0):.0f} "
+                f"cum={stats.get('cum_total_tok_s', 0.0):.0f}"
+            )
+        for (idx, _, _, with_ref, _, _, _, _), resp in zip(batch_jobs, responses):
             results.append((idx, with_ref, _parse_llm_score_response(resp)))
     return results
 
@@ -252,6 +349,10 @@ def _llm_score_job(
     explanation: str,
     review: Optional[str],
     with_ref: bool,
+    item_title: str,
+    history: str,
+    user_interest: str,
+    item_feature: str,
     llm_port: int,
     llm_model_name: str,
     infer_backend: str,
@@ -260,6 +361,10 @@ def _llm_score_job(
         explanation=explanation,
         review=review,
         with_ref=with_ref,
+        item_title=item_title,
+        history=history,
+        user_interest=user_interest,
+        item_feature=item_feature,
         llm_port=llm_port,
         llm_model_name=llm_model_name,
         infer_backend=infer_backend,
@@ -535,6 +640,18 @@ SUMMARY_COLS = [
 ]
 
 BASE_DETAIL_COLS = ["user_id", "item_id", "have_review", "explain", "reviewText"]
+DETAIL_KEY_COLS = ["user_id", "item_id", "have_review"]
+
+
+def _resolve_reference_column(df: pd.DataFrame, preferred: str = "auto") -> str:
+    if preferred and preferred != "auto":
+        if preferred not in df.columns:
+            raise ValueError(f"reference column not found: {preferred}")
+        return preferred
+    for col in ["pseudo_gold", "reference", "reviewText", "review_text", "ref_text"]:
+        if col in df.columns:
+            return col
+    raise ValueError("reference_file missing usable reference column; expected one of: pseudo_gold, reference, reviewText")
 LEXICAL_DETAIL_COLS = BASE_DETAIL_COLS + ["bleu1", "bleu2", "bleu3", "bleu4", "rougeL"]
 LLM_DETAIL_COLS = BASE_DETAIL_COLS + [
     "llm_relevance", "llm_coherence", "llm_faithfulness",
@@ -655,6 +772,9 @@ def _apply_metric_group_args(args) -> None:
 
 
 def _merge_detail_frames(existing: pd.DataFrame, new: pd.DataFrame, key_cols: List[str]) -> pd.DataFrame:
+    if key_cols:
+        existing = existing.drop_duplicates(subset=key_cols, keep="last")
+        new = new.drop_duplicates(subset=key_cols, keep="last")
     if existing.empty:
         return new.copy()
     if new.empty:
@@ -678,11 +798,13 @@ def _merge_detail_frames(existing: pd.DataFrame, new: pd.DataFrame, key_cols: Li
 
 
 def _write_or_merge_detail_csv(out_path: str, part: pd.DataFrame) -> None:
-    key_cols = [c for c in BASE_DETAIL_COLS if c in part.columns]
+    key_cols = [c for c in DETAIL_KEY_COLS if c in part.columns]
     if os.path.exists(out_path):
         existing = pd.read_csv(out_path)
         if key_cols:
             part = _merge_detail_frames(existing, part, key_cols)
+    elif key_cols:
+        part = part.drop_duplicates(subset=key_cols, keep="last")
     round_float_cols_inplace(part, 4)
     part.to_csv(out_path, index=False, encoding="utf-8", float_format="%.4f")
     print(f"[INFO] Saved CSV: {out_path}")
@@ -763,6 +885,7 @@ def evaluate_one_file(
     num_workers: int = 1,
     active_groups: Optional[List[str]] = None,
     save_combined: bool = True,
+    reference_col: str = "auto",
 ) -> Tuple[pd.DataFrame, Dict[str, float], Dict[str, float], Dict[str, float]]:
     print(f"\n========== Evaluating: {explain_file} ==========")
 
@@ -771,11 +894,12 @@ def evaluate_one_file(
 
     if "user_id" not in explains.columns or "item_id" not in explains.columns or "explain" not in explains.columns:
         raise ValueError(f"explain_file missing required columns: user_id,item_id,explain => {explain_file}")
-    if "user_id" not in reviews.columns or "item_id" not in reviews.columns or "reviewText" not in reviews.columns:
-        raise ValueError(f"review_file missing required columns: user_id,item_id,reviewText => {review_file}")
+    if "user_id" not in reviews.columns or "item_id" not in reviews.columns:
+        raise ValueError(f"reference_file missing required columns: user_id,item_id => {review_file}")
+    ref_col = _resolve_reference_column(reviews, reference_col)
 
     df = explains.merge(
-        reviews[["user_id", "item_id", "reviewText"]],
+        reviews[["user_id", "item_id", ref_col]].rename(columns={ref_col: "reviewText"}),
         on=["user_id", "item_id"],
         how="left",
     )
@@ -814,12 +938,16 @@ def evaluate_one_file(
     count_llm_with_ref = 0
     count_llm_no_ref = 0
 
-    llm_jobs: List[Tuple[int, str, Optional[str], bool]] = []
+    llm_jobs: List[Tuple[int, str, Optional[str], bool, str, str, str, str]] = []
 
     for idx, row in tqdm(df.iterrows(), total=len(df)):
         expl = str(row["explain"])
         review = row["reviewText"]
         has_review = pd.notna(review) and str(review).strip() != ""
+        item_title = str(row["item_title"]) if "item_title" in df.columns and pd.notna(row["item_title"]) else ""
+        history = str(row["history"]) if "history" in df.columns and pd.notna(row["history"]) else ""
+        user_interest = str(row["user_interest"]) if "user_interest" in df.columns and pd.notna(row["user_interest"]) else ""
+        item_feature = str(row["item_feature"]) if "item_feature" in df.columns and pd.notna(row["item_feature"]) else ""
 
         if has_review:
             count_with_review += 1
@@ -831,10 +959,10 @@ def evaluate_one_file(
             df.at[idx, "rougeL"] = compute_rouge_l(str(review), expl)
 
             if use_llm_score:
-                llm_jobs.append((idx, expl, str(review), True))
+                llm_jobs.append((idx, expl, str(review), True, item_title, history, user_interest, item_feature))
         else:
             if use_llm_score:
-                llm_jobs.append((idx, expl, None, False))
+                llm_jobs.append((idx, expl, None, False, item_title, history, user_interest, item_feature))
 
     if use_llm_score and llm_jobs:
         workers = max(1, int(num_workers))
@@ -883,9 +1011,20 @@ def evaluate_one_file(
             with ThreadPoolExecutor(max_workers=workers) as executor:
                 futures = [
                     executor.submit(
-                        _llm_score_job, idx, expl, rev, with_ref, llm_port, llm_model_name, llm_infer_backend
+                        _llm_score_job,
+                        idx,
+                        expl,
+                        rev,
+                        with_ref,
+                        item_title,
+                        history,
+                        user_interest,
+                        item_feature,
+                        llm_port,
+                        llm_model_name,
+                        llm_infer_backend,
                     )
-                    for idx, expl, rev, with_ref in llm_jobs
+                    for idx, expl, rev, with_ref, item_title, history, user_interest, item_feature in llm_jobs
                 ]
                 for fut in tqdm(as_completed(futures), total=len(futures), desc="LLM score"):
                     try:
@@ -1100,6 +1239,8 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--dataset", type=str, default=DEFAULT_DATASET)
     parser.add_argument("--review_file", type=str, default="data/review.csv")
+    parser.add_argument("--reference_file", type=str, default="", help="Optional reference file path; if set, overrides --review_file.")
+    parser.add_argument("--reference_col", type=str, default="auto", help="Reference text column in reference file. Default auto-detect.")
     parser.add_argument("--explain_file", type=str, default=None)
     parser.add_argument("--explain_pattern", type=str, default=None)
 
@@ -1204,7 +1345,7 @@ def main():
 
         for f in files:
             _, s_total, s_with_ref, s_no_ref = evaluate_one_file(
-                review_file=args.review_file,
+                review_file=(args.reference_file or args.review_file),
                 explain_file=f,
                 save_dir=save_dir,
                 max_samples=args.max_samples,
@@ -1229,6 +1370,7 @@ def main():
                 num_workers=args.num_workers,
                 active_groups=active_groups,
                 save_combined=save_combined,
+                reference_col=args.reference_col,
             )
 
             name = os.path.splitext(os.path.basename(f))[0]

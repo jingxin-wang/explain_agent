@@ -457,7 +457,11 @@ def _get_offline_vision_llm(args):
         print(
             "[vLLM] init vision model:",
             model_path,
-            f"(max_model_len={args.vllm_max_model_len}, max_num_seqs={args.vllm_max_num_seqs}, max_images={args.vllm_max_images_per_prompt})",
+            (
+                f"(max_model_len={args.vllm_max_model_len}, max_num_seqs={args.vllm_max_num_seqs}, "
+                f"max_images={args.vllm_max_images_per_prompt}, max_image_side={args.vllm_vision_image_max_side}, "
+                f"max_image_pixels={args.vllm_vision_image_max_pixels})"
+            ),
         )
         _VISION_LLM = OfflineVisionLLM(
             VLLMConfig(
@@ -468,6 +472,8 @@ def _get_offline_vision_llm(args):
                 max_num_seqs=args.vllm_max_num_seqs,
                 dtype=args.vllm_dtype,
                 max_images_per_prompt=args.vllm_max_images_per_prompt,
+                vision_image_max_side=args.vllm_vision_image_max_side,
+                vision_image_max_pixels=args.vllm_vision_image_max_pixels,
             )
         )
     return _VISION_LLM
@@ -1318,8 +1324,14 @@ def save_adapted_attribute(args, type):
 
     df_slice = df.iloc[start_0:end_0_excl]
 
-    prefix, ext = os.path.splitext(path)
-    adapted_save_path = f'{prefix}_{start_1}_{end_1}{ext}'
+    path_dir = os.path.dirname(path)
+    file_name = os.path.basename(path)
+    prefix, ext = os.path.splitext(file_name)
+    if os.path.basename(path_dir) == 'tmp':
+        adapted_dir = os.path.dirname(path_dir)
+    else:
+        adapted_dir = path_dir
+    adapted_save_path = os.path.join(adapted_dir, f'{prefix}_{start_1}_{end_1}{ext}')
     df_slice.to_csv(adapted_save_path, index=False)
     print(f"adapted {type} attribute have saved to {adapted_save_path}, the length of it is {len(df_slice)}")
 
@@ -1387,9 +1399,13 @@ if __name__ == '__main__':
     parser.add_argument('--vllm_vision_batch_size', type=int, default=64)
     parser.add_argument('--vllm_tensor_parallel_size', type=int, default=1)
     parser.add_argument('--vllm_gpu_memory_utilization', type=float, default=0.85)
-    parser.add_argument('--vllm_max_model_len', type=int, default=4096)
+    parser.add_argument('--vllm_max_model_len', type=int, default=16384)
     parser.add_argument('--vllm_max_num_seqs', type=int, default=256)
     parser.add_argument('--vllm_max_images_per_prompt', type=int, default=4)
+    parser.add_argument('--vllm_vision_image_max_side', type=int, default=1280,
+                        help='多模态离线推理时图片最长边会先缩放到该值以内，降低视觉 token 数')
+    parser.add_argument('--vllm_vision_image_max_pixels', type=int, default=1048576,
+                        help='多模态离线推理时图片总像素会先限制到该值以内，降低视觉 token 数')
     parser.add_argument('--vllm_dtype', type=str, default='auto')
     parser.add_argument('--vllm_relevance_max_tokens', type=int, default=8)
     parser.add_argument('--vllm_feature_max_tokens', type=int, default=192)

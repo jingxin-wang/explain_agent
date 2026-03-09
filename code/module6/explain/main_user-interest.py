@@ -1,4 +1,5 @@
 import argparse
+import glob
 import math
 import os
 import re
@@ -14,10 +15,11 @@ from call_llm_local import (
     call_llm_no_image_batch,
     close_local_vllm,
     configure_local_vllm,
+    get_local_vllm_last_stats,
     is_local_vllm_enabled,
     warmup_local_vllm,
 )
-from summary_utils import format_user_preference_summary
+from summary_utils import format_user_preference_summary, polish_explanation_for_lexical
 
 DEFAULT_DATASET = "amazon_industrial_and_scientific"
 
@@ -77,6 +79,35 @@ def _resolve_recommendation_file(path: str, dataset: str) -> str:
     return p
 
 
+def _pick_latest_csv(pattern: str) -> str:
+    matches = [path for path in glob.glob(pattern) if os.path.isfile(path)]
+    if not matches:
+        return ""
+
+    def sort_key(path: str):
+        name = os.path.basename(path)
+        nums = [int(x) for x in re.findall(r"(\d+)", name)]
+        return (nums[-1] if nums else -1, name)
+
+    matches.sort(key=sort_key)
+    return matches[-1]
+
+
+def _auto_fill_user_interest_files(args) -> None:
+    if args.user_interest_file or args.user_interest_files:
+        return
+
+    base_dir = os.path.normpath(
+        os.path.join(os.path.dirname(__file__), "..", "..", "module2", "output", args.dataset)
+    )
+    # Default to the more reliable review-side profile; history-side summaries can
+    # still be added explicitly through --user_interest_files when needed.
+    candidates = [
+        _pick_latest_csv(os.path.join(base_dir, "review_interest_*.csv")),
+    ]
+    args.user_interest_files = [path for path in candidates if path]
+
+
 def _apply_dataset_paths(args):
     keys = ["meta_item_file", "history_file", "output_dir"]
     for key in keys:
@@ -84,8 +115,13 @@ def _apply_dataset_paths(args):
             setattr(args, key, _with_dataset_subdir(getattr(args, key), args.dataset))
     if hasattr(args, "recommendation_file"):
         args.recommendation_file = _resolve_recommendation_file(args.recommendation_file, args.dataset)
-    if hasattr(args, "user_cot_file"):
-        args.user_cot_file = _resolve_external_output_path(args.user_cot_file, args.dataset)
+    if hasattr(args, "user_interest_file"):
+        args.user_interest_file = _resolve_external_output_path(args.user_interest_file, args.dataset)
+    if hasattr(args, "user_interest_files") and args.user_interest_files:
+        args.user_interest_files = [
+            _resolve_external_output_path(path, args.dataset)
+            for path in args.user_interest_files
+        ]
 
 en_template = {
     "explain": """You are writing a recommendation explanation.
@@ -94,11 +130,12 @@ Use only the evidence provided below. Do not invent details.
 Recommended item: "{item_title}"
 User's historical interaction records:
 {history}
-Structured user preference summary:
-{user_cot}
+User preference evidence:
+{user_interest}
 
-Write 1-2 sentences in English (max 80 words), objective and concise.
-The explanation must explicitly reflect the user's preference summary instead of copying it verbatim.
+Write a concise and coherent recommendation explanation in English as one natural paragraph.
+Reflect the user's preference evidence with concrete wording. Reuse important product terms or preference terms when they are clearly supported, but do not copy the evidence as a full sentence.
+Avoid boilerplate openings, generic phrases, and unsupported traits.
 Return ONLY one line starting with 'answer: ' followed by the explanation. Do NOT include any chain-of-thought, analysis, or extra text."""
 }
 
@@ -186,21 +223,53 @@ def _clip_text(text: str, max_chars: int) -> str:
     return s
 
 
-def _load_user_cot_map(path: str, max_chars: int) -> Dict[int, str]:
+def _clean_user_profile_text(text: str) -> str:
+    text = str(text or "").replace("\\n", "\n").strip()
+    if not text:
+        return ""
+    text = re.sub(
+        r"(?im)^\s*(user_interest|review_interest|history_interest|answer|user_cot|cot|explain)\s*:\s*",
+        "",
+        text,
+    ).strip()
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _format_user_profile_text(text: str, max_chars: int) -> str:
+    cleaned = _clean_user_profile_text(text)
+    if not cleaned:
+        return ""
+    structured = format_user_preference_summary(cleaned)
+    if structured:
+        return _clip_text(structured, max_chars)
+    return _clip_text(cleaned, max_chars)
+
+
+def _load_user_interest_map(path: str, max_chars: int) -> Dict[int, str]:
     if not path:
         return {}
     if not os.path.exists(path):
-        print(f"[WARN] user_cot_file not found, skip: {path}")
+        print(f"[WARN] user_interest_file not found, skip: {path}")
         return {}
 
     df = pd.read_csv(path)
     if "user_id" not in df.columns:
-        print(f"[WARN] user_cot_file missing user_id, skip: {path}")
+        print(f"[WARN] user_interest_file missing user_id, skip: {path}")
         return {}
 
-    value_cols = [c for c in ["answer", "cot", "user_cot", "review", "explain"] if c in df.columns]
+    value_cols = [c for c in [
+        "interest",
+        "user_interest",
+        "answer",
+        "cot",
+        "user_cot",
+        "review_interest",
+        "history_interest",
+        "review",
+        "explain",
+    ] if c in df.columns]
     if not value_cols:
-        print(f"[WARN] user_cot_file has no usable text column, skip: {path}")
+        print(f"[WARN] user_interest_file has no usable text column, skip: {path}")
         return {}
 
     out: Dict[int, str] = {}
@@ -209,15 +278,62 @@ def _load_user_cot_map(path: str, max_chars: int) -> Dict[int, str]:
             uid = int(row["user_id"])
         except Exception:
             continue
-        text = ""
+        if "interest" in df.columns:
+            formatted = _format_user_profile_text(row.get("interest", ""), max_chars)
+            if formatted:
+                out[uid] = formatted
+                continue
+        if "user_interest" in df.columns:
+            formatted = _format_user_profile_text(row.get("user_interest", ""), max_chars)
+            if formatted:
+                out[uid] = formatted
+                continue
+
+        review_interest = _clean_user_profile_text(row.get("review_interest", ""))
+        history_interest = _clean_user_profile_text(row.get("history_interest", ""))
+        if review_interest or history_interest:
+            merged = "\n".join(
+                part for part in [
+                    f"review_interest: {review_interest}" if review_interest else "",
+                    f"history_interest: {history_interest}" if history_interest else "",
+                ]
+                if part
+            )
+            formatted = _format_user_profile_text(merged, max_chars)
+            if formatted:
+                out[uid] = formatted
+                continue
+
         for col in value_cols:
             val = str(row.get(col, "")).strip()
             if val and val.lower() != "nan":
-                text = val
-                break
-        if text:
-            out[uid] = _clip_text(format_user_preference_summary(text), max_chars)
+                formatted = _format_user_profile_text(val, max_chars)
+                if formatted:
+                    out[uid] = formatted
+                    break
     return out
+
+
+def _load_user_interest_maps(paths: List[str], max_chars: int) -> Dict[int, str]:
+    merged: Dict[int, str] = {}
+    for path in paths:
+        cur_map = _load_user_interest_map(path, max_chars)
+        for uid, text in cur_map.items():
+            if uid not in merged:
+                merged[uid] = text
+                continue
+
+            prev = merged[uid]
+            if ("review_interest:" in prev and "history_interest:" in prev) and (
+                "review_interest:" not in text and "history_interest:" not in text
+            ):
+                continue
+            if ("review_interest:" in text or "history_interest:" in text) and (
+                "review_interest:" not in prev and "history_interest:" not in prev
+            ):
+                continue
+            merged[uid] = text
+    return merged
 
 
 def _append_rows_to_csv(csv_path: str, rows: List[Dict], header_cols: List[str]):
@@ -234,7 +350,7 @@ def _build_jobs(
     user_recommend_items: Dict[int, List[int]],
     meta_items: Dict[int, Dict],
     kept_item_ids: set,
-    user_cot_map: Dict[int, str],
+    user_interest_map: Dict[int, str],
     max_history_items: int,
 ) -> Iterable[Dict]:
     for user_id in kept_users_sorted:
@@ -258,24 +374,27 @@ def _build_jobs(
 
         history_titles = user_hist_no_last_titles[-max_history_items:] if max_history_items > 0 else user_hist_no_last_titles
         history_str = str(history_titles)
-        user_cot = user_cot_map.get(user_id, "N/A")
+        user_interest = user_interest_map.get(user_id, "N/A")
         for item_id in candidates:
             item_title = meta_items[item_id]["title"]
-            prompt = en_template["explain"].format(item_title=item_title, history=history_str, user_cot=user_cot)
+            prompt = en_template["explain"].format(item_title=item_title, history=history_str, user_interest=user_interest)
             yield {
                 "user_id": user_id,
                 "item_id": item_id,
                 "have_review": (last_item_id is not None) and (item_id == last_item_id),
                 "history": history_str,
                 "item_title": item_title,
-                "user_cot": user_cot,
+                "user_interest": user_interest,
                 "prompt": prompt,
             }
 
 
 def _run_one_job(job: Dict, api_port: int, api_model_name: str):
     explain_raw = call_llm_no_image(job["prompt"], api_port, api_model_name)
-    answer_text = extract_answer(explain_raw)
+    answer_text = polish_explanation_for_lexical(
+        extract_answer(explain_raw),
+        item_title=job["item_title"],
+    )
     return {
         "user_id": job["user_id"],
         "item_id": job["item_id"],
@@ -283,7 +402,7 @@ def _run_one_job(job: Dict, api_port: int, api_model_name: str):
         "explain": str(answer_text).strip(),
         "history": job["history"],
         "item_title": job["item_title"],
-        "user_cot": job["user_cot"],
+        "user_interest": job["user_interest"],
     }
 
 
@@ -313,16 +432,27 @@ def _run_jobs_vllm(jobs: List[Dict], args, out_file: str, cols: List[str], gen_i
                     "user_id": job["user_id"],
                     "item_id": job["item_id"],
                     "have_review": job["have_review"],
-                    "explain": str(extract_answer(explain_raw)).strip(),
+                    "explain": polish_explanation_for_lexical(
+                        extract_answer(explain_raw),
+                        item_title=job["item_title"],
+                    ),
                     "history": job["history"],
                     "item_title": job["item_title"],
-                    "user_cot": job["user_cot"],
+                    "user_interest": job["user_interest"],
                 })
                 rows_this_gen += 1
             if len(rows_buffer) >= args.batch_size:
                 _append_rows_to_csv(out_file, rows_buffer, cols)
                 rows_buffer = []
             pbar.update(len(batch_jobs))
+            stats = get_local_vllm_last_stats()
+            if stats:
+                pbar.set_postfix_str(
+                    f"tok/s in={stats.get('prompt_tok_s', 0.0):.0f} "
+                    f"out={stats.get('output_tok_s', 0.0):.0f} "
+                    f"total={stats.get('total_tok_s', 0.0):.0f} "
+                    f"cum={stats.get('cum_total_tok_s', 0.0):.0f}"
+                )
     finally:
         pbar.close()
     if rows_buffer:
@@ -363,8 +493,15 @@ def get_explain(args):
             items = [int(x) for x in items_str.split(" ") if x]
             user_recommend_items[int(user_id_str)] = items
 
-    user_cot_map = _load_user_cot_map(args.user_cot_file, args.max_user_cot_chars)
-    print(f"[Extra Input] user_cot_users={len(user_cot_map)}")
+    interest_paths = list(args.user_interest_files or [])
+    if args.user_interest_file:
+        interest_paths.append(args.user_interest_file)
+    interest_paths = [path for path in interest_paths if path]
+    if interest_paths:
+        user_interest_map = _load_user_interest_maps(interest_paths, args.max_user_interest_chars)
+    else:
+        user_interest_map = {}
+    print(f"[Extra Input] user_interest_users={len(user_interest_map)}, user_interest_files={len(interest_paths)}")
 
     user_activity = {user_id: len(items) for user_id, items in user_hist.items()}
     item_activity = Counter()
@@ -381,7 +518,7 @@ def get_explain(args):
         rec_list = user_recommend_items.get(user_id, [])[:10]
         request_count += sum(1 for it in rec_list if (it in kept_item_ids and it in meta_items))
 
-    cols = ["user_id", "item_id", "have_review", "explain", "history", "item_title", "user_cot"]
+    cols = ["user_id", "item_id", "have_review", "explain", "history", "item_title", "user_interest"]
     if is_local_vllm_enabled(args.text_infer_backend):
         print(
             f"[vLLM] model_path={args.vllm_model_path}, batch_size={args.vllm_batch_size}, "
@@ -413,7 +550,7 @@ def get_explain(args):
                 user_recommend_items,
                 meta_items,
                 kept_item_ids,
-                user_cot_map,
+                user_interest_map,
                 args.max_history_items,
             )
         )
@@ -496,14 +633,33 @@ if __name__ == "__main__":
     parser.add_argument("--vllm_max_new_tokens", type=int, default=128)
     parser.add_argument("--vllm_batch_size", type=int, default=64)
     parser.add_argument("--num_workers", type=int, default=32)
-    parser.add_argument("--user_cot_file", type=str, default="")
+    parser.add_argument(
+        "--user_interest_file",
+        type=str,
+        default="",
+        help="用户兴趣文件路径；可直接传包含 interest / user_interest / review_interest / history_interest 列的 user_id 级文件。",
+    )
+    parser.add_argument(
+        "--user_interest_files",
+        type=str,
+        nargs="*",
+        default=[],
+        help="可选：多个用户兴趣文件路径，会按顺序合并；适合同时传 review_interest 和 interact/history_interest 文件。",
+    )
+    parser.add_argument("--user_cot_file", type=str, default="", help=argparse.SUPPRESS)
     parser.add_argument("--max_history_items", type=int, default=30)
-    parser.add_argument("--max_user_cot_chars", type=int, default=600)
+    parser.add_argument("--max_user_interest_chars", type=int, default=600)
+    parser.add_argument("--max_user_cot_chars", type=int, default=None, help=argparse.SUPPRESS)
     parser.add_argument("--meta_item_file", type=str, default="data/meta_item.csv")
     parser.add_argument("--history_file", type=str, default="data/history.csv")
     parser.add_argument("--recommendation_file", type=str, default="data/amazon_industrial_and_scientific_top10.txt")
     args = parser.parse_args()
+    if (not args.user_interest_file) and args.user_cot_file:
+        args.user_interest_file = args.user_cot_file
+    if args.max_user_cot_chars is not None:
+        args.max_user_interest_chars = args.max_user_cot_chars
     _apply_dataset_paths(args)
+    _auto_fill_user_interest_files(args)
     configure_local_vllm(
         enabled=is_local_vllm_enabled(args.text_infer_backend),
         model_path=args.vllm_model_path,

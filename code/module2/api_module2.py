@@ -122,7 +122,7 @@ def _get_offline_reasoning_llm():
         model_path = _offline_runtime['reasoning_model_path']
         if not model_path:
             raise ValueError(
-                '--vllm_reasoning_model_path or --vllm_model_path is required when module2 text backend is vllm.'
+                '--vllm_model_path is required when module2 text backend is vllm.'
             )
         print(f"[vLLM] init module2 reasoning model: {model_path}")
         _offline_reasoning_llm = OfflineTextLLM(_build_vllm_config(model_path))

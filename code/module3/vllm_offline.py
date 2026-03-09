@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from io import BytesIO
 from typing import Iterable, List, Sequence
 import gc
+import math
 import os
 
 from tqdm import tqdm
@@ -14,11 +15,13 @@ class VLLMConfig:
     model_path: str
     tensor_parallel_size: int = 1
     gpu_memory_utilization: float = 0.85
-    max_model_len: int = 4096
+    max_model_len: int = 16384
     max_num_seqs: int = 256
     dtype: str = "auto"
     max_images_per_prompt: int = 4
     prompt_keep_ratios: tuple[float, ...] = (1.0, 0.8, 0.6, 0.4, 0.25)
+    vision_image_max_side: int = 1280
+    vision_image_max_pixels: int = 1024 * 1024
 
 
 class OfflineTextLLM:
@@ -76,6 +79,7 @@ class OfflineTextLLM:
             or "input tokens" in msg
             or "prompt_token_ids" in msg
             or "resulting in a maximum input length" in msg
+            or "mismatch in `image` token count" in msg
         )
 
     def _to_chat_prompt(self, prompt: str) -> str:
@@ -227,6 +231,7 @@ class OfflineVisionLLM:
             or "input tokens" in msg
             or "prompt_token_ids" in msg
             or "resulting in a maximum input length" in msg
+            or "mismatch in `image` token count" in msg
         )
 
     def _to_chat_prompt(self, prompt: str, num_images: int) -> str:
@@ -257,14 +262,39 @@ class OfflineVisionLLM:
 
         try:
             if os.path.exists(image_url):
-                return Image.open(image_url).convert("RGB")
+                image = Image.open(image_url).convert("RGB")
+                return self._resize_image_if_needed(image, Image)
             response = requests.get(image_url, timeout=20)
             response.raise_for_status()
             image = Image.open(BytesIO(response.content)).convert("RGB")
-            return image
+            return self._resize_image_if_needed(image, Image)
         except Exception as exc:
             print(f"[WARN] skip image fetch failed: {image_url} ({exc})")
             return None
+
+    def _resize_image_if_needed(self, image, image_module):
+        width, height = image.size
+        if width <= 0 or height <= 0:
+            return image
+
+        max_side = max(1, int(self._config.vision_image_max_side))
+        max_pixels = max(1, int(self._config.vision_image_max_pixels))
+        scale_by_side = max_side / max(width, height)
+        scale_by_pixels = math.sqrt(max_pixels / float(width * height))
+        scale = min(1.0, scale_by_side, scale_by_pixels)
+        if scale >= 1.0:
+            return image
+
+        new_size = (
+            max(1, int(width * scale)),
+            max(1, int(height * scale)),
+        )
+        resampling = getattr(image_module, "Resampling", None)
+        if resampling is not None:
+            resample_filter = resampling.LANCZOS
+        else:
+            resample_filter = getattr(image_module, "LANCZOS", getattr(image_module, "BICUBIC"))
+        return image.resize(new_size, resample=resample_filter)
 
     def generate_texts(
         self,

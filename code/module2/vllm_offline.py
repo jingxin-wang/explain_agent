@@ -1,8 +1,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-import gc
+from io import BytesIO
 from typing import List, Sequence
+import gc
+import math
+import os
+
+from tqdm import tqdm
 
 
 @dataclass
@@ -10,10 +15,13 @@ class VLLMConfig:
     model_path: str
     tensor_parallel_size: int = 1
     gpu_memory_utilization: float = 0.85
-    max_model_len: int = 4096
+    max_model_len: int = 16384
     max_num_seqs: int = 256
     dtype: str = "auto"
+    max_images_per_prompt: int = 4
     prompt_keep_ratios: tuple[float, ...] = (1.0, 0.8, 0.6, 0.4, 0.25)
+    vision_image_max_side: int = 1280
+    vision_image_max_pixels: int = 1024 * 1024
 
 
 class OfflineTextLLM:
@@ -70,6 +78,7 @@ class OfflineTextLLM:
             or "input tokens" in msg
             or "prompt_token_ids" in msg
             or "resulting in a maximum input length" in msg
+            or "mismatch in `image` token count" in msg
         )
 
     def _to_chat_prompt(self, prompt: str) -> str:
@@ -94,10 +103,36 @@ class OfflineTextLLM:
         *,
         max_new_tokens: int,
         temperature: float = 0.01,
+        batch_size: int = 256,
+        desc: str = "vLLM",
+        show_progress: bool = True,
     ) -> List[str]:
         if not prompts:
             return []
 
+        outputs: List[str] = []
+        progress = tqdm(total=len(prompts), desc=desc, disable=(not show_progress))
+        try:
+            for start in range(0, len(prompts), max(1, batch_size)):
+                batch_prompts = list(prompts[start:start + max(1, batch_size)])
+                batch_outputs = self._generate_batch_with_retry(
+                    batch_prompts,
+                    max_new_tokens=max_new_tokens,
+                    temperature=temperature,
+                )
+                outputs.extend(batch_outputs)
+                progress.update(len(batch_prompts))
+        finally:
+            progress.close()
+        return outputs
+
+    def _generate_batch_with_retry(
+        self,
+        prompts: Sequence[str],
+        *,
+        max_new_tokens: int,
+        temperature: float,
+    ) -> List[str]:
         from vllm import SamplingParams
 
         params = SamplingParams(
@@ -124,7 +159,7 @@ class OfflineTextLLM:
                     continue
                 raise
         raise RuntimeError(
-            "Prompt is still too long after applying keep ratios: "
+            "Prompt is still too long after applying all configured keep ratios: "
             f"{self._config.prompt_keep_ratios}"
         )
 
@@ -134,11 +169,14 @@ class OfflineTextLLM:
         *,
         max_new_tokens: int,
         temperature: float = 0.01,
+        show_progress: bool = False,
     ) -> str:
         outputs = self.generate_texts(
             [prompt],
             max_new_tokens=max_new_tokens,
             temperature=temperature,
+            batch_size=1,
+            show_progress=show_progress,
         )
         return outputs[0] if outputs else ""
 
@@ -153,3 +191,232 @@ class OfflineTextLLM:
                 return len(tokenizer.encode(text))
             except Exception:
                 return 0
+
+
+class OfflineVisionLLM:
+    def __init__(self, config: VLLMConfig):
+        try:
+            from vllm import LLM
+        except ImportError as exc:
+            raise ImportError(
+                "vLLM is required for --vision_infer_backend vllm. Install it first."
+            ) from exc
+        try:
+            from transformers import AutoProcessor
+        except ImportError as exc:
+            raise ImportError(
+                "transformers is required for multimodal vLLM offline inference."
+            ) from exc
+
+        self._config = config
+        self._llm = LLM(
+            model=config.model_path,
+            tensor_parallel_size=config.tensor_parallel_size,
+            gpu_memory_utilization=config.gpu_memory_utilization,
+            max_model_len=config.max_model_len,
+            max_num_seqs=config.max_num_seqs,
+            dtype=config.dtype,
+            trust_remote_code=True,
+            limit_mm_per_prompt={"image": config.max_images_per_prompt},
+        )
+        self._processor = AutoProcessor.from_pretrained(
+            config.model_path,
+            trust_remote_code=True,
+        )
+
+    def close(self) -> None:
+        llm = getattr(self, "_llm", None)
+        if llm is None:
+            return
+        try:
+            llm_engine = getattr(llm, "llm_engine", None)
+            engine_core = getattr(llm_engine, "engine_core", None)
+            shutdown = getattr(engine_core, "shutdown", None)
+            if callable(shutdown):
+                shutdown()
+        except Exception:
+            pass
+        self._llm = None
+        self._processor = None
+        gc.collect()
+
+    @staticmethod
+    def _truncate_text(text: str, keep_ratio: float) -> str:
+        if not isinstance(text, str):
+            return text
+        keep_ratio = max(0.1, min(1.0, keep_ratio))
+        keep_len = max(1, int(len(text) * keep_ratio))
+        return text[:keep_len]
+
+    @staticmethod
+    def _is_context_too_long_error(exc: Exception) -> bool:
+        msg = str(exc).lower()
+        return (
+            "maximum model length" in msg
+            or "context length" in msg
+            or "input tokens" in msg
+            or "prompt_token_ids" in msg
+            or "resulting in a maximum input length" in msg
+            or "mismatch in `image` token count" in msg
+        )
+
+    def _to_chat_prompt(self, prompt: str, num_images: int) -> str:
+        image_parts = [{"type": "image"} for _ in range(max(1, num_images))]
+        messages = [
+            {"role": "system", "content": "You are a helpful assistant"},
+            {"role": "user", "content": image_parts + [{"type": "text", "text": prompt}]},
+        ]
+        if hasattr(self._processor, "apply_chat_template"):
+            try:
+                return self._processor.apply_chat_template(
+                    messages,
+                    tokenize=False,
+                    add_generation_prompt=True,
+                )
+            except Exception:
+                pass
+        return prompt
+
+    def _load_image(self, image_url: str):
+        try:
+            import requests
+            from PIL import Image
+        except ImportError as exc:
+            raise ImportError(
+                "requests and pillow are required for multimodal vLLM offline inference."
+            ) from exc
+
+        try:
+            if os.path.exists(image_url):
+                image = Image.open(image_url).convert("RGB")
+                return self._resize_image_if_needed(image, Image)
+            response = requests.get(image_url, timeout=20)
+            response.raise_for_status()
+            image = Image.open(BytesIO(response.content)).convert("RGB")
+            return self._resize_image_if_needed(image, Image)
+        except Exception as exc:
+            print(f"[WARN] skip image fetch failed: {image_url} ({exc})")
+            return None
+
+    def _resize_image_if_needed(self, image, image_module):
+        width, height = image.size
+        if width <= 0 or height <= 0:
+            return image
+
+        max_side = max(1, int(self._config.vision_image_max_side))
+        max_pixels = max(1, int(self._config.vision_image_max_pixels))
+        scale_by_side = max_side / max(width, height)
+        scale_by_pixels = math.sqrt(max_pixels / float(width * height))
+        scale = min(1.0, scale_by_side, scale_by_pixels)
+        if scale >= 1.0:
+            return image
+
+        new_size = (
+            max(1, int(width * scale)),
+            max(1, int(height * scale)),
+        )
+        resampling = getattr(image_module, "Resampling", None)
+        if resampling is not None:
+            resample_filter = resampling.LANCZOS
+        else:
+            resample_filter = getattr(image_module, "LANCZOS", getattr(image_module, "BICUBIC"))
+        return image.resize(new_size, resample=resample_filter)
+
+    def generate_texts(
+        self,
+        prompts: Sequence[str],
+        image_urls_list: Sequence[Sequence[str]],
+        *,
+        max_new_tokens: int,
+        temperature: float = 0.01,
+        batch_size: int = 64,
+        desc: str = "vLLM-Vision",
+    ) -> List[str]:
+        if not prompts:
+            return []
+        if len(prompts) != len(image_urls_list):
+            raise ValueError("prompts and image_urls_list must have the same length")
+
+        preloaded = []
+        load_progress = tqdm(total=len(prompts), desc=f"{desc} load_images")
+        try:
+            for prompt, image_urls in zip(prompts, image_urls_list):
+                valid_urls = [u for u in image_urls if isinstance(u, str) and u.strip()]
+                images = [
+                    img
+                    for img in (self._load_image(url) for url in valid_urls[: self._config.max_images_per_prompt])
+                    if img is not None
+                ]
+                preloaded.append((prompt, images))
+                load_progress.update(1)
+        finally:
+            load_progress.close()
+
+        outputs: List[str] = []
+        progress = tqdm(total=len(preloaded), desc=desc)
+        try:
+            for start in range(0, len(preloaded), max(1, batch_size)):
+                batch_preloaded = preloaded[start:start + max(1, batch_size)]
+                batch_outputs = self._generate_batch_with_retry(
+                    batch_preloaded,
+                    max_new_tokens=max_new_tokens,
+                    temperature=temperature,
+                )
+                outputs.extend(batch_outputs)
+                progress.update(len(batch_preloaded))
+        finally:
+            progress.close()
+        return outputs
+
+    def _generate_batch_with_retry(
+        self,
+        preloaded: Sequence[tuple[str, list]],
+        *,
+        max_new_tokens: int,
+        temperature: float,
+    ) -> List[str]:
+        from vllm import SamplingParams
+
+        params = SamplingParams(
+            temperature=temperature,
+            max_tokens=max_new_tokens,
+            skip_special_tokens=True,
+        )
+        for keep_ratio in self._config.prompt_keep_ratios:
+            try:
+                inputs = []
+                for prompt, images in preloaded:
+                    if not images:
+                        inputs.append(None)
+                        continue
+                    mm_data = images[0] if len(images) == 1 else images
+                    inputs.append(
+                        {
+                            "prompt": self._to_chat_prompt(self._truncate_text(prompt, keep_ratio), len(images)),
+                            "multi_modal_data": {"image": mm_data},
+                        }
+                    )
+                valid_batch = [x for x in inputs if x is not None]
+                generated = []
+                if valid_batch:
+                    generated = self._llm.generate(valid_batch, params, use_tqdm=False)
+                gen_iter = iter(generated)
+                outputs = []
+                for item in inputs:
+                    if item is None:
+                        outputs.append("")
+                    else:
+                        out = next(gen_iter)
+                        text = ""
+                        if getattr(out, "outputs", None):
+                            text = out.outputs[0].text
+                        outputs.append(text.strip())
+                return outputs
+            except Exception as exc:
+                if self._is_context_too_long_error(exc):
+                    continue
+                raise
+        raise RuntimeError(
+            "Multimodal prompt is still too long after applying all configured keep ratios: "
+            f"{self._config.prompt_keep_ratios}"
+        )

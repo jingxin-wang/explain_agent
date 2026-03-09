@@ -1,3 +1,4 @@
+export HF_ENDPOINT="https://hf-mirror.com"
 
 # 预处理
 cd /home/jingxin-wang/paper/explain_agent/code/preprocess
@@ -56,3 +57,430 @@ cp /home/jingxin-wang/paper/explain_agent/code/module1/SASRec/SASRec.pytorch/pyt
    /home/jingxin-wang/paper/explain_agent/code/module6/explain/data/Office_Products/Office_Products_top10.txt
 
 
+# 模块2微调数据生成
+cd /home/jingxin-wang/paper/explain_agent/code/module2
+DATASET=Office_Products
+BASE_MODEL_PATH="Qwen/Qwen2.5-7B-Instruct"
+VISION_MODEL_PATH="Qwen/Qwen2.5-VL-7B-Instruct"
+
+# 1. review 阶段1：base-only，离线 vLLM
+python main-small.py \
+  --dataset "$DATASET" \
+  --get_review_base_stage \
+  --api_type local \
+  --text_infer_backend vllm \
+  --vllm_model_path "$BASE_MODEL_PATH" \
+  --vllm_batch_size 256 \
+  --vllm_gpu_memory_utilization 0.85 \
+  --vllm_max_model_len 4096 \
+  --vllm_max_num_seqs 256 \
+  --vllm_interest_max_tokens 256 \
+  --save_step 2000 \
+  --user_top_pct 10 \
+  --item_top_pct 10 \
+  --subset_strategy hybrid
+
+# 2. review 阶段2：vision-only，离线 vLLM
+python main-small.py \
+  --dataset "$DATASET" \
+  --get_review_vision_stage \
+  --api_type local \
+  --vision_infer_backend vllm \
+  --vllm_vision_model_path "$VISION_MODEL_PATH" \
+  --vllm_vision_batch_size 64 \
+  --vllm_gpu_memory_utilization 0.85 \
+  --vllm_max_model_len 4096 \
+  --vllm_max_num_seqs 128 \
+  --vllm_max_images_per_prompt 4 \
+  --vllm_judge_max_tokens 8 \
+  --vllm_interest_max_tokens 256 \
+  --vision_image_cache_dir "output/$DATASET/tmp/vision_image_cache" \
+  --vision_download_workers 64 \
+  --vision_download_timeout 15 \
+  --user_top_pct 10 \
+  --item_top_pct 10 \
+  --subset_strategy hybrid
+
+# 3. review 阶段3：base-only，离线 vLLM
+python main-small.py \
+  --dataset "$DATASET" \
+  --get_review_finalize_stage \
+  --api_type local \
+  --text_infer_backend vllm \
+  --vllm_model_path "$BASE_MODEL_PATH" \
+  --vllm_batch_size 64 \
+  --vllm_gpu_memory_utilization 0.85 \
+  --vllm_max_model_len 4096 \
+  --vllm_max_num_seqs 256 \
+  --vllm_summary_max_tokens 1024 \
+  --save_step 2000 \
+  --user_review_max_samples 32 \
+  --user_top_pct 10 \
+  --item_top_pct 10 \
+  --subset_strategy hybrid
+
+# 4. interact 阶段：base-only，离线 vLLM，分段提取
+python main-small.py \
+  --dataset "$DATASET" \
+  --get_interact_stage \
+  --api_type local \
+  --text_infer_backend vllm \
+  --vllm_model_path "$BASE_MODEL_PATH" \
+  --vllm_batch_size 64 \
+  --vllm_gpu_memory_utilization 0.85 \
+  --vllm_max_model_len 4096 \
+  --vllm_max_num_seqs 256 \
+  --vllm_interest_max_tokens 128 \
+  --vllm_summary_max_tokens 1024 \
+  --user_history_segment_size 32 \
+  --save_step 2000 \
+  --user_top_pct 10 \
+  --item_top_pct 10 \
+  --subset_strategy hybrid
+
+# 5. combine：汇总 review_interest、history_interest
+python main-small.py \
+  --dataset "$DATASET" \
+  --combine \
+  --user_top_pct 10 \
+  --item_top_pct 10 \
+  --subset_strategy hybrid
+
+# 模块3微调数据生成
+cd /home/jingxin-wang/paper/explain_agent/code/module3
+
+export DATASET=Office_Products
+export BASE_MODEL_PATH="Qwen/Qwen2.5-7B-Instruct"
+export VISION_MODEL_PATH="Qwen/Qwen2.5-VL-7B-Instruct"
+
+# 1. review 阶段1：base-only，离线 vLLM：判别物品评论是否与物品相关，相关则理解各物品评论，若评论中有图片则保留原始评论及其图片
+python main-small.py \
+  --dataset "$DATASET" \
+  --get_review_base_stage \
+  --text_infer_backend vllm \
+  --vllm_model_path "$BASE_MODEL_PATH" \
+  --vllm_batch_size 256 \
+  --vllm_gpu_memory_utilization 0.85 \
+  --vllm_max_model_len 4096 \
+  --vllm_max_num_seqs 256 \
+  --vllm_relevance_max_tokens 8 \
+  --vllm_feature_max_tokens 256 \
+  --item_top_pct 10 \
+  --subset_strategy hybrid
+
+# 2. review 阶段2：vision-only，离线 vLLM：下载具有图片评论的图片，并判别图片与评论相关性，相关则将其转换成文本
+python main-small.py \
+  --dataset "$DATASET" \
+  --get_review_vision_stage \
+  --vision_infer_backend vllm \
+  --vllm_vision_model_path "$VISION_MODEL_PATH" \
+  --vllm_vision_batch_size 64 \
+  --vllm_gpu_memory_utilization 0.85 \
+  --vllm_max_model_len 4096 \
+  --vllm_max_num_seqs 128 \
+  --vllm_max_images_per_prompt 4 \
+  --vllm_relevance_max_tokens 8 \
+  --vllm_feature_max_tokens 256 \
+  --vision_image_cache_dir "output/$DATASET/tmp/vision_image_cache" \
+  --vision_download_workers 64 \
+  --vision_download_timeout 15 \
+  --item_top_pct 10 \
+  --subset_strategy hybrid
+
+# 3. review 阶段3：base-only，离线 vLLM：汇总物品评论特征
+python main-small.py \
+  --dataset "$DATASET" \
+  --get_review_finalize_stage \
+  --text_infer_backend vllm \
+  --vllm_model_path "$BASE_MODEL_PATH" \
+  --vllm_batch_size 32 \
+  --vllm_gpu_memory_utilization 0.85 \
+  --vllm_max_model_len 4096 \
+  --vllm_max_num_seqs 256 \
+  --vllm_summary_max_tokens 384 \
+  --vllm_finalize_max_features 80 \
+  --vllm_finalize_max_feature_chars 320 \
+  --item_top_pct 10 \
+  --subset_strategy hybrid
+
+# 4. image 阶段1：vision-only，离线 vLLM：下载物品图片，并进行图片理解
+python main-small.py \
+  --dataset "$DATASET" \
+  --get_image_vision_stage \
+  --vision_infer_backend vllm \
+  --vllm_vision_model_path "$VISION_MODEL_PATH" \
+  --vllm_vision_batch_size 64 \
+  --vllm_gpu_memory_utilization 0.85 \
+  --vllm_max_model_len 16384 \
+  --vllm_max_num_seqs 256 \
+  --vllm_max_images_per_prompt 4 \
+  --vllm_feature_max_tokens 256 \
+  --vision_image_cache_dir "output/$DATASET/tmp/vision_image_cache" \
+  --vision_download_workers 64 \
+  --vision_download_timeout 15 \
+  --item_top_pct 10 \
+  --subset_strategy hybrid
+
+# 5. image 阶段2：base-only，离线 vLLM：汇总物品图片特征
+python main-small.py \
+  --dataset "$DATASET" \
+  --get_image_finalize_stage \
+  --text_infer_backend vllm \
+  --vllm_model_path "$BASE_MODEL_PATH" \
+  --vllm_batch_size 256 \
+  --vllm_gpu_memory_utilization 0.85 \
+  --vllm_max_model_len 4096 \
+  --vllm_max_num_seqs 256 \
+  --vllm_summary_max_tokens 256 \
+  --item_top_pct 10 \
+  --subset_strategy hybrid
+
+# 6. 生成 attribute feature
+python main-small.py \
+  --dataset "$DATASET" \
+  --feature_types attribute
+
+# 7. 合并分片
+python main-small.py \
+  --dataset "$DATASET" \
+  --combine \
+  --combine_types review image \
+  --item_top_pct 10 \
+  --subset_strategy hybrid
+
+# 微调
+cd /home/jingxin-wang/paper/explain_agent/code/module6/explain
+
+python build_explain_sft_data.py \
+  --dataset "$DATASET" \
+  --user_top_pct 10 \
+  --item_top_pct 10 \
+  --subset_strategy hybrid \
+  --text_infer_backend template \
+  --output_dir ../LLaMA-Factory/data
+
+
+cd /home/jingxin-wang/paper/explain_agent/code/module6/LLaMA-Factory
+env USE_TF=0 llamafactory-cli train examples/train_lora/explain_agent_item_feature_office_products_lora_sft.yaml 2>&1 | tee logs/item_feature_office_products.out
+env USE_TF=0 llamafactory-cli train examples/train_lora/explain_agent_user_interest_office_products_lora_sft.yaml 2>&1 | tee logs/user_interest_office_products.out
+env USE_TF=0 llamafactory-cli train examples/train_lora/explain_agent_office_products_lora_sft.yaml 2>&1 | tee logs/user_interest_and_item_feature_office_products.out
+
+tail -f /home/jingxin-wang/paper/explain_agent/code/module6/LLaMA-Factory/logs/item_feature_office_products.out
+tail -f /home/jingxin-wang/paper/explain_agent/code/module6/LLaMA-Factory/logs/user_interest_office_products.out
+tail -f /home/jingxin-wang/paper/explain_agent/code/module6/LLaMA-Factory/logs/user_interest_and_item_feature_office_products.out
+
+
+cd /home/jingxin-wang/paper/explain_agent/code/module6/LLaMA-Factory
+
+USE_TF=0 llamafactory-cli export \
+  --model_name_or_path meta-llama/Meta-Llama-3.1-8B-Instruct \
+  --adapter_name_or_path /home/jingxin-wang/paper/explain_agent/code/module6/LLaMA-Factory/models/explain_agent/user-interest/Office_Products/lora \
+  --template llama3 \
+  --trust_remote_code true \
+  --export_dir /home/jingxin-wang/paper/explain_agent/code/module6/LLaMA-Factory/models/explain_agent/user-interest/Office_Products/merged \
+  --export_size 5 \
+  --export_device cpu \
+  --export_legacy_format false
+
+USE_TF=0 llamafactory-cli export \
+  --model_name_or_path meta-llama/Meta-Llama-3.1-8B-Instruct \
+  --adapter_name_or_path /home/jingxin-wang/paper/explain_agent/code/module6/LLaMA-Factory/models/explain_agent/item-feature/Office_Products/lora \
+  --template llama3 \
+  --trust_remote_code true \
+  --export_dir /home/jingxin-wang/paper/explain_agent/code/module6/LLaMA-Factory/models/explain_agent/item-feature/Office_Products/merged \
+  --export_size 5 \
+  --export_device cpu \
+  --export_legacy_format false
+
+USE_TF=0 llamafactory-cli export \
+  --model_name_or_path meta-llama/Meta-Llama-3.1-8B-Instruct \
+  --adapter_name_or_path /home/jingxin-wang/paper/explain_agent/code/module6/LLaMA-Factory/models/explain_agent/user-interest-and-item-feature/Office_Products/lora \
+  --template llama3 \
+  --trust_remote_code true \
+  --export_dir /home/jingxin-wang/paper/explain_agent/code/module6/LLaMA-Factory/models/explain_agent/user-interest-and-item-feature/Office_Products/merged \
+  --export_size 5 \
+  --export_device cpu \
+  --export_legacy_format false
+
+# 解释（上下文）
+cd /home/jingxin-wang/paper/explain_agent/code/module6/explain
+
+DATASET=Office_Products
+OUT_ROOT="/home/jingxin-wang/paper/explain_agent/code/module6/explain/outputs/${DATASET}"
+USER_INTEREST_MODEL_PATH="/home/jingxin-wang/paper/explain_agent/code/module6/LLaMA-Factory/models/explain_agent/user-interest/Office_Products/merged"
+ITEM_FEATURE_MODEL_PATH="/home/jingxin-wang/paper/explain_agent/code/module6/LLaMA-Factory/models/explain_agent/item-feature/Office_Products/merged"
+INTEREST_AND_ITEM_MODEL_PATH="/home/jingxin-wang/paper/explain_agent/code/module6/LLaMA-Factory/models/explain_agent/user-interest-and-item-feature/Office_Products/merged"
+BASE_LLAMA_MODEL_PATH="meta-llama/Meta-Llama-3.1-8B-Instruct"
+
+python main_no-finetune.py \
+  --dataset "$DATASET" \
+  --text_infer_backend vllm \
+  --vllm_model_path "$BASE_LLAMA_MODEL_PATH" \
+  --vllm_batch_size 64 \
+  --vllm_gpu_memory_utilization 0.85 \
+  --vllm_max_model_len 4096 \
+  --vllm_max_num_seqs 128 \
+  --vllm_max_new_tokens 1024 \
+  --user_top_pct 10 --item_top_pct 10 \
+  --num_generations 1 \
+  --output_dir "${OUT_ROOT}/base-llama/10+10"
+
+python main_item-feature.py \
+  --dataset "$DATASET" \
+  --text_infer_backend vllm \
+  --vllm_model_path "$BASE_LLAMA_MODEL_PATH" \
+  --vllm_batch_size 64 \
+  --vllm_gpu_memory_utilization 0.85 \
+  --vllm_max_model_len 4096 \
+  --vllm_max_num_seqs 128 \
+  --vllm_max_new_tokens 1024 \
+  --user_top_pct 10 --item_top_pct 10 \
+  --num_generations 1 \
+  --output_dir "${OUT_ROOT}/item-feature/10+10"
+
+python main_user-interest.py \
+  --dataset "$DATASET" \
+  --text_infer_backend vllm \
+  --vllm_model_path "$BASE_LLAMA_MODEL_PATH" \
+  --vllm_batch_size 64 \
+  --vllm_gpu_memory_utilization 0.85 \
+  --vllm_max_model_len 4096 \
+  --vllm_max_num_seqs 128 \
+  --vllm_max_new_tokens 1024 \
+  --user_top_pct 10 --item_top_pct 10 \
+  --num_generations 1 \
+  --output_dir "${OUT_ROOT}/user-interest/10+10"
+
+python main_user-interest-and-item-feature.py \
+  --dataset "$DATASET" \
+  --text_infer_backend vllm \
+  --vllm_model_path "$BASE_LLAMA_MODEL_PATH" \
+  --vllm_batch_size 64 \
+  --vllm_gpu_memory_utilization 0.85 \
+  --vllm_max_model_len 4096 \
+  --vllm_max_num_seqs 128 \
+  --vllm_max_new_tokens 1024 \
+  --user_top_pct 10 --item_top_pct 10 \
+  --num_generations 1 \
+  --output_dir "${OUT_ROOT}/user-interest-and-item-feature/10+10"
+
+# 解释（微调）
+
+# 解释（微调+上下文）
+
+# 评估+对比
+
+cd /home/jingxin-wang/paper/explain_agent/code/module6/explain
+
+export HF_ENDPOINT="https://hf-mirror.com"
+export HF_HUB_ENABLE_HF_TRANSFER=0
+
+python generate_pseudo_gold.py \
+  --dataset Office_Products \
+  --teacher_style joint_balanced \
+  --text_infer_backend vllm \
+  --vllm_model_path "Qwen/Qwen2.5-14B-Instruct-AWQ" \
+  --vllm_batch_size 32 \
+  --vllm_gpu_memory_utilization 0.85 \
+  --vllm_max_model_len 4096 \
+  --vllm_max_num_seqs 64 \
+  --vllm_max_new_tokens 160 \
+  --user_top_pct 10 \
+  --item_top_pct 10 \
+  --subset_strategy hybrid \
+  --output_dir outputs/Office_Products/pseudo-gold/10+10 \
+  --output_file pseudo_gold_joint_gen.csv
+
+cd /home/jingxin-wang/paper/explain_agent
+
+DATASET=Office_Products
+OUT_ROOT="/home/jingxin-wang/paper/explain_agent/code/module6/explain/outputs/${DATASET}"
+EVAL_ROOT="/home/jingxin-wang/paper/explain_agent/code/module6/explain/evaluate-result/${DATASET}"
+PSEUDO_GOLD_FILE="/home/jingxin-wang/paper/explain_agent/code/module6/explain/outputs/${DATASET}/pseudo-gold/10+10/pseudo_gold_joint_gen.csv"
+export HF_ENDPOINT="https://hf-mirror.com"
+export HF_HUB_ENABLE_HF_TRANSFER=0
+JUDGE_MODEL_PATH="Qwen/Qwen2.5-14B-Instruct-AWQ"
+
+for MODEL_NAME in base-llama user-interest item-feature user-interest-and-item-feature; do
+  EXPLAIN_PATTERN="${OUT_ROOT}/${MODEL_NAME}/10+10/recommend_explain_gen*.csv"
+  SAVE_BASE="${EVAL_ROOT}/${MODEL_NAME}/10+10"
+
+  python code/module6/explain/eval.py \
+    --dataset "$DATASET" \
+    --reference_file "$PSEUDO_GOLD_FILE" \
+    --reference_col auto \
+    --explain_pattern "$EXPLAIN_PATTERN" \
+    --metric_group lexical \
+    --save_dir "${SAVE_BASE}/lexical"
+
+  python code/module6/explain/eval.py \
+    --dataset "$DATASET" \
+    --reference_file "$PSEUDO_GOLD_FILE" \
+    --reference_col auto \
+    --explain_pattern "$EXPLAIN_PATTERN" \
+    --metric_group llm \
+    --use_llm_score \
+    --llm_infer_backend vllm \
+    --vllm_model_path "$JUDGE_MODEL_PATH" \
+    --vllm_gpu_memory_utilization 0.85 \
+    --vllm_max_model_len 2048 \
+    --vllm_max_num_seqs 128 \
+    --vllm_max_new_tokens 64 \
+    --llm_batch_size 128 \
+    --save_dir "${SAVE_BASE}/llm"
+
+  python code/module6/explain/eval.py \
+    --dataset "$DATASET" \
+    --reference_file "$PSEUDO_GOLD_FILE" \
+    --reference_col auto \
+    --explain_pattern "$EXPLAIN_PATTERN" \
+    --metric_group semantic_core \
+    --enable_bertscore --bert_lang en \
+    --enable_bartscore --bart_repo_path "/home/jingxin-wang/paper/explain_agent/code/module6/explain/evaluate/BARTScore" \
+    --device cuda:0 \
+    --save_dir "${SAVE_BASE}/semantic"
+
+  python code/module6/explain/eval.py \
+    --dataset "$DATASET" \
+    --reference_file "$PSEUDO_GOLD_FILE" \
+    --reference_col auto \
+    --explain_pattern "$EXPLAIN_PATTERN" \
+    --metric_group bleurt \
+    --enable_bleurt \
+    --bleurt_backend pytorch \
+    --bleurt_checkpoint "lucadiliello/BLEURT-20-D12" \
+    --device cuda:0 \
+    --save_dir "${SAVE_BASE}/semantic"
+
+  python code/module6/explain/evaluate/GPTScore/recommend_gptscore.py \
+    --review_file "$PSEUDO_GOLD_FILE" \
+    --reference_col auto \
+    --explain_pattern "$EXPLAIN_PATTERN" \
+    --semantic_dir "${SAVE_BASE}/semantic" \
+    --output_dir "${SAVE_BASE}/gptscore" \
+    --device cuda:0 \
+    --batch_size 4 \
+    --aspect quality \
+    --write_separate_files
+done
+
+python /home/jingxin-wang/paper/explain_agent/code/module6/explain/compare_model_quality.py \
+  --dataset "$DATASET" \
+  --metric_group lexical \
+  --eval_root "/home/jingxin-wang/paper/explain_agent/code/module6/explain/evaluate-result/${DATASET}" \
+  --output_csv "/home/jingxin-wang/paper/explain_agent/code/module6/explain/evaluate-result/${DATASET}/compare_model_quality/model_quality_comparison_lexical_10+10.csv" \
+  --output_plot_dir "/home/jingxin-wang/paper/explain_agent/code/module6/explain/evaluate-result/${DATASET}/compare_model_quality/model_quality_plots_lexical_10+10"
+
+python /home/jingxin-wang/paper/explain_agent/code/module6/explain/compare_model_quality.py \
+  --dataset "$DATASET" \
+  --metric_group llm \
+  --eval_root "/home/jingxin-wang/paper/explain_agent/code/module6/explain/evaluate-result/${DATASET}" \
+  --output_csv "/home/jingxin-wang/paper/explain_agent/code/module6/explain/evaluate-result/${DATASET}/compare_model_quality/model_quality_comparison_llm_10+10.csv" \
+  --output_plot_dir "/home/jingxin-wang/paper/explain_agent/code/module6/explain/evaluate-result/${DATASET}/compare_model_quality/model_quality_plots_llm_10+10"
+
+python /home/jingxin-wang/paper/explain_agent/code/module6/explain/compare_model_quality.py \
+  --dataset "$DATASET" \
+  --metric_group semantic \
+  --eval_root "/home/jingxin-wang/paper/explain_agent/code/module6/explain/evaluate-result/${DATASET}" \
+  --output_csv "/home/jingxin-wang/paper/explain_agent/code/module6/explain/evaluate-result/${DATASET}/compare_model_quality/model_quality_comparison_semantic_10+10.csv" \
+  --output_plot_dir "/home/jingxin-wang/paper/explain_agent/code/module6/explain/evaluate-result/${DATASET}/compare_model_quality/model_quality_plots_semantic_10+10"

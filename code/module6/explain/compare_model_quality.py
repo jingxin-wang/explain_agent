@@ -187,16 +187,16 @@ def _sort_key(row: Dict[str, float]) -> Tuple[float, float, float]:
 def _plot_order_key(row: Dict[str, float]) -> Tuple[int, str]:
     """Fixed order for plotting:
     1) base
-    2) only user-cot
+    2) only user-interest
     3) only item-feature
-    4) user-cot-and-item-feature
+    4) user-interest-and-item-feature
     """
     s = str(row.get("source_dir", "")).lower()
     if "base" in s:
         p = 0
-    elif "user-cot-and-item-feature" in s:
+    elif "user-interest-and-item-feature" in s:
         p = 3
-    elif "user-cot" in s:
+    elif "user-interest" in s:
         p = 1
     elif "item-feature" in s:
         p = 2

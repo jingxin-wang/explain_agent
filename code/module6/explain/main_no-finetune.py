@@ -14,9 +14,11 @@ from call_llm_local import (
     call_llm_no_image_batch,
     close_local_vllm,
     configure_local_vllm,
+    get_local_vllm_last_stats,
     is_local_vllm_enabled,
     warmup_local_vllm,
 )
+from summary_utils import polish_explanation_for_lexical
 
 DEFAULT_DATASET = "amazon_industrial_and_scientific"
 
@@ -77,7 +79,9 @@ Use only the evidence provided below. Do not invent details.
 Recommended item: "{item_title}"
 User's historical interaction records: "{history}"
 
-Write 1-2 sentences in English (max 80 words), objective and concise.
+Write a concise and coherent recommendation explanation in English as one natural paragraph.
+Prefer concrete wording grounded in the available evidence. Reuse important product terms or review terms when they are clearly supported.
+Avoid boilerplate openings, generic phrases, and unsupported traits.
 Return ONLY one line starting with 'answer: ' followed by the explanation. Do NOT include any chain-of-thought, analysis, or extra text."""
 }
 
@@ -213,7 +217,10 @@ def _build_jobs(
 
 def _run_one_job(job: Dict, api_port: int, api_model_name: str):
     explain_raw = call_llm_no_image(job["prompt"], api_port, api_model_name)
-    answer_text = extract_answer(explain_raw)
+    answer_text = polish_explanation_for_lexical(
+        extract_answer(explain_raw),
+        item_title=job["item_title"],
+    )
     return {
         "user_id": job["user_id"],
         "item_id": job["item_id"],
@@ -250,7 +257,10 @@ def _run_jobs_vllm(jobs: List[Dict], args, out_file: str, cols: List[str], gen_i
                     "user_id": job["user_id"],
                     "item_id": job["item_id"],
                     "have_review": job["have_review"],
-                    "explain": str(extract_answer(explain_raw)).strip(),
+                    "explain": polish_explanation_for_lexical(
+                        extract_answer(explain_raw),
+                        item_title=job["item_title"],
+                    ),
                     "history": job["history"],
                     "item_title": job["item_title"],
                 })
@@ -259,6 +269,14 @@ def _run_jobs_vllm(jobs: List[Dict], args, out_file: str, cols: List[str], gen_i
                 _append_rows_to_csv(out_file, rows_buffer, cols)
                 rows_buffer = []
             pbar.update(len(batch_jobs))
+            stats = get_local_vllm_last_stats()
+            if stats:
+                pbar.set_postfix_str(
+                    f"tok/s in={stats.get('prompt_tok_s', 0.0):.0f} "
+                    f"out={stats.get('output_tok_s', 0.0):.0f} "
+                    f"total={stats.get('total_tok_s', 0.0):.0f} "
+                    f"cum={stats.get('cum_total_tok_s', 0.0):.0f}"
+                )
     finally:
         pbar.close()
     if rows_buffer:

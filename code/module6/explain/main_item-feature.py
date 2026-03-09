@@ -1,4 +1,5 @@
 import argparse
+import glob
 import math
 import os
 import re
@@ -14,10 +15,11 @@ from call_llm_local import (
     call_llm_no_image_batch,
     close_local_vllm,
     configure_local_vllm,
+    get_local_vllm_last_stats,
     is_local_vllm_enabled,
     warmup_local_vllm,
 )
-from summary_utils import format_item_feature_summary
+from summary_utils import format_item_feature_summary, polish_explanation_for_lexical
 
 DEFAULT_DATASET = "amazon_industrial_and_scientific"
 
@@ -77,6 +79,35 @@ def _resolve_recommendation_file(path: str, dataset: str) -> str:
     return p
 
 
+def _pick_latest_csv(pattern: str) -> str:
+    matches = [path for path in glob.glob(pattern) if os.path.isfile(path)]
+    if not matches:
+        return ""
+
+    def sort_key(path: str):
+        name = os.path.basename(path)
+        nums = [int(x) for x in re.findall(r"(\d+)", name)]
+        return (nums[-1] if nums else -1, name)
+
+    matches.sort(key=sort_key)
+    return matches[-1]
+
+
+def _auto_fill_item_feature_files(args) -> None:
+    if args.item_feature_file or args.item_feature_files:
+        return
+
+    base_dir = os.path.normpath(
+        os.path.join(os.path.dirname(__file__), "..", "..", "module3", "output", args.dataset)
+    )
+    candidates = [
+        _pick_latest_csv(os.path.join(base_dir, "review_feature_*.csv")),
+        _pick_latest_csv(os.path.join(base_dir, "image_feature_*.csv")),
+        _pick_latest_csv(os.path.join(base_dir, "text_attribute_feature*.csv")),
+    ]
+    args.item_feature_files = [path for path in candidates if path]
+
+
 def _apply_dataset_paths(args):
     keys = ["meta_item_file", "history_file", "output_dir"]
     for key in keys:
@@ -102,8 +133,10 @@ User's historical interaction records:
 Recommended item feature summary:
 {item_feature}
 
-Write 1-2 sentences in English (max 80 words), objective and concise.
+Write a concise and coherent recommendation explanation in English as one natural paragraph.
 Focus on the most decision-relevant item traits instead of listing every feature.
+Prefer concrete wording grounded in the feature evidence. Reuse important product terms or review terms when they are clearly supported.
+Avoid boilerplate openings, generic phrases, and unsupported traits.
 Return ONLY one line starting with 'answer: ' followed by the explanation. Do NOT include any chain-of-thought, analysis, or extra text."""
 }
 
@@ -302,7 +335,10 @@ def _build_jobs(
 
 def _run_one_job(job: Dict, api_port: int, api_model_name: str):
     explain_raw = call_llm_no_image(job["prompt"], api_port, api_model_name)
-    answer_text = extract_answer(explain_raw)
+    answer_text = polish_explanation_for_lexical(
+        extract_answer(explain_raw),
+        item_title=job["item_title"],
+    )
     return {
         "user_id": job["user_id"],
         "item_id": job["item_id"],
@@ -340,7 +376,10 @@ def _run_jobs_vllm(jobs: List[Dict], args, out_file: str, cols: List[str], gen_i
                     "user_id": job["user_id"],
                     "item_id": job["item_id"],
                     "have_review": job["have_review"],
-                    "explain": str(extract_answer(explain_raw)).strip(),
+                    "explain": polish_explanation_for_lexical(
+                        extract_answer(explain_raw),
+                        item_title=job["item_title"],
+                    ),
                     "history": job["history"],
                     "item_title": job["item_title"],
                     "item_feature": job["item_feature"],
@@ -351,6 +390,14 @@ def _run_jobs_vllm(jobs: List[Dict], args, out_file: str, cols: List[str], gen_i
                 _append_rows_to_csv(out_file, rows_buffer, cols)
                 rows_buffer = []
             pbar.update(len(batch_jobs))
+            stats = get_local_vllm_last_stats()
+            if stats:
+                pbar.set_postfix_str(
+                    f"tok/s in={stats.get('prompt_tok_s', 0.0):.0f} "
+                    f"out={stats.get('output_tok_s', 0.0):.0f} "
+                    f"total={stats.get('total_tok_s', 0.0):.0f} "
+                    f"cum={stats.get('cum_total_tok_s', 0.0):.0f}"
+                )
     finally:
         pbar.close()
     if rows_buffer:
@@ -540,6 +587,7 @@ if __name__ == "__main__":
     parser.add_argument("--recommendation_file", type=str, default="data/amazon_industrial_and_scientific_top10.txt")
     args = parser.parse_args()
     _apply_dataset_paths(args)
+    _auto_fill_item_feature_files(args)
     configure_local_vllm(
         enabled=is_local_vllm_enabled(args.text_infer_backend),
         model_path=args.vllm_model_path,

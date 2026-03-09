@@ -57,6 +57,16 @@ def close_local_vllm() -> None:
 def is_local_vllm_enabled(infer_backend: str) -> bool:
     return str(infer_backend or "").strip().lower() == "vllm"
 
+
+def get_local_vllm_last_stats() -> dict:
+    llm = _offline_runtime.get("llm")
+    if llm is None:
+        return {}
+    getter = getattr(llm, "get_last_stats", None)
+    if not callable(getter):
+        return {}
+    return getter()
+
 def call_llm_no_image(prompt, port, model_name="review_summary_agent", infer_backend="api"):
     if is_local_vllm_enabled(infer_backend):
         llm = _offline_runtime.get("llm")
