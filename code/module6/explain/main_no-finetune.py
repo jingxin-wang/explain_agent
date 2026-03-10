@@ -74,15 +74,19 @@ def _apply_dataset_paths(args):
 
 en_template = {
     "explain": """You are writing a recommendation explanation.
-Use only the evidence provided below. Do not invent details.
+Use only the evidence below. Do not invent details.
+Ignore empty, missing, or uninformative fields.
 
 Recommended item: "{item_title}"
-User's historical interaction records: "{history}"
+User history: "{history}"
 
-Write a concise and coherent recommendation explanation in English as one natural paragraph.
-Prefer concrete wording grounded in the available evidence. Reuse important product terms or review terms when they are clearly supported.
-Avoid boilerplate openings, generic phrases, and unsupported traits.
-Return ONLY one line starting with 'answer: ' followed by the explanation. Do NOT include any chain-of-thought, analysis, or extra text."""
+Write a detailed English explanation of why this item matches this user.
+Integrate the matching analysis naturally into the explanation.
+You may use more than one paragraph when it makes the explanation clearer.
+Use concrete wording, reuse supported evidence terms, and avoid boilerplate, unsupported analogies, unsupported traits, and repetition.
+
+Return only:
+answer: <explanation>"""
 }
 
 
@@ -109,7 +113,7 @@ def extract_answer(text: str) -> str:
     s = re.sub(r"(?is)\b(chain\s*of\s*thought|analysis|reasoning)\s*:\s*.*?(?=\n|$)", "", s).strip()
     if "\n" in s:
         lines = [ln.strip() for ln in s.splitlines() if ln.strip()]
-        s = lines[-1] if lines else s
+        s = "\n\n".join(lines) if lines else s
     if len(s) >= 2 and ((s[0] == s[-1] == '"') or (s[0] == s[-1] == "'")):
         s = s[1:-1].strip()
     return s
@@ -217,14 +221,10 @@ def _build_jobs(
 
 def _run_one_job(job: Dict, api_port: int, api_model_name: str):
     explain_raw = call_llm_no_image(job["prompt"], api_port, api_model_name)
-    answer_text = polish_explanation_for_lexical(
-        extract_answer(explain_raw),
-        item_title=job["item_title"],
-    )
+    answer_text = extract_answer(explain_raw).strip()
     return {
         "user_id": job["user_id"],
         "item_id": job["item_id"],
-        "have_review": job["have_review"],
         "explain": str(answer_text).strip(),
         "history": job["history"],
         "item_title": job["item_title"],
@@ -256,11 +256,7 @@ def _run_jobs_vllm(jobs: List[Dict], args, out_file: str, cols: List[str], gen_i
                 rows_buffer.append({
                     "user_id": job["user_id"],
                     "item_id": job["item_id"],
-                    "have_review": job["have_review"],
-                    "explain": polish_explanation_for_lexical(
-                        extract_answer(explain_raw),
-                        item_title=job["item_title"],
-                    ),
+                    "explain": extract_answer(explain_raw).strip(),
                     "history": job["history"],
                     "item_title": job["item_title"],
                 })
@@ -332,7 +328,7 @@ def get_explain(args):
         rec_list = user_recommend_items.get(user_id, [])[:10]
         request_count += sum(1 for it in rec_list if (it in kept_item_ids and it in meta_items))
 
-    cols = ["user_id", "item_id", "have_review", "explain", "history", "item_title"]
+    cols = ["user_id", "item_id", "item_title", "history", "explain"]
     if is_local_vllm_enabled(args.text_infer_backend):
         print(
             f"[vLLM] model_path={args.vllm_model_path}, batch_size={args.vllm_batch_size}, "

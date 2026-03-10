@@ -2,6 +2,7 @@ import argparse
 import glob
 import json
 import os
+import traceback
 import re
 import sys
 import warnings
@@ -30,12 +31,22 @@ from call_llm_local import (
 )
 
 DEFAULT_DATASET = "amazon_industrial_and_scientific"
+MODULE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def _to_abs_path(path: str) -> str:
+    p = str(path or "").strip()
+    if not p:
+        return p
+    if os.path.isabs(p):
+        return os.path.normpath(p)
+    return os.path.normpath(os.path.join(MODULE_DIR, p))
 
 
 def _with_dataset_subdir(path: str, dataset: str) -> str:
     p = str(path or "").strip()
     if (not p) or os.path.isabs(p):
-        return p
+        return _to_abs_path(p)
     norm = p.replace("\\", "/")
     for root in ("data/", "outputs/", "output/", "evaluate-result/"):
         if norm.startswith(root):
@@ -44,9 +55,9 @@ def _with_dataset_subdir(path: str, dataset: str) -> str:
                 return p
             candidate = f"{root}{dataset}/{tail}"
             if (root == "data/") and os.path.exists(p) and (not os.path.exists(candidate)):
-                return p
-            return candidate
-    return p
+                return _to_abs_path(p)
+            return _to_abs_path(candidate)
+    return _to_abs_path(p)
 
 
 def _apply_dataset_paths(args):
@@ -57,21 +68,184 @@ def _apply_dataset_paths(args):
                 setattr(args, key, _with_dataset_subdir(v, args.dataset))
 
 
+def _pick_latest_csv(pattern: str) -> str:
+    matches = [path for path in glob.glob(pattern) if os.path.isfile(path)]
+    if not matches:
+        return ""
+
+    def sort_key(path: str):
+        name = os.path.basename(path)
+        nums = [int(x) for x in re.findall(r"(\d+)", name)]
+        return (nums[-1] if nums else -1, name)
+
+    matches.sort(key=sort_key)
+    return matches[-1]
+
+
+def _resolve_external_output_path(path: str, dataset: str) -> str:
+    p = str(path or "").strip()
+    if (not p) or os.path.exists(p):
+        return _to_abs_path(p)
+    norm = p.replace("\\", "/")
+    if f"/output/{dataset}/" in norm or norm.startswith(f"output/{dataset}/"):
+        return _to_abs_path(p)
+    if "/output/" in norm:
+        return _to_abs_path(p.replace("/output/", f"/output/{dataset}/", 1))
+    if norm.startswith("output/"):
+        return _to_abs_path(f"output/{dataset}/" + norm[len("output/"):])
+    return _to_abs_path(p)
+
+
+def _auto_fill_user_interest_files(dataset: str, user_interest_files: Optional[List[str]]) -> List[str]:
+    if user_interest_files:
+        return [p for p in user_interest_files if p]
+    base_dir = os.path.normpath(
+        os.path.join(os.path.dirname(__file__), "..", "..", "module2", "output", dataset)
+    )
+    candidates = [
+        _pick_latest_csv(os.path.join(base_dir, "review_interest_*.csv")),
+        _pick_latest_csv(os.path.join(base_dir, "history_interest_*.csv")),
+    ]
+    return [path for path in candidates if path]
+
+
+def _auto_fill_item_feature_files(dataset: str, item_feature_files: Optional[List[str]]) -> List[str]:
+    if item_feature_files:
+        return [p for p in item_feature_files if p]
+    base_dir = os.path.normpath(
+        os.path.join(os.path.dirname(__file__), "..", "..", "module3", "output", dataset)
+    )
+    candidates = [
+        _pick_latest_csv(os.path.join(base_dir, "review_feature_*.csv")),
+        _pick_latest_csv(os.path.join(base_dir, "image_feature_*.csv")),
+        _pick_latest_csv(os.path.join(base_dir, "text_attribute_feature*.csv")),
+    ]
+    return [path for path in candidates if path]
+
+
+def _clean_evidence_text(text: str) -> str:
+    s = str(text or "").strip()
+    if not s or s.lower() == "nan":
+        return ""
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _load_user_interest_map(paths: List[str]) -> Dict[int, str]:
+    merged: Dict[int, str] = {}
+    for path in paths:
+        if not path or not os.path.exists(path):
+            continue
+        df = pd.read_csv(path)
+        if "user_id" not in df.columns:
+            continue
+        value_cols = [
+            c for c in [
+                "interest", "user_interest", "review_interest", "history_interest",
+                "answer", "cot", "user_cot", "review", "explain",
+            ] if c in df.columns
+        ]
+        if not value_cols:
+            continue
+        for _, row in df.iterrows():
+            try:
+                user_id = int(row["user_id"])
+            except Exception:
+                continue
+            for col in value_cols:
+                text = _clean_evidence_text(row.get(col, ""))
+                if text:
+                    merged[user_id] = text
+                    break
+    return merged
+
+
+def _load_item_feature_map(paths: List[str]) -> Dict[int, str]:
+    merged_parts: Dict[int, List[str]] = {}
+    for path in paths:
+        if not path or not os.path.exists(path):
+            continue
+        df = pd.read_csv(path)
+        if "item_id" not in df.columns:
+            continue
+        value_cols = [c for c in ["feature", "text_feature", "item_feature", "summary", "explain"] if c in df.columns]
+        if not value_cols:
+            continue
+        source = os.path.splitext(os.path.basename(path))[0]
+        for _, row in df.iterrows():
+            try:
+                item_id = int(row["item_id"])
+            except Exception:
+                continue
+            for col in value_cols:
+                text = _clean_evidence_text(row.get(col, ""))
+                if text:
+                    merged_parts.setdefault(item_id, []).append(f"{source}: {text}")
+                    break
+    return {item_id: "\n".join(parts) for item_id, parts in merged_parts.items() if parts}
+
+
 # ===================== Prompts =====================
 
-EVAL_PROMPT_WITH_REF = """
+EVAL_PROMPT_UNIFIED = """
 You are an expert evaluator for recommendation explanations.
 
-The explanation should be judged from both the user-interest perspective and the item-feature perspective whenever such evidence is available.
+User-interest evidence and recommended-item feature evidence are the most important parts of this evaluation and should carry more weight than general writing quality.
 You must explicitly check whether the explanation uses the user-interest evidence and the item-feature evidence in a sensible way.
 If one side is ignored without a clear reason, or if the explanation forces an unnatural connection between the two sides, you should lower the score.
+User-interest evidence and recommended-item feature evidence are both critical. A high score requires strong grounding in these evidence sources rather than generic recommendation language.
 
-A recommended item is:
+Hard scoring rules:
+- Relevance, Faithfulness, Plausibility, Helpfulness, and Overall should be determined mainly by how well the explanation uses user-interest evidence and item-feature evidence.
+- The explanation must meaningfully use at least one of these two evidence types: user-interest evidence or recommended-item feature evidence.
+- If the explanation does not make meaningful use of either user-interest evidence or item-feature evidence, Relevance, Faithfulness, Plausibility, Helpfulness, and Overall must be very low.
+- The explanation cannot receive a high Overall score if it only sounds fluent but does not connect to user-interest evidence or item-feature evidence.
+- The highest scores should be reserved for explanations that accurately use both evidence types, or strongly and faithfully use one evidence type when the other side is clearly unavailable or weak.
+
+Please evaluate the explanation along six dimensions:
+
+1. Relevance: how well the explanation connects the recommendation to the provided user-interest evidence and/or the item-feature evidence, with these evidence sources given top priority.
+2. Coherence: how clear and logically organized the explanation is.
+3. Faithfulness: how well the explanation is supported by the provided user-interest and item-feature evidence, without hallucination or forced links. This should heavily depend on those two evidence sources.
+4. Plausibility: how reasonable and believable the explanation is as a recommendation rationale, with primary emphasis on whether it is grounded in the user-interest evidence and/or the item-feature evidence.
+5. Helpfulness: how much the explanation could help a user understand the recommendation, mainly through showing how the user's interests and the item's traits match each other.
+6. Overall: your overall judgment of the explanation quality, giving high weight to whether it makes good use of user-interest evidence and item-feature evidence.
+
+For each dimension, give a score from 0 to 10 (integer), where:
+0 = very bad, 10 = excellent.
+
+You MUST respond in exactly six lines and nothing else.
+Do not output JSON.
+Do not output markdown.
+Do not output explanations.
+Do not output headers.
+Do not output bullet points.
+
+Use this exact format:
+relevance: <integer 0-10>
+coherence: <integer 0-10>
+faithfulness: <integer 0-10>
+plausibility: <integer 0-10>
+helpfulness: <integer 0-10>
+overall: <integer 0-10>
+
+Example:
+relevance: 8
+coherence: 7
+faithfulness: 8
+plausibility: 7
+helpfulness: 8
+overall: 8
+
+If you output anything other than the 6 required lines, your answer is invalid.
+
+Below is the evidence to evaluate:
+
+Recommended item:
 [ITEM]
 {item_title}
 [/ITEM]
 
-The user's historical interaction records are:
+User history:
 [HISTORY]
 {history}
 [/HISTORY]
@@ -86,87 +260,10 @@ Recommended item feature evidence:
 {item_feature}
 [/ITEM_FEATURE]
 
-A user wrote the following review about an item:
-[REVIEW]
-{review}
-[/REVIEW]
-
-The system generated the following explanation for why this item was recommended:
+System explanation:
 [EXPLANATION]
 {explanation}
 [/EXPLANATION]
-
-Please evaluate the explanation compared with the review along four dimensions:
-
-1. Relevance: how relevant the explanation is to the review, and how well it connects the recommendation to both the provided user-interest evidence and the item-feature evidence.
-2. Coherence: how clear and logically organized the explanation is.
-3. Faithfulness: how well the explanation is supported by the review and by the provided user-interest and item-feature evidence, without hallucination or forced links.
-4. Overall: your overall judgment of the explanation quality, considering whether it makes good use of both the user-interest evidence and the item-feature evidence.
-
-For each dimension, give a score from 0 to 10 (integer), where:
-0 = very bad, 10 = excellent.
-
-You MUST respond in strict JSON format, like:
-{{
-  "relevance": 0-10,
-  "coherence": 0-10,
-  "faithfulness": 0-10,
-  "overall": 0-10
-}}
-Do not add any extra text.
-""".strip()
-
-
-EVAL_PROMPT_NO_REF = """
-You are an expert evaluator for recommendation explanations.
-
-The explanation should be judged from both the user-interest perspective and the item-feature perspective whenever such evidence is available.
-You must explicitly check whether the explanation uses the user-interest evidence and the item-feature evidence in a sensible way.
-If one side is ignored without a clear reason, or if the explanation forces an unnatural connection between the two sides, you should lower the score.
-
-The recommended item is:
-[ITEM]
-{item_title}
-[/ITEM]
-
-The user's historical interaction records are:
-[HISTORY]
-{history}
-[/HISTORY]
-
-User preference evidence:
-[USER_INTEREST]
-{user_interest}
-[/USER_INTEREST]
-
-Recommended item feature evidence:
-[ITEM_FEATURE]
-{item_feature}
-[/ITEM_FEATURE]
-
-The system generated the following explanation for why an item was recommended:
-[EXPLANATION]
-{explanation}
-[/EXPLANATION]
-
-There is NO reference review available. Please judge the explanation only by its intrinsic quality:
-
-1. Plausibility: how reasonable and believable the explanation is as a recommendation rationale given the user-interest evidence and the item-feature evidence together.
-2. Coherence: how clear and logically organized the explanation is.
-3. Helpfulness: how much the explanation could help a user understand the recommendation by showing how the user's interests and the item's traits match each other.
-4. Overall: your overall judgment of the explanation quality, considering whether it makes good use of both the user-interest evidence and the item-feature evidence.
-
-For each dimension, give a score from 0 to 10 (integer), where:
-0 = very bad, 10 = excellent.
-
-You MUST respond in strict JSON format, like:
-{{
-  "plausibility": 0-10,
-  "coherence": 0-10,
-  "helpfulness": 0-10,
-  "overall": 0-10
-}}
-Do not add any extra text.
 """.strip()
 
 
@@ -229,54 +326,150 @@ def compute_rouge_l(ref: str, hyp: str) -> float:
 def _build_llm_score_prompt(
     explanation: str,
     review: Optional[str] = None,
-    with_ref: bool = True,
     item_title: str = "",
     history: str = "",
     user_interest: str = "",
     item_feature: str = "",
 ) -> str:
-    if with_ref and review is not None and str(review).strip():
-        return EVAL_PROMPT_WITH_REF.format(
-            item_title=str(item_title).strip() or "N/A",
-            history=str(history).strip() or "N/A",
-            user_interest=str(user_interest).strip() or "N/A",
-            item_feature=str(item_feature).strip() or "N/A",
-            review=str(review).strip(),
-            explanation=str(explanation).strip(),
-        )
-    return EVAL_PROMPT_NO_REF.format(
+    return EVAL_PROMPT_UNIFIED.format(
         item_title=str(item_title).strip() or "N/A",
         history=str(history).strip() or "N/A",
         user_interest=str(user_interest).strip() or "N/A",
         item_feature=str(item_feature).strip() or "N/A",
-        explanation=str(explanation).strip()
+        review=str(review).strip() if review is not None and str(review).strip() else "N/A",
+        explanation=str(explanation).strip(),
     )
 
 
 def _parse_llm_score_response(text: str) -> Dict[str, float]:
     text = str(text).strip()
-    try:
-        data = json.loads(text)
-    except json.JSONDecodeError:
-        try:
-            start = text.find("{")
-            end = text.rfind("}") + 1
-            data = json.loads(text[start:end])
-        except Exception:
-            return {}
+    if not text:
+        return {}
 
-    result: Dict[str, float] = {}
-    for k, v in data.items():
-        try:
-            result[k] = float(v)
-        except Exception:
+    def _normalize_data(data) -> Dict[str, float]:
+        if not isinstance(data, dict):
+            return {}
+        result: Dict[str, float] = {}
+        for k, v in data.items():
+            key = str(k).strip().lower()
+            try:
+                if isinstance(v, str):
+                    m = re.search(r"-?\d+(?:\.\d+)?", v)
+                    if not m:
+                        continue
+                    result[key] = float(m.group(0))
+                else:
+                    result[key] = float(v)
+            except Exception:
+                continue
+        return result
+
+    candidates = [text]
+
+    fenced_blocks = re.findall(r"```(?:json)?\s*([\s\S]*?)```", text, flags=re.IGNORECASE)
+    candidates.extend(block.strip() for block in fenced_blocks if block.strip())
+
+    start = text.find("{")
+    end = text.rfind("}")
+    if start != -1 and end != -1 and end > start:
+        candidates.append(text[start:end + 1].strip())
+
+    seen = set()
+    for candidate in candidates:
+        if not candidate or candidate in seen:
             continue
-    return result
+        seen.add(candidate)
+        try:
+            data = json.loads(candidate)
+            parsed = _normalize_data(data)
+            if parsed:
+                return parsed
+        except Exception:
+            pass
+        try:
+            data = json.loads(candidate.replace("'", '"'))
+            parsed = _normalize_data(data)
+            if parsed:
+                return parsed
+        except Exception:
+            pass
+
+    parsed: Dict[str, float] = {}
+    metric_aliases = {
+        "relevance": ["relevance"],
+        "coherence": ["coherence"],
+        "faithfulness": ["faithfulness"],
+        "plausibility": ["plausibility"],
+        "helpfulness": ["helpfulness", "helpful"],
+        "overall": ["overall"],
+    }
+
+    # Preferred plain-text format:
+    # relevance: 8
+    # coherence: 7
+    # ...
+    line_hits = 0
+    for metric, aliases in metric_aliases.items():
+        for alias in aliases:
+            pattern = rf"(?im)^\s*{re.escape(alias)}\s*:\s*(-?\d+(?:\.\d+)?)\s*$"
+            match = re.search(pattern, text)
+            if match:
+                try:
+                    parsed[metric] = float(match.group(1))
+                    line_hits += 1
+                    break
+                except Exception:
+                    pass
+    if line_hits >= 4:
+        return parsed
+
+    for metric, aliases in metric_aliases.items():
+        for alias in aliases:
+            pattern = rf'(?i)["\']?{re.escape(alias)}["\']?\s*[:=]\s*["\']?\s*(-?\d+(?:\.\d+)?)'
+            match = re.search(pattern, text)
+            if match:
+                try:
+                    parsed[metric] = float(match.group(1))
+                    break
+                except Exception:
+                    pass
+
+    section_patterns = {
+        "relevance": r"(?is)(?:^|\n)\s*(?:#+\s*)?(?:\d+\s*[\.\)]\s*)?relevance\b(.*?)(?=(?:\n\s*(?:#+\s*)?(?:\d+\s*[\.\)]\s*)?(?:coherence|faithfulness|plausibility|helpfulness|overall)\b)|\Z)",
+        "coherence": r"(?is)(?:^|\n)\s*(?:#+\s*)?(?:\d+\s*[\.\)]\s*)?coherence\b(.*?)(?=(?:\n\s*(?:#+\s*)?(?:\d+\s*[\.\)]\s*)?(?:relevance|faithfulness|plausibility|helpfulness|overall)\b)|\Z)",
+        "faithfulness": r"(?is)(?:^|\n)\s*(?:#+\s*)?(?:\d+\s*[\.\)]\s*)?faithfulness\b(.*?)(?=(?:\n\s*(?:#+\s*)?(?:\d+\s*[\.\)]\s*)?(?:relevance|coherence|plausibility|helpfulness|overall)\b)|\Z)",
+        "plausibility": r"(?is)(?:^|\n)\s*(?:#+\s*)?(?:\d+\s*[\.\)]\s*)?plausibility\b(.*?)(?=(?:\n\s*(?:#+\s*)?(?:\d+\s*[\.\)]\s*)?(?:relevance|coherence|faithfulness|helpfulness|overall)\b)|\Z)",
+        "helpfulness": r"(?is)(?:^|\n)\s*(?:#+\s*)?(?:\d+\s*[\.\)]\s*)?helpfulness\b(.*?)(?=(?:\n\s*(?:#+\s*)?(?:\d+\s*[\.\)]\s*)?(?:relevance|coherence|faithfulness|plausibility|overall)\b)|\Z)",
+        "overall": r"(?is)(?:^|\n)\s*(?:#+\s*)?(?:\d+\s*[\.\)]\s*)?overall\b(.*?)(?=(?:\n\s*(?:#+\s*)?(?:\d+\s*[\.\)]\s*)?(?:relevance|coherence|faithfulness|plausibility|helpfulness)\b)|\Z)",
+    }
+    for metric, pattern in section_patterns.items():
+        if metric in parsed:
+            continue
+        match = re.search(pattern, text)
+        if not match:
+            continue
+        section_text = match.group(1)
+        score_match = re.search(r'(?i)\bscore\b\s*[:=]\s*(-?\d+(?:\.\d+)?)', section_text)
+        if not score_match:
+            score_match = re.search(r'(?i)\b(-?\d+(?:\.\d+)?)\s*/\s*10\b', section_text)
+        if not score_match:
+            score_match = re.search(r'(?i)\b(-?\d+(?:\.\d+)?)\s*/\s*5\b', section_text)
+        if score_match:
+            try:
+                value = float(score_match.group(1))
+                if "/5" in score_match.group(0):
+                    value *= 2.0
+                parsed[metric] = value
+            except Exception:
+                pass
+    if parsed:
+        return parsed
+
+    return {}
 
 def call_llm_score(
     explanation: str,
     review: Optional[str] = None,
-    with_ref: bool = True,
     item_title: str = "",
     history: str = "",
     user_interest: str = "",
@@ -284,28 +477,27 @@ def call_llm_score(
     llm_port: int = 6009,
     llm_model_name: str = "review_summary_agent",
     infer_backend: str = "api",
-) -> Dict[str, float]:
+) -> Tuple[str, str, Dict[str, float]]:
     prompt = _build_llm_score_prompt(
         explanation,
         review,
-        with_ref,
         item_title=item_title,
         history=history,
         user_interest=user_interest,
         item_feature=item_feature,
     )
     resp = call_llm_no_image(prompt, llm_port, llm_model_name, infer_backend=infer_backend)
-    return _parse_llm_score_response(resp)
+    return prompt, str(resp), _parse_llm_score_response(resp)
 
 def call_llm_score_batch(
-    jobs: List[Tuple[int, str, Optional[str], bool, str, str, str, str]],
+    jobs: List[Tuple[int, str, Optional[str], str, str, str, str]],
     *,
     llm_port: int,
     llm_model_name: str,
     infer_backend: str,
     batch_size: int,
-) -> List[Tuple[int, bool, Dict[str, float]]]:
-    results: List[Tuple[int, bool, Dict[str, float]]] = []
+) -> List[Tuple[int, str, str, Dict[str, float], str]]:
+    results: List[Tuple[int, str, str, Dict[str, float], str]] = []
     pbar = tqdm(
         range(0, len(jobs), max(1, batch_size)),
         total=(len(jobs) + max(1, batch_size) - 1) // max(1, batch_size),
@@ -317,20 +509,24 @@ def call_llm_score_batch(
             _build_llm_score_prompt(
                 expl,
                 rev,
-                with_ref,
                 item_title=item_title,
                 history=history,
                 user_interest=user_interest,
                 item_feature=item_feature,
             )
-            for _, expl, rev, with_ref, item_title, history, user_interest, item_feature in batch_jobs
+            for _, expl, rev, item_title, history, user_interest, item_feature in batch_jobs
         ]
-        responses = call_llm_no_image_batch(
-            prompts,
-            llm_port,
-            llm_model_name,
-            infer_backend=infer_backend,
-        )
+        try:
+            responses = call_llm_no_image_batch(
+                prompts,
+                llm_port,
+                llm_model_name,
+                infer_backend=infer_backend,
+            )
+            batch_error = ""
+        except Exception as e:
+            responses = [""] * len(batch_jobs)
+            batch_error = f"{type(e).__name__}: {e}"
         stats = get_local_vllm_last_stats()
         if stats:
             pbar.set_postfix_str(
@@ -339,8 +535,12 @@ def call_llm_score_batch(
                 f"total={stats.get('total_tok_s', 0.0):.0f} "
                 f"cum={stats.get('cum_total_tok_s', 0.0):.0f}"
             )
-        for (idx, _, _, with_ref, _, _, _, _), resp in zip(batch_jobs, responses):
-            results.append((idx, with_ref, _parse_llm_score_response(resp)))
+        for pos, ((idx, _, _, _, _, _, _), resp) in enumerate(zip(batch_jobs, responses)):
+            parsed = _parse_llm_score_response(resp)
+            err = batch_error
+            if (not err) and (not parsed):
+                err = "parse_empty"
+            results.append((idx, prompts[pos], str(resp), parsed, err))
     return results
 
 
@@ -348,7 +548,6 @@ def _llm_score_job(
     idx: int,
     explanation: str,
     review: Optional[str],
-    with_ref: bool,
     item_title: str,
     history: str,
     user_interest: str,
@@ -356,11 +555,10 @@ def _llm_score_job(
     llm_port: int,
     llm_model_name: str,
     infer_backend: str,
-) -> Tuple[int, bool, Dict[str, float]]:
-    scores = call_llm_score(
+) -> Tuple[int, str, str, Dict[str, float], str]:
+    prompt, raw_response, scores = call_llm_score(
         explanation=explanation,
         review=review,
-        with_ref=with_ref,
         item_title=item_title,
         history=history,
         user_interest=user_interest,
@@ -369,7 +567,8 @@ def _llm_score_job(
         llm_model_name=llm_model_name,
         infer_backend=infer_backend,
     )
-    return idx, with_ref, scores
+    error = "" if scores else "parse_empty"
+    return idx, prompt, raw_response, scores, error
 
 
 # ===================== BARTScore / BERTScore / BLEURT =====================
@@ -418,12 +617,13 @@ def compute_bertscore_batch(
     lang: str = "en",
     batch_size: int = 32,
     show_progress: bool = True,
+    device: Optional[str] = None,
 ) -> Tuple[List[float], List[float], List[float]]:
     n = len(candidates)
     if n == 0:
         return [], [], []
     try:
-        from bert_score import score as bert_score  # type: ignore
+        from bert_score import BERTScorer  # type: ignore
     except Exception as e:
         print(f"[WARN] import bert_score failed: {e}. Skip BERTScore.")
         return [np.nan] * n, [np.nan] * n, [np.nan] * n
@@ -432,6 +632,8 @@ def compute_bertscore_batch(
     R_all: List[float] = []
     F1_all: List[float] = []
     try:
+        # Build the scorer once and reuse it across all batches.
+        scorer = BERTScorer(lang=lang, batch_size=batch_size, device=device)
         total_batches = (n + batch_size - 1) // batch_size
         iterator = range(0, n, batch_size)
         if show_progress:
@@ -439,7 +641,7 @@ def compute_bertscore_batch(
         for i in iterator:
             c = candidates[i:i + batch_size]
             r = references[i:i + batch_size]
-            P, R, F1 = bert_score(c, r, lang=lang)
+            P, R, F1 = scorer.score(c, r)
             P_all.extend([float(x) for x in P])
             R_all.extend([float(x) for x in R])
             F1_all.extend([float(x) for x in F1])
@@ -639,7 +841,7 @@ SUMMARY_COLS = [
     "Relevance", "Coherence", "Faithfulness", "Plausibility", "Helpfulness", "Overall",
 ]
 
-BASE_DETAIL_COLS = ["user_id", "item_id", "have_review", "explain", "reviewText"]
+BASE_DETAIL_COLS = ["user_id", "item_id", "have_review", "explain"]
 DETAIL_KEY_COLS = ["user_id", "item_id", "have_review"]
 
 
@@ -799,12 +1001,13 @@ def _merge_detail_frames(existing: pd.DataFrame, new: pd.DataFrame, key_cols: Li
 
 def _write_or_merge_detail_csv(out_path: str, part: pd.DataFrame) -> None:
     key_cols = [c for c in DETAIL_KEY_COLS if c in part.columns]
+    if key_cols:
+        part = part.drop_duplicates(subset=key_cols, keep="last")
     if os.path.exists(out_path):
         existing = pd.read_csv(out_path)
+        part = _merge_detail_frames(existing, part, key_cols)
         if key_cols:
-            part = _merge_detail_frames(existing, part, key_cols)
-    elif key_cols:
-        part = part.drop_duplicates(subset=key_cols, keep="last")
+            part = part.drop_duplicates(subset=key_cols, keep="last")
     round_float_cols_inplace(part, 4)
     part.to_csv(out_path, index=False, encoding="utf-8", float_format="%.4f")
     print(f"[INFO] Saved CSV: {out_path}")
@@ -824,11 +1027,7 @@ def _save_split_detail_csvs(df: pd.DataFrame, base_path: str, groups: List[str])
 
 
 def _group_detail_paths(save_dir: str, base_name: str, group: str) -> Dict[str, str]:
-    return {
-        "total": os.path.join(save_dir, f"{group}_detail_{base_name}.csv"),
-        "with_ref": os.path.join(save_dir, f"{group}_detail_with_ref_{base_name}.csv"),
-        "no_ref": os.path.join(save_dir, f"{group}_detail_no_ref_{base_name}.csv"),
-    }
+    return {"total": os.path.join(save_dir, f"{group}_detail_{base_name}.csv")}
 
 
 def _summarize_group_detail_file(path: str, group: str) -> Dict[str, float]:
@@ -837,7 +1036,9 @@ def _summarize_group_detail_file(path: str, group: str) -> Dict[str, float]:
     df = pd.read_csv(path)
     summary: Dict[str, float] = {
         "count_total": float(len(df)),
-        "count_with_review": float(df["reviewText"].notna().sum()) if "reviewText" in df.columns else 0.0,
+        "count_with_review": float(pd.to_numeric(df["have_review"], errors="coerce").fillna(0).sum())
+        if "have_review" in df.columns
+        else 0.0,
     }
     for src, dst in GROUP_METRIC_RENAME[group].items():
         if src in df.columns:
@@ -855,11 +1056,8 @@ def _save_group_summary(summary_df: pd.DataFrame, save_path: str, group: str) ->
     print(f"[INFO] Saved {group} summary CSV: {save_path}")
 
 
-def _group_has_meaningful_no_ref(group: str) -> bool:
-    return group == "llm"
-
-
 def evaluate_one_file(
+    dataset: str,
     review_file: str,
     explain_file: str,
     save_dir: str,  # detail + summary 都放在这个目录下
@@ -886,7 +1084,9 @@ def evaluate_one_file(
     active_groups: Optional[List[str]] = None,
     save_combined: bool = True,
     reference_col: str = "auto",
-) -> Tuple[pd.DataFrame, Dict[str, float], Dict[str, float], Dict[str, float]]:
+    user_interest_files: Optional[List[str]] = None,
+    item_feature_files: Optional[List[str]] = None,
+) -> Tuple[pd.DataFrame, Dict[str, float]]:
     print(f"\n========== Evaluating: {explain_file} ==========")
 
     explains = pd.read_csv(explain_file)
@@ -902,6 +1102,23 @@ def evaluate_one_file(
         reviews[["user_id", "item_id", ref_col]].rename(columns={ref_col: "reviewText"}),
         on=["user_id", "item_id"],
         how="left",
+    )
+
+    user_interest_paths = [
+        _resolve_external_output_path(path, dataset)
+        for path in _auto_fill_user_interest_files(dataset, user_interest_files)
+    ]
+    item_feature_paths = [
+        _resolve_external_output_path(path, dataset)
+        for path in _auto_fill_item_feature_files(dataset, item_feature_files)
+    ]
+    user_interest_map = _load_user_interest_map(user_interest_paths)
+    item_feature_map = _load_item_feature_map(item_feature_paths)
+    print(
+        f"[Eval Evidence] user_interest_users={len(user_interest_map)}, "
+        f"user_interest_files={len(user_interest_paths)}, "
+        f"item_feature_items={len(item_feature_map)}, "
+        f"item_feature_files={len(item_feature_paths)}"
     )
 
     if max_samples > 0:
@@ -932,13 +1149,15 @@ def evaluate_one_file(
     df["llm_overall"] = np.nan
 
     has_ref_mask = df["reviewText"].notna() & (df["reviewText"].astype(str).str.strip() != "")
-    idx_with_ref = df.index[has_ref_mask].tolist()
+    idx_with_review = df.index[has_ref_mask].tolist()
 
     count_with_review = 0
-    count_llm_with_ref = 0
-    count_llm_no_ref = 0
+    count_llm = 0
+    count_llm_parse_fail = 0
+    count_llm_request_fail = 0
 
-    llm_jobs: List[Tuple[int, str, Optional[str], bool, str, str, str, str]] = []
+    llm_jobs: List[Tuple[int, str, Optional[str], str, str, str, str]] = []
+    first_prompt_printed = False
 
     for idx, row in tqdm(df.iterrows(), total=len(df)):
         expl = str(row["explain"])
@@ -946,8 +1165,8 @@ def evaluate_one_file(
         has_review = pd.notna(review) and str(review).strip() != ""
         item_title = str(row["item_title"]) if "item_title" in df.columns and pd.notna(row["item_title"]) else ""
         history = str(row["history"]) if "history" in df.columns and pd.notna(row["history"]) else ""
-        user_interest = str(row["user_interest"]) if "user_interest" in df.columns and pd.notna(row["user_interest"]) else ""
-        item_feature = str(row["item_feature"]) if "item_feature" in df.columns and pd.notna(row["item_feature"]) else ""
+        user_interest = user_interest_map.get(int(row["user_id"]), "")
+        item_feature = item_feature_map.get(int(row["item_id"]), "")
 
         if has_review:
             count_with_review += 1
@@ -959,10 +1178,10 @@ def evaluate_one_file(
             df.at[idx, "rougeL"] = compute_rouge_l(str(review), expl)
 
             if use_llm_score:
-                llm_jobs.append((idx, expl, str(review), True, item_title, history, user_interest, item_feature))
+                llm_jobs.append((idx, expl, str(review), item_title, history, user_interest, item_feature))
         else:
             if use_llm_score:
-                llm_jobs.append((idx, expl, None, False, item_title, history, user_interest, item_feature))
+                llm_jobs.append((idx, expl, None, item_title, history, user_interest, item_feature))
 
     if use_llm_score and llm_jobs:
         workers = max(1, int(num_workers))
@@ -986,36 +1205,39 @@ def evaluate_one_file(
                 infer_backend=llm_infer_backend,
                 batch_size=llm_batch_size,
             )
-            for idx, with_ref, llm_scores in batch_results:
-                if with_ref:
-                    count_llm_with_ref += 1
-                    if "relevance" in llm_scores:
-                        df.at[idx, "llm_relevance"] = llm_scores["relevance"]
-                    if "coherence" in llm_scores:
-                        df.at[idx, "llm_coherence"] = llm_scores["coherence"]
-                    if "faithfulness" in llm_scores:
-                        df.at[idx, "llm_faithfulness"] = llm_scores["faithfulness"]
-                    if "overall" in llm_scores:
-                        df.at[idx, "llm_overall"] = llm_scores["overall"]
-                else:
-                    count_llm_no_ref += 1
-                    if "plausibility" in llm_scores:
-                        df.at[idx, "llm_plausibility"] = llm_scores["plausibility"]
-                    if "coherence" in llm_scores:
-                        df.at[idx, "llm_coherence"] = llm_scores["coherence"]
-                    if "helpfulness" in llm_scores:
-                        df.at[idx, "llm_helpfulness"] = llm_scores["helpfulness"]
-                    if "overall" in llm_scores:
-                        df.at[idx, "llm_overall"] = llm_scores["overall"]
+            for idx, prompt_text, raw_response, llm_scores, llm_error in batch_results:
+                count_llm += 1
+                if llm_error:
+                    if llm_error == "parse_empty":
+                        count_llm_parse_fail += 1
+                    else:
+                        count_llm_request_fail += 1
+                if not first_prompt_printed:
+                    print("\n=== LLM Prompt Sample ===")
+                    print(prompt_text)
+                    print("=== End LLM Prompt Sample ===")
+                    first_prompt_printed = True
+                if "relevance" in llm_scores:
+                    df.at[idx, "llm_relevance"] = llm_scores["relevance"]
+                if "coherence" in llm_scores:
+                    df.at[idx, "llm_coherence"] = llm_scores["coherence"]
+                if "faithfulness" in llm_scores:
+                    df.at[idx, "llm_faithfulness"] = llm_scores["faithfulness"]
+                if "plausibility" in llm_scores:
+                    df.at[idx, "llm_plausibility"] = llm_scores["plausibility"]
+                if "helpfulness" in llm_scores:
+                    df.at[idx, "llm_helpfulness"] = llm_scores["helpfulness"]
+                if "overall" in llm_scores:
+                    df.at[idx, "llm_overall"] = llm_scores["overall"]
         else:
             with ThreadPoolExecutor(max_workers=workers) as executor:
-                futures = [
-                    executor.submit(
+                future_to_idx = {}
+                for idx, expl, rev, item_title, history, user_interest, item_feature in llm_jobs:
+                    fut = executor.submit(
                         _llm_score_job,
                         idx,
                         expl,
                         rev,
-                        with_ref,
                         item_title,
                         history,
                         user_interest,
@@ -1024,51 +1246,63 @@ def evaluate_one_file(
                         llm_model_name,
                         llm_infer_backend,
                     )
-                    for idx, expl, rev, with_ref, item_title, history, user_interest, item_feature in llm_jobs
-                ]
-                for fut in tqdm(as_completed(futures), total=len(futures), desc="LLM score"):
+                    future_to_idx[fut] = idx
+                for fut in tqdm(as_completed(future_to_idx), total=len(future_to_idx), desc="LLM score"):
+                    idx = future_to_idx[fut]
                     try:
-                        idx, with_ref, llm_scores = fut.result()
-                    except Exception:
-                        continue
+                        idx, prompt_text, raw_response, llm_scores, llm_error = fut.result()
+                    except Exception as e:
+                        llm_scores = {}
+                        llm_error = f"{type(e).__name__}: {e}"
+                        raw_response = traceback.format_exc()
+                        prompt_text = ""
+                        count_llm_request_fail += 1
 
-                    if with_ref:
-                        count_llm_with_ref += 1
-                        if "relevance" in llm_scores:
-                            df.at[idx, "llm_relevance"] = llm_scores["relevance"]
-                        if "coherence" in llm_scores:
-                            df.at[idx, "llm_coherence"] = llm_scores["coherence"]
-                        if "faithfulness" in llm_scores:
-                            df.at[idx, "llm_faithfulness"] = llm_scores["faithfulness"]
-                        if "overall" in llm_scores:
-                            df.at[idx, "llm_overall"] = llm_scores["overall"]
-                    else:
-                        count_llm_no_ref += 1
-                        if "plausibility" in llm_scores:
-                            df.at[idx, "llm_plausibility"] = llm_scores["plausibility"]
-                        if "coherence" in llm_scores:
-                            df.at[idx, "llm_coherence"] = llm_scores["coherence"]
-                        if "helpfulness" in llm_scores:
-                            df.at[idx, "llm_helpfulness"] = llm_scores["helpfulness"]
-                        if "overall" in llm_scores:
-                            df.at[idx, "llm_overall"] = llm_scores["overall"]
+                    count_llm += 1
+                    if llm_error == "parse_empty":
+                        count_llm_parse_fail += 1
+                    elif llm_error and not raw_response.startswith("Traceback"):
+                        count_llm_request_fail += 1
+                    if prompt_text and not first_prompt_printed:
+                        print("\n=== LLM Prompt Sample ===")
+                        print(prompt_text)
+                        print("=== End LLM Prompt Sample ===")
+                        first_prompt_printed = True
+                    if "relevance" in llm_scores:
+                        df.at[idx, "llm_relevance"] = llm_scores["relevance"]
+                    if "coherence" in llm_scores:
+                        df.at[idx, "llm_coherence"] = llm_scores["coherence"]
+                    if "faithfulness" in llm_scores:
+                        df.at[idx, "llm_faithfulness"] = llm_scores["faithfulness"]
+                    if "plausibility" in llm_scores:
+                        df.at[idx, "llm_plausibility"] = llm_scores["plausibility"]
+                    if "helpfulness" in llm_scores:
+                        df.at[idx, "llm_helpfulness"] = llm_scores["helpfulness"]
+                    if "overall" in llm_scores:
+                        df.at[idx, "llm_overall"] = llm_scores["overall"]
 
-    if len(idx_with_ref) > 0:
-        refs = df.loc[idx_with_ref, "reviewText"].astype(str).tolist()
-        cands = df.loc[idx_with_ref, "explain"].astype(str).tolist()
+    if len(idx_with_review) > 0:
+        refs = df.loc[idx_with_review, "reviewText"].astype(str).tolist()
+        cands = df.loc[idx_with_review, "explain"].astype(str).tolist()
 
         if enable_bartscore:
             print("[INFO] Init BARTScore...")
             bart_scorer = setup_bart_scorer(bart_repo_path, device=device, checkpoint=bart_checkpoint)
             print("[INFO] Compute BARTScore (candidate -> reference)...")
             scores = compute_bartscore_batch(bart_scorer, cands, refs, batch_size=batch_size_bart)
-            for i, s in zip(idx_with_ref, scores):
+            for i, s in zip(idx_with_review, scores):
                 df.at[i, "bartscore"] = s
 
         if enable_bertscore:
             print(f"[INFO] Compute BERTScore (lang={bert_lang}) ...")
-            P, R, F1 = compute_bertscore_batch(cands, refs, lang=bert_lang, batch_size=batch_size_bert)
-            for i, p, r, f1 in zip(idx_with_ref, P, R, F1):
+            P, R, F1 = compute_bertscore_batch(
+                cands,
+                refs,
+                lang=bert_lang,
+                batch_size=batch_size_bert,
+                device=device,
+            )
+            for i, p, r, f1 in zip(idx_with_review, P, R, F1):
                 df.at[i, "bertscore_p"] = p
                 df.at[i, "bertscore_r"] = r
                 df.at[i, "bertscore_f1"] = f1
@@ -1085,14 +1319,13 @@ def evaluate_one_file(
             )
             print("[INFO] Compute BLEURT ...")
             scores = compute_bleurt_batch(bleurt_scorer, cands, refs, batch_size=batch_size_bleurt)
-            for i, s in zip(idx_with_ref, scores):
+            for i, s in zip(idx_with_review, scores):
                 df.at[i, "bleurt"] = s
 
     os.makedirs(save_dir, exist_ok=True)
+    df = df.drop(columns=["user_interest", "item_feature"], errors="ignore")
     base = os.path.splitext(os.path.basename(explain_file))[0]
     detail_path = os.path.join(save_dir, f"detail_{base}.csv")
-    detail_with_ref_path = os.path.join(save_dir, f"detail_with_ref_{base}.csv")
-    detail_no_ref_path = os.path.join(save_dir, f"detail_no_ref_{base}.csv")
 
     groups = active_groups or ["lexical", "llm", "semantic"]
     if save_combined:
@@ -1100,20 +1333,6 @@ def evaluate_one_file(
         df.to_csv(detail_path, index=False, encoding="utf-8", float_format="%.4f")
         print(f"[INFO] Saved detail CSV: {detail_path}")
     _save_split_detail_csvs(df, detail_path, groups)
-
-    df_with_ref = df.loc[has_ref_mask].copy()
-    df_no_ref = df.loc[~has_ref_mask].copy()
-    round_float_cols_inplace(df_with_ref, 4)
-    round_float_cols_inplace(df_no_ref, 4)
-    if save_combined:
-        df_with_ref.to_csv(detail_with_ref_path, index=False, encoding="utf-8", float_format="%.4f")
-        df_no_ref.to_csv(detail_no_ref_path, index=False, encoding="utf-8", float_format="%.4f")
-        print(f"[INFO] Saved detail CSV (with ref): {detail_with_ref_path}")
-        print(f"[INFO] Saved detail CSV (no ref): {detail_no_ref_path}")
-    _save_split_detail_csvs(df_with_ref, detail_with_ref_path, groups)
-    no_ref_groups = [g for g in groups if _group_has_meaningful_no_ref(g)]
-    if no_ref_groups:
-        _save_split_detail_csvs(df_no_ref, detail_no_ref_path, no_ref_groups)
 
     summary: Dict[str, float] = {}
     summary["count_total"] = float(len(df))
@@ -1153,62 +1372,12 @@ def evaluate_one_file(
     print("\n=== Counts ===")
     print(f"Total: {len(df)} | With review: {count_with_review}")
     if use_llm_score:
-        print(f"LLM with_ref: {count_llm_with_ref} | LLM no_ref: {count_llm_no_ref}")
+        print(
+            f"LLM scored rows: {count_llm} | "
+            f"request_fail: {count_llm_request_fail} | parse_fail: {count_llm_parse_fail}"
+        )
 
-    # Split summaries
-    with_ref_summary: Dict[str, float] = {}
-    no_ref_summary: Dict[str, float] = {}
-
-    # with_ref summary
-    with_ref_summary["count_total"] = float(has_ref_mask.sum())
-    with_ref_summary["count_with_review"] = float(has_ref_mask.sum())
-    with_ref_summary["BLEU-1"] = _nanmean(df.loc[has_ref_mask, "bleu1"])
-    with_ref_summary["BLEU-2"] = _nanmean(df.loc[has_ref_mask, "bleu2"])
-    with_ref_summary["BLEU-3"] = _nanmean(df.loc[has_ref_mask, "bleu3"])
-    with_ref_summary["BLEU-4"] = _nanmean(df.loc[has_ref_mask, "bleu4"])
-    with_ref_summary["ROUGE-L"] = _nanmean(df.loc[has_ref_mask, "rougeL"])
-    with_ref_summary["BERTScore-P"] = _nanmean(df.loc[has_ref_mask, "bertscore_p"])
-    with_ref_summary["BERTScore-R"] = _nanmean(df.loc[has_ref_mask, "bertscore_r"])
-    with_ref_summary["BERTScore-F1"] = _nanmean(df.loc[has_ref_mask, "bertscore_f1"])
-    with_ref_summary["BartScore"] = _nanmean(df.loc[has_ref_mask, "bartscore"])
-    with_ref_summary["BLEURT"] = _nanmean(df.loc[has_ref_mask, "bleurt"])
-    with_ref_summary["GPTScore-RefHypo"] = _nanmean(df.loc[has_ref_mask, "gptscore_ref_hypo"])
-    with_ref_summary["GPTScore-HypoRef"] = _nanmean(df.loc[has_ref_mask, "gptscore_hypo_ref"])
-    with_ref_summary["GPTScore-AvgF"] = _nanmean(df.loc[has_ref_mask, "gptscore_avg_f"])
-    with_ref_summary["GPTScore-HarmF"] = _nanmean(df.loc[has_ref_mask, "gptscore_harm_f"])
-    with_ref_summary["Relevance"] = _nanmean(df.loc[has_ref_mask, "llm_relevance"])
-    with_ref_summary["Coherence"] = _nanmean(df.loc[has_ref_mask, "llm_coherence"])
-    with_ref_summary["Faithfulness"] = _nanmean(df.loc[has_ref_mask, "llm_faithfulness"])
-    with_ref_summary["Plausibility"] = np.nan
-    with_ref_summary["Helpfulness"] = np.nan
-    with_ref_summary["Overall"] = _nanmean(df.loc[has_ref_mask, "llm_overall"])
-
-    # no_ref summary
-    no_ref_mask = ~has_ref_mask
-    no_ref_summary["count_total"] = float(no_ref_mask.sum())
-    no_ref_summary["count_with_review"] = 0.0
-    no_ref_summary["BLEU-1"] = np.nan
-    no_ref_summary["BLEU-2"] = np.nan
-    no_ref_summary["BLEU-3"] = np.nan
-    no_ref_summary["BLEU-4"] = np.nan
-    no_ref_summary["ROUGE-L"] = np.nan
-    no_ref_summary["BERTScore-P"] = np.nan
-    no_ref_summary["BERTScore-R"] = np.nan
-    no_ref_summary["BERTScore-F1"] = np.nan
-    no_ref_summary["BartScore"] = np.nan
-    no_ref_summary["BLEURT"] = np.nan
-    no_ref_summary["GPTScore-RefHypo"] = np.nan
-    no_ref_summary["GPTScore-HypoRef"] = np.nan
-    no_ref_summary["GPTScore-AvgF"] = np.nan
-    no_ref_summary["GPTScore-HarmF"] = np.nan
-    no_ref_summary["Relevance"] = np.nan
-    no_ref_summary["Coherence"] = _nanmean(df.loc[no_ref_mask, "llm_coherence"])
-    no_ref_summary["Faithfulness"] = np.nan
-    no_ref_summary["Plausibility"] = _nanmean(df.loc[no_ref_mask, "llm_plausibility"])
-    no_ref_summary["Helpfulness"] = _nanmean(df.loc[no_ref_mask, "llm_helpfulness"])
-    no_ref_summary["Overall"] = _nanmean(df.loc[no_ref_mask, "llm_overall"])
-
-    return df, summary, with_ref_summary, no_ref_summary
+    return df, summary
 
 
 def _build_summary_df(rows: List[Dict[str, float]]) -> pd.DataFrame:
@@ -1288,6 +1457,8 @@ def main():
     parser.add_argument("--vllm_max_new_tokens", type=int, default=256)
     parser.add_argument("--llm_batch_size", type=int, default=32)
     parser.add_argument("--num_workers", type=int, default=1)
+    parser.add_argument("--user_interest_files", nargs="*", default=None)
+    parser.add_argument("--item_feature_files", nargs="*", default=None)
 
     args = parser.parse_args()
     _apply_dataset_paths(args)
@@ -1340,11 +1511,10 @@ def main():
             warmup_local_vllm()
 
         summaries_total: List[Dict[str, float]] = []
-        summaries_with_ref: List[Dict[str, float]] = []
-        summaries_no_ref: List[Dict[str, float]] = []
 
         for f in files:
-            _, s_total, s_with_ref, s_no_ref = evaluate_one_file(
+            _, s_total = evaluate_one_file(
+                dataset=args.dataset,
                 review_file=(args.reference_file or args.review_file),
                 explain_file=f,
                 save_dir=save_dir,
@@ -1371,6 +1541,8 @@ def main():
                 active_groups=active_groups,
                 save_combined=save_combined,
                 reference_col=args.reference_col,
+                user_interest_files=args.user_interest_files,
+                item_feature_files=args.item_feature_files,
             )
 
             name = os.path.splitext(os.path.basename(f))[0]
@@ -1378,8 +1550,6 @@ def main():
                 group = active_groups[0]
                 paths = _group_detail_paths(save_dir, name, group)
                 s_total = _summarize_group_detail_file(paths["total"], group)
-                s_with_ref = _summarize_group_detail_file(paths["with_ref"], group)
-                s_no_ref = _summarize_group_detail_file(paths["no_ref"], group) if _group_has_meaningful_no_ref(group) else {}
 
             row: Dict[str, float] = {"name": name}
             for k in SUMMARY_COLS:
@@ -1387,44 +1557,19 @@ def main():
                     continue
                 row[k] = s_total.get(k, np.nan)
             summaries_total.append(row)
-
-            row_with_ref: Dict[str, float] = {"name": name}
-            for k in SUMMARY_COLS:
-                if k == "name":
-                    continue
-                row_with_ref[k] = s_with_ref.get(k, np.nan)
-            summaries_with_ref.append(row_with_ref)
-
-            row_no_ref: Dict[str, float] = {"name": name}
-            for k in SUMMARY_COLS:
-                if k == "name":
-                    continue
-                row_no_ref[k] = s_no_ref.get(k, np.nan)
-            summaries_no_ref.append(row_no_ref)
     finally:
         close_local_vllm()
 
     summary_total_df = _build_summary_df(summaries_total)
-    summary_with_ref_df = _build_summary_df(summaries_with_ref)
-    summary_no_ref_df = _build_summary_df(summaries_no_ref)
 
     summary_path = os.path.join(save_dir, summary_file)
-    summary_with_ref_path = os.path.join(save_dir, "summary_metrics_with_ref.csv")
-    summary_no_ref_path = os.path.join(save_dir, "summary_metrics_no_ref.csv")
 
     ensure_parent_dir(summary_path)
     if save_combined:
         summary_total_df.to_csv(summary_path, index=False, encoding="utf-8", float_format="%.4f")
-        summary_with_ref_df.to_csv(summary_with_ref_path, index=False, encoding="utf-8", float_format="%.4f")
-        summary_no_ref_df.to_csv(summary_no_ref_path, index=False, encoding="utf-8", float_format="%.4f")
         print(f"\n[INFO] Saved summary CSV: {summary_path}")
-        print(f"[INFO] Saved summary CSV (with ref): {summary_with_ref_path}")
-        print(f"[INFO] Saved summary CSV (no ref): {summary_no_ref_path}")
     for group in active_groups:
         _save_group_summary(summary_total_df, os.path.join(save_dir, f"summary_metrics_{group}.csv"), group)
-        _save_group_summary(summary_with_ref_df, os.path.join(save_dir, f"summary_metrics_with_ref_{group}.csv"), group)
-        if _group_has_meaningful_no_ref(group):
-            _save_group_summary(summary_no_ref_df, os.path.join(save_dir, f"summary_metrics_no_ref_{group}.csv"), group)
     # Plot generation is disabled by default; keep evaluation outputs CSV-only.
 
 

@@ -26,12 +26,22 @@ from summary_utils import (
 )
 
 DEFAULT_DATASET = "amazon_industrial_and_scientific"
+MODULE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def _to_abs_path(path: str) -> str:
+    p = str(path or "").strip()
+    if not p:
+        return p
+    if os.path.isabs(p):
+        return os.path.normpath(p)
+    return os.path.normpath(os.path.join(MODULE_DIR, p))
 
 
 def _with_dataset_subdir(path: str, dataset: str) -> str:
     p = str(path or "").strip()
     if (not p) or os.path.isabs(p):
-        return p
+        return _to_abs_path(p)
     norm = p.replace("\\", "/")
     for root in ("data/", "outputs/", "output/"):
         if norm.startswith(root):
@@ -40,23 +50,23 @@ def _with_dataset_subdir(path: str, dataset: str) -> str:
                 return p
             candidate = f"{root}{dataset}/{tail}"
             if (root == "data/") and os.path.exists(p) and (not os.path.exists(candidate)):
-                return p
-            return candidate
-    return p
+                return _to_abs_path(p)
+            return _to_abs_path(candidate)
+    return _to_abs_path(p)
 
 
 def _resolve_external_output_path(path: str, dataset: str) -> str:
     p = str(path or "").strip()
     if (not p) or os.path.exists(p):
-        return p
+        return _to_abs_path(p)
     norm = p.replace("\\", "/")
     if f"/output/{dataset}/" in norm or norm.startswith(f"output/{dataset}/"):
-        return p
+        return _to_abs_path(p)
     if "/output/" in norm:
-        return p.replace("/output/", f"/output/{dataset}/", 1)
+        return _to_abs_path(p.replace("/output/", f"/output/{dataset}/", 1))
     if norm.startswith("output/"):
-        return f"output/{dataset}/" + norm[len("output/"):]
-    return p
+        return _to_abs_path(f"output/{dataset}/" + norm[len("output/"):])
+    return _to_abs_path(p)
 
 
 def _resolve_recommendation_file(path: str, dataset: str) -> str:
@@ -79,8 +89,8 @@ def _resolve_recommendation_file(path: str, dataset: str) -> str:
             continue
         seen.add(norm)
         if os.path.exists(candidate):
-            return candidate
-    return p
+            return _to_abs_path(candidate)
+    return _to_abs_path(p)
 
 
 def _pick_latest_csv(pattern: str) -> str:
@@ -151,22 +161,27 @@ def _apply_dataset_paths(args):
 
 en_template = {
     "explain": """You are writing a recommendation explanation.
-Use only the evidence provided below. Do not invent details.
+Use only the evidence below. Do not invent details.
+Ignore empty, missing, or uninformative fields.
+User preference evidence and item feature evidence are the most important evidence. You should prioritize them over generic wording.
 
 Recommended item: "{item_title}"
-User's historical interaction records:
+User history:
 {history}
 User preference evidence:
 {user_interest}
-Recommended item feature summary:
+Item feature evidence:
 {item_feature}
 
-Write a concise and coherent recommendation explanation in English as one natural paragraph.
-Prefer combining a user-side cue and an item-side cue when they are clearly consistent. If the user-side cue is too vague, noisy, or not clearly relevant to the item, rely on the item-side evidence instead of forcing an unnatural connection.
-Prefer concrete wording grounded in the provided evidence. Reuse important product terms or review terms when they are clearly supported.
-Use the item-side evidence as the primary anchor, and only mention a user-side cue when the match is explicit.
-Avoid boilerplate openings, generic phrases, unsupported analogies, and unsupported traits.
-Return ONLY one line starting with 'answer: ' followed by the explanation. Do NOT include any chain-of-thought, analysis, or extra text."""
+Write a detailed English explanation of why this item matches this user.
+When possible, use both user-side and item-side evidence in a balanced way.
+If the user-side evidence is weak or mismatched, do not force a connection; rely on the supported item-side evidence instead.
+Integrate the matching analysis naturally into the explanation.
+You may use more than one paragraph when it makes the explanation clearer.
+Use concrete wording, reuse supported evidence terms, and avoid boilerplate, unsupported analogies, unsupported traits, and repetition.
+
+Return only:
+answer: <explanation>"""
 }
 
 
@@ -193,7 +208,7 @@ def extract_answer(text: str) -> str:
     s = re.sub(r"(?is)\b(chain\s*of\s*thought|analysis|reasoning)\s*:\s*.*?(?=\n|$)", "", s).strip()
     if "\n" in s:
         lines = [ln.strip() for ln in s.splitlines() if ln.strip()]
-        s = lines[-1] if lines else s
+        s = "\n\n".join(lines) if lines else s
     if len(s) >= 2 and ((s[0] == s[-1] == '"') or (s[0] == s[-1] == "'")):
         s = s[1:-1].strip()
     return s
@@ -488,19 +503,13 @@ def _build_jobs(
 
 def _run_one_job(job: Dict, api_port: int, api_model_name: str):
     explain_raw = call_llm_no_image(job["prompt"], api_port, api_model_name)
-    answer_text = polish_explanation_for_lexical(
-        extract_answer(explain_raw),
-        item_title=job["item_title"],
-    )
+    answer_text = extract_answer(explain_raw).strip()
     return {
         "user_id": job["user_id"],
         "item_id": job["item_id"],
-        "have_review": job["have_review"],
         "explain": str(answer_text).strip(),
         "history": job["history"],
         "item_title": job["item_title"],
-        "user_interest": job["user_interest"],
-        "item_feature": job["item_feature"],
     }
 
 
@@ -529,15 +538,9 @@ def _run_jobs_vllm(jobs: List[Dict], args, out_file: str, cols: List[str], gen_i
                 row = {
                     "user_id": job["user_id"],
                     "item_id": job["item_id"],
-                    "have_review": job["have_review"],
-                    "explain": polish_explanation_for_lexical(
-                        extract_answer(explain_raw),
-                        item_title=job["item_title"],
-                    ),
+                    "explain": extract_answer(explain_raw).strip(),
                     "history": job["history"],
                     "item_title": job["item_title"],
-                    "user_interest": job["user_interest"],
-                    "item_feature": job["item_feature"],
                 }
                 rows_buffer.append(row)
                 rows_this_gen += 1
@@ -629,7 +632,7 @@ def get_explain(args):
         rec_list = user_recommend_items.get(user_id, [])[:10]
         request_count += sum(1 for it in rec_list if (it in kept_item_ids and it in meta_items))
 
-    cols = ["user_id", "item_id", "have_review", "explain", "history", "item_title", "user_interest", "item_feature"]
+    cols = ["user_id", "item_id", "item_title", "history", "explain"]
     if is_local_vllm_enabled(args.text_infer_backend):
         print(
             f"[vLLM] model_path={args.vllm_model_path}, batch_size={args.vllm_batch_size}, "

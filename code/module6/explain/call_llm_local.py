@@ -84,7 +84,14 @@ def call_llm_no_image(prompt, port, model_name="review_summary_agent", infer_bac
     completion = client.chat.completions.create(
         model = model_name,
         messages = [
-            {"role": "system", "content": "You are a helpful assistant"},
+            {
+                "role": "system",
+                "content": (
+                    "You are a strict scoring evaluator. "
+                    "You must follow the user's requested output format exactly. "
+                    "Do not add explanations, markdown, headers, or extra text."
+                ),
+            },
             {"role": "user", "content": [{"type": "text", "text": prompt}]}
         ]
     )

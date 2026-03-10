@@ -141,45 +141,48 @@ def _apply_dataset_paths(args):
 
 
 JOINT_BALANCED_PROMPT_TEMPLATE = """You are writing a high-quality recommendation explanation.
-Use only the evidence provided below. Do not invent facts.
+Use only the evidence below. Do not invent facts.
+Ignore empty, missing, or uninformative fields.
 
 Recommended item: "{item_title}"
-User's historical interaction records:
+User history:
 {history}
 User preference evidence:
 {user_interest}
-Recommended item feature summary:
+Item feature evidence:
 {item_feature}
 
-Write one coherent English paragraph explaining why this item matches this user.
-The explanation should be specific, faithful, and grounded in the user evidence and item evidence.
-Prefer concrete wording over vague praise.
-Use both the user-side evidence and the item-side evidence in a balanced way whenever a plausible match exists.
-Mention at least one concrete user-side cue and at least one concrete item-side cue when they clearly support the same recommendation.
-If the user-side evidence is too vague or does not match the item, do not force a connection; in that case, keep the explanation conservative and rely more on the clearly supported item-side evidence.
-Reuse important product terms or evidence terms when they are clearly supported.
-Avoid boilerplate openings, unsupported analogies, and unsupported traits.
-Return ONLY one line starting with 'answer: ' followed by the explanation. Do NOT include any chain-of-thought, analysis, or extra text."""
+Write a detailed English explanation of why this item matches this user.
+When possible, use both user-side and item-side evidence in a balanced way.
+If the user-side evidence is weak or mismatched, do not force a connection; rely on the supported item-side evidence instead.
+Integrate the matching analysis naturally into the explanation.
+You may use more than one paragraph when it makes the explanation clearer.
+Use concrete wording, reuse supported evidence terms, and avoid boilerplate, unsupported analogies, unsupported traits, and repetition.
+
+Return only:
+answer: <explanation>"""
 
 
 ITEM_ANCHORED_PROMPT_TEMPLATE = """You are writing a high-quality recommendation explanation.
-Use only the evidence provided below. Do not invent facts.
+Use only the evidence below. Do not invent facts.
+Ignore empty, missing, or uninformative fields.
 
 Recommended item: "{item_title}"
-User's historical interaction records:
+User history:
 {history}
 User preference evidence:
 {user_interest}
-Recommended item feature summary:
+Item feature evidence:
 {item_feature}
 
-Write one coherent English paragraph explaining why this item matches this user.
-The explanation should be specific, faithful, and grounded in the user evidence and item evidence.
-Prefer concrete wording over vague praise.
-Use the item-side evidence as the primary anchor. Mention a user-side cue only when the match is explicit.
-Reuse important product terms or evidence terms when they are clearly supported.
-Avoid boilerplate openings, unsupported analogies, and unsupported traits.
-Return ONLY one line starting with 'answer: ' followed by the explanation. Do NOT include any chain-of-thought, analysis, or extra text."""
+Write a detailed English explanation of why this item matches this user.
+Use the item-side evidence as the primary anchor, and mention a user-side cue only when the match is explicit.
+Integrate the matching analysis naturally into the explanation.
+You may use more than one paragraph when it makes the explanation clearer.
+Use concrete wording, reuse supported evidence terms, and avoid boilerplate, unsupported analogies, unsupported traits, and repetition.
+
+Return only:
+answer: <explanation>"""
 
 
 def _get_prompt_template(style: str) -> str:
@@ -464,12 +467,9 @@ def _run_jobs_vllm(jobs: List[Dict], args, out_file: str, cols: List[str]):
                     {
                         "user_id": job["user_id"],
                         "item_id": job["item_id"],
-                        "have_review": job["have_review"],
                         "pseudo_gold": extract_answer(output).strip(),
                         "history": job["history"],
                         "item_title": job["item_title"],
-                        "user_interest": job["user_interest"],
-                        "item_feature": job["item_feature"],
                     }
                 )
             if len(rows_buffer) >= args.batch_size:
@@ -555,7 +555,7 @@ def generate_pseudo_gold(args):
     out_file = os.path.join(args.output_dir, args.output_file)
     if os.path.exists(out_file):
         os.remove(out_file)
-    cols = ["user_id", "item_id", "have_review", "pseudo_gold", "history", "item_title", "user_interest", "item_feature"]
+    cols = ["user_id", "item_id", "item_title", "history", "pseudo_gold"]
     _run_jobs_vllm(jobs, args, out_file, cols)
     print(f"[Output File] {out_file}")
 

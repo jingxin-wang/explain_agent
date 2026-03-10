@@ -25,26 +25,10 @@ def _with_dataset_subdir(path: str, dataset: str) -> str:
 
 GEN_PREFIX = "recommend_explain_gen"
 DETAIL_FILE_PATTERNS = {
-    "all": {
-        "total": "detail_recommend_explain_gen*.csv",
-        "with_ref": "detail_with_ref_recommend_explain_gen*.csv",
-        "no_ref": "detail_no_ref_recommend_explain_gen*.csv",
-    },
-    "lexical": {
-        "total": "lexical_detail_recommend_explain_gen*.csv",
-        "with_ref": "lexical_detail_with_ref_recommend_explain_gen*.csv",
-        "no_ref": "lexical_detail_no_ref_recommend_explain_gen*.csv",
-    },
-    "llm": {
-        "total": "llm_detail_recommend_explain_gen*.csv",
-        "with_ref": "llm_detail_with_ref_recommend_explain_gen*.csv",
-        "no_ref": "llm_detail_no_ref_recommend_explain_gen*.csv",
-    },
-    "semantic": {
-        "total": "semantic_detail_recommend_explain_gen*.csv",
-        "with_ref": "semantic_detail_with_ref_recommend_explain_gen*.csv",
-        "no_ref": "semantic_detail_no_ref_recommend_explain_gen*.csv",
-    },
+    "all": "detail_recommend_explain_gen*.csv",
+    "lexical": "lexical_detail_recommend_explain_gen*.csv",
+    "llm": "llm_detail_recommend_explain_gen*.csv",
+    "semantic": "semantic_detail_recommend_explain_gen*.csv",
 }
 
 
@@ -157,8 +141,8 @@ def _aggregate_from_detail_files(
             reader = csv.DictReader(f)
             for row in reader:
                 total_rows += 1
-                review_text = str(row.get("reviewText", "")).strip()
-                if review_text:
+                have_review = _to_float(row.get("have_review", ""))
+                if not math.isnan(have_review) and have_review != 0:
                     count_with_review += 1
                 for src, dst in metric_map.items():
                     v = _to_float(row.get(src, ""))
@@ -273,10 +257,10 @@ def main():
     args.output_plot_dir = _with_dataset_subdir(args.output_plot_dir, args.dataset)
 
     eval_root = os.path.abspath(args.eval_root)
-    group_patterns = DETAIL_FILE_PATTERNS[args.metric_group]
-    model_dirs = _discover_model_dirs(eval_root, group_patterns["total"])
+    detail_pattern = DETAIL_FILE_PATTERNS[args.metric_group]
+    model_dirs = _discover_model_dirs(eval_root, detail_pattern)
     if not model_dirs:
-        print(f"[WARN] No {group_patterns['total']} found under: {eval_root}")
+        print(f"[WARN] No {detail_pattern} found under: {eval_root}")
         return
 
     detail_metric_maps = {
@@ -334,7 +318,7 @@ def main():
         agg, n = _aggregate_from_detail_files(
             summary_path=fake_summary,
             eval_root=eval_root,
-            file_pattern=group_patterns["total"],
+            file_pattern=detail_pattern,
             metric_map=detail_metric_map,
             require_complete_generations=(not args.allow_incomplete_generations),
             min_generation_ratio=args.min_generation_ratio,
@@ -390,29 +374,7 @@ def main():
         for r in rows:
             writer.writerow({k: _fmt(r.get(k, "")) for k in header})
 
-    # Build three plot groups: total / with_ref / no_ref.
-    groups = group_patterns
-
-    grouped_rows: Dict[str, List[Dict[str, float]]] = {}
-    for group_name, pattern in groups.items():
-        g_rows: List[Dict[str, float]] = []
-        for d in model_dirs:
-            p = os.path.join(d, "summary_metrics.csv")  # just for source_dir path normalization
-            agg, n = _aggregate_from_detail_files(
-                summary_path=p,
-                eval_root=eval_root,
-                file_pattern=pattern,
-                metric_map=detail_metric_map,
-                require_complete_generations=(not args.allow_incomplete_generations),
-                min_generation_ratio=args.min_generation_ratio,
-            )
-            if n == 0:
-                continue
-            g_rows.append(agg)
-        g_rows.sort(key=_plot_order_key)
-        grouped_rows[group_name] = g_rows
-
-    # Per-metric line plots: one figure per metric for each group.
+    # Per-metric line plots.
     core_metrics_by_group = {
         "all": [
             "Overall", "Relevance", "Coherence", "Faithfulness", "Plausibility", "Helpfulness",
@@ -433,55 +395,49 @@ def main():
     os.makedirs(output_plot_dir, exist_ok=True)
     saved_plots = 0
 
-    for group_name, g_rows in grouped_rows.items():
-        if not g_rows:
-            continue
-        group_dir = os.path.join(output_plot_dir, group_name)
-        os.makedirs(group_dir, exist_ok=True)
-        labels = [str(r.get("source_dir", "")) for r in g_rows]
-        x = list(range(len(labels)))
+    labels = [str(r.get("source_dir", "")) for r in rows]
+    x = list(range(len(labels)))
 
-        # One combined figure with all metrics in one chart (per group).
-        plt.figure(figsize=(max(12, len(core_metrics) * 0.8), max(6, len(g_rows) * 1.2)))
-        mx = list(range(len(core_metrics)))
-        for r in g_rows:
-            vals = []
-            for metric in core_metrics:
-                v = r.get(metric, math.nan)
-                vals.append(math.nan if (isinstance(v, float) and math.isnan(v)) else float(v))
-            plt.scatter(mx, vals, s=55, label=str(r.get("source_dir", "")))
-        plt.xticks(mx, core_metrics, rotation=30, ha="right")
-        plt.ylabel("Metric Value")
-        plt.title(f"All Metrics Comparison ({group_name}, Gen1-5 Mean)")
-        plt.grid(alpha=0.3)
-        plt.legend(loc="best", fontsize=9)
-        plt.tight_layout()
-        combined_path = os.path.join(group_dir, "all_metrics_in_one.png")
-        plt.savefig(combined_path, dpi=220)
-        plt.close()
-
+    plt.figure(figsize=(max(12, len(core_metrics) * 0.8), max(6, len(rows) * 1.2)))
+    mx = list(range(len(core_metrics)))
+    for r in rows:
+        vals = []
         for metric in core_metrics:
-            vals = []
-            for r in g_rows:
-                v = r.get(metric, math.nan)
-                vals.append(math.nan if (isinstance(v, float) and math.isnan(v)) else float(v))
+            v = r.get(metric, math.nan)
+            vals.append(math.nan if (isinstance(v, float) and math.isnan(v)) else float(v))
+        plt.scatter(mx, vals, s=55, label=str(r.get("source_dir", "")))
+    plt.xticks(mx, core_metrics, rotation=30, ha="right")
+    plt.ylabel("Metric Value")
+    plt.title("All Metrics Comparison (Gen1-5 Mean)")
+    plt.grid(alpha=0.3)
+    plt.legend(loc="best", fontsize=9)
+    plt.tight_layout()
+    combined_path = os.path.join(output_plot_dir, "all_metrics_in_one.png")
+    plt.savefig(combined_path, dpi=220)
+    plt.close()
 
-            if all(math.isnan(v) for v in vals):
-                continue
+    for metric in core_metrics:
+        vals = []
+        for r in rows:
+            v = r.get(metric, math.nan)
+            vals.append(math.nan if (isinstance(v, float) and math.isnan(v)) else float(v))
 
-            plt.figure(figsize=(max(10, len(labels) * 2.4), 5))
-            plt.scatter(x, vals, s=55)
-            plt.xticks(x, labels, rotation=20, ha="right")
-            plt.ylabel(metric)
-            plt.title(f"Model Comparison by {metric} ({group_name}, Gen1-5 Mean)")
-            plt.grid(alpha=0.3)
-            plt.tight_layout()
+        if all(math.isnan(v) for v in vals):
+            continue
 
-            safe_metric = metric.lower().replace("-", "_").replace(" ", "_")
-            path = os.path.join(group_dir, f"{safe_metric}.png")
-            plt.savefig(path, dpi=220)
-            plt.close()
-            saved_plots += 1
+        plt.figure(figsize=(max(10, len(labels) * 2.4), 5))
+        plt.scatter(x, vals, s=55)
+        plt.xticks(x, labels, rotation=20, ha="right")
+        plt.ylabel(metric)
+        plt.title(f"Model Comparison by {metric} (Gen1-5 Mean)")
+        plt.grid(alpha=0.3)
+        plt.tight_layout()
+
+        safe_metric = metric.lower().replace("-", "_").replace(" ", "_")
+        path = os.path.join(output_plot_dir, f"{safe_metric}.png")
+        plt.savefig(path, dpi=220)
+        plt.close()
+        saved_plots += 1
 
     print(f"[OK] Compared model dirs: {len(rows)}")
     print(f"[OK] Saved: {output_csv}")

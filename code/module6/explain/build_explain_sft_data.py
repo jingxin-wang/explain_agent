@@ -442,56 +442,70 @@ def _extract_answer(text: str) -> str:
 def _build_user_interest_prompt(item_title: str, history_str: str, user_interest: str) -> str:
     return (
         "You are writing a recommendation explanation.\n"
-        "Use only the evidence provided below. Do not invent details.\n\n"
+        "Use only the evidence below. Do not invent details.\n"
+        "Ignore empty, missing, or uninformative fields.\n\n"
         f"Recommended item: \"{item_title}\"\n"
-        "User's historical interaction records:\n"
+        "User history:\n"
         f"{history_str}\n"
         "User preference evidence:\n"
         f"{user_interest}\n\n"
-        "Write a concise and coherent recommendation explanation in English as one natural paragraph.\n"
-        "Reflect the user's preference evidence with concrete wording. Reuse important product terms or preference terms when they are clearly supported, but do not copy the evidence as a full sentence.\n"
-        "Avoid boilerplate openings, generic phrases, and unsupported traits.\n"
-        "Return ONLY one line starting with 'answer: ' followed by the explanation. "
-        "Do NOT include any chain-of-thought, analysis, or extra text."
+        "Write a detailed English explanation of why this item fits the user.\n"
+        "Use the user-side evidence when it is clearly informative.\n"
+        "If the user-side evidence is weak or mismatched, keep the explanation conservative instead of forcing a connection.\n"
+        "Integrate the matching analysis naturally into the explanation.\n"
+        "Do not compress the explanation into a single short sentence when more grounded detail is available.\n"
+        "When possible, explain both what in the user's preferences matches and why the item could still be useful or appealing in practice.\n"
+        "You may use more than one paragraph when it makes the explanation clearer.\n"
+        "Use concrete wording, reuse supported evidence terms, and avoid boilerplate, unsupported analogies, unsupported traits, and repetition.\n\n"
+        "Return only:\n"
+        "answer: <explanation>"
     )
 
 
 def _build_item_feature_prompt(item_title: str, history_str: str, item_feature: str) -> str:
     return (
         "You are writing a recommendation explanation.\n"
-        "Use only the evidence provided below. Do not invent details.\n\n"
+        "Use only the evidence below. Do not invent details.\n"
+        "Ignore empty, missing, or uninformative fields.\n\n"
         f"Recommended item: \"{item_title}\"\n"
-        "User's historical interaction records:\n"
+        "User history:\n"
         f"{history_str}\n"
-        "Recommended item feature summary:\n"
+        "Item feature evidence:\n"
         f"{item_feature}\n\n"
-        "Write a concise and coherent recommendation explanation in English as one natural paragraph.\n"
-        "Focus on the most decision-relevant item traits instead of listing every feature.\n"
-        "Prefer concrete wording grounded in the feature evidence. Reuse important product terms or review terms when they are clearly supported.\n"
-        "Avoid generic phrases and avoid introducing unsupported traits.\n"
-        "Return ONLY one line starting with 'answer: ' followed by the explanation. "
-        "Do NOT include any chain-of-thought, analysis, or extra text."
+        "Write a detailed English explanation of why this item fits the user.\n"
+        "Use the item-side evidence as the main support.\n"
+        "Integrate the matching analysis naturally into the explanation.\n"
+        "Do not compress the explanation into a single short sentence when more grounded detail is available.\n"
+        "When possible, explain both the most relevant item traits and why those traits could be useful or appealing in practice.\n"
+        "You may use more than one paragraph when it makes the explanation clearer.\n"
+        "Use concrete wording, reuse supported evidence terms, and avoid boilerplate, unsupported analogies, unsupported traits, and repetition.\n\n"
+        "Return only:\n"
+        "answer: <explanation>"
     )
 
 
 def _build_joint_prompt(item_title: str, history_str: str, user_interest: str, item_feature: str) -> str:
     return (
         "You are writing a recommendation explanation.\n"
-        "Use only the evidence provided below. Do not invent details.\n\n"
+        "Use only the evidence below. Do not invent details.\n"
+        "Ignore empty, missing, or uninformative fields.\n\n"
         f"Recommended item: \"{item_title}\"\n"
-        "User's historical interaction records:\n"
+        "User history:\n"
         f"{history_str}\n"
         "User preference evidence:\n"
         f"{user_interest}\n"
-        "Recommended item feature summary:\n"
+        "Item feature evidence:\n"
         f"{item_feature}\n\n"
-        "Write a concise and coherent recommendation explanation in English as one natural paragraph.\n"
-        "Prefer combining a user-side cue and an item-side cue when they are clearly consistent. If the user-side cue is too vague, noisy, or not clearly relevant to the item, rely on the item-side evidence instead of forcing an unnatural connection.\n"
-        "Prefer concrete wording grounded in the provided evidence. Reuse important product terms or review terms when they are clearly supported.\n"
-        "Use the item-side evidence as the primary anchor, and only mention a user-side cue when the match is explicit.\n"
-        "Avoid boilerplate openings, generic phrases, unsupported analogies, and unsupported traits.\n"
-        "Return ONLY one line starting with 'answer: ' followed by the explanation. "
-        "Do NOT include any chain-of-thought, analysis, or extra text."
+        "Write a detailed English explanation of why this item fits the user.\n"
+        "When possible, use both user-side and item-side evidence in a balanced way.\n"
+        "If the user-side evidence is weak or mismatched, do not force a connection; rely on the supported item-side evidence instead.\n"
+        "Integrate the matching analysis naturally into the explanation.\n"
+        "Do not compress the explanation into a single short sentence when more grounded detail is available.\n"
+        "When possible, explain both the user-side match and the item-side evidence, and clarify why the recommendation could be useful or appealing in practice.\n"
+        "You may use more than one paragraph when it makes the explanation clearer.\n"
+        "Use concrete wording, reuse supported evidence terms, and avoid boilerplate, unsupported analogies, unsupported traits, and repetition.\n\n"
+        "Return only:\n"
+        "answer: <explanation>"
     )
 
 
@@ -1112,8 +1126,8 @@ def build_datasets(args):
                 input_text = _build_basic_input(item_title, history_str)
                 _append_example(
                     user_interest_examples,
-                    "Write a concise recommendation explanation grounded in the user's interests.",
-                    "Use the user preference evidence as the main evidence. Return a concise and coherent recommendation explanation in English as one natural paragraph.",
+                    "Write a detailed English explanation of why this item fits the user.",
+                    "Use the user preference evidence when it is clearly informative. If it is weak or mismatched, keep the explanation conservative instead of forcing a connection. Integrate the matching analysis naturally into the explanation. You may use more than one paragraph when it makes the explanation clearer.",
                     input_text,
                     target,
                 )
@@ -1133,8 +1147,8 @@ def build_datasets(args):
             input_text = _build_basic_input(item_title, history_str)
             _append_example(
                 item_feature_examples,
-                "Write a concise recommendation explanation grounded in the item's key features.",
-                "Use the item feature summary as the main evidence. Return a concise and coherent recommendation explanation in English as one natural paragraph.",
+                "Write a detailed English explanation of why this item fits the user.",
+                "Use the item feature summary as the main support. Integrate the matching analysis naturally into the explanation. You may use more than one paragraph when it makes the explanation clearer.",
                 input_text,
                 row["target"],
             )
@@ -1155,8 +1169,8 @@ def build_datasets(args):
             input_text = _build_joint_input(item_title, history_str, user_interest, item_feature)
             _append_example(
                 joint_examples,
-                "Write a concise recommendation explanation by combining user preference cues and item feature cues.",
-                "Use both the user preference evidence and the item feature summary. The explanation must link the user's preference to the item's matching traits in a concise and coherent English explanation written as one natural paragraph.",
+                "Write a detailed English explanation of why this item fits the user.",
+                "When possible, use both user preference evidence and item feature evidence in a balanced way. If the user-side evidence is weak or mismatched, do not force a connection; rely on the supported item-side evidence instead. Integrate the matching analysis naturally into the explanation. You may use more than one paragraph when it makes the explanation clearer.",
                 input_text,
                 row["target"],
             )
@@ -1185,8 +1199,8 @@ def build_datasets(args):
                 user_interest_jobs.append(
                     {
                         "kind": "user",
-                        "instruction": "Write a concise recommendation explanation grounded in the user's interests.",
-                        "system": "Use the user preference evidence as the main evidence. Return a concise and coherent recommendation explanation in English as one natural paragraph.",
+                        "instruction": "Write a detailed English explanation of why this item fits the user.",
+                        "system": "Use the user preference evidence when it is clearly informative. If it is weak or mismatched, keep the explanation conservative instead of forcing a connection. Integrate the matching analysis naturally into the explanation. You may use more than one paragraph when it makes the explanation clearer.",
                         "input": input_text,
                         "item_title": item_title,
                         "history_str": history_str,
@@ -1200,8 +1214,8 @@ def build_datasets(args):
                 item_feature_jobs.append(
                     {
                         "kind": "item",
-                        "instruction": "Write a concise recommendation explanation grounded in the item's key features.",
-                        "system": "Use the item feature summary as the main evidence. Return a concise and coherent recommendation explanation in English as one natural paragraph.",
+                        "instruction": "Write a detailed English explanation of why this item fits the user.",
+                        "system": "Use the item feature summary as the main support. Integrate the matching analysis naturally into the explanation. You may use more than one paragraph when it makes the explanation clearer.",
                         "input": input_text,
                         "item_title": item_title,
                         "history_str": history_str,
@@ -1215,8 +1229,8 @@ def build_datasets(args):
                 joint_jobs.append(
                     {
                         "kind": "joint",
-                        "instruction": "Write a concise recommendation explanation by combining user preference cues and item feature cues.",
-                        "system": "Use both the user preference evidence and the item feature summary. The explanation must link the user's preference to the item's matching traits in a concise and coherent English explanation written as one natural paragraph.",
+                        "instruction": "Write a detailed English explanation of why this item fits the user.",
+                        "system": "When possible, use both user preference evidence and item feature evidence in a balanced way. If the user-side evidence is weak or mismatched, do not force a connection; rely on the supported item-side evidence instead. Integrate the matching analysis naturally into the explanation. You may use more than one paragraph when it makes the explanation clearer.",
                         "input": input_text,
                         "item_title": item_title,
                         "history_str": history_str,
