@@ -66,6 +66,19 @@ def _discover_model_dirs(eval_root: str, detail_pattern: str) -> List[str]:
     return sorted(set(os.path.dirname(p) for p in files))
 
 
+def _filter_model_dirs_by_subset(model_dirs: List[str], eval_root: str, subset_tag: str) -> List[str]:
+    tag = str(subset_tag or "").strip()
+    if not tag:
+        return model_dirs
+    keep: List[str] = []
+    for model_dir in model_dirs:
+        rel = os.path.relpath(model_dir, eval_root).replace("\\", "/")
+        parts = rel.split("/")
+        if tag in parts:
+            keep.append(model_dir)
+    return keep
+
+
 def _model_key_from_path(path: str, eval_root: str) -> str:
     rel = os.path.relpath(path, eval_root)
     rel = rel.replace("\\", "/")
@@ -135,22 +148,17 @@ def _aggregate_from_detail_files(
     # Gather all values for each metric across all generation files.
     collected: Dict[str, List[float]] = {dst: [] for dst in metric_map.values()}
     total_rows = 0
-    count_with_review = 0
     for fp in kept_files:
         with open(fp, "r", encoding="utf-8", newline="") as f:
             reader = csv.DictReader(f)
             for row in reader:
                 total_rows += 1
-                have_review = _to_float(row.get("have_review", ""))
-                if not math.isnan(have_review) and have_review != 0:
-                    count_with_review += 1
                 for src, dst in metric_map.items():
                     v = _to_float(row.get(src, ""))
                     if not math.isnan(v):
                         collected[dst].append(v)
 
     out["count_total"] = float(total_rows)
-    out["count_with_review"] = float(count_with_review)
     for dst, vals in collected.items():
         out[dst] = _mean(vals)
     return out, len(kept_files)
@@ -170,23 +178,34 @@ def _sort_key(row: Dict[str, float]) -> Tuple[float, float, float]:
 
 def _plot_order_key(row: Dict[str, float]) -> Tuple[int, str]:
     """Fixed order for plotting:
-    1) base
-    2) only user-interest
-    3) only item-feature
-    4) user-interest-and-item-feature
+    1) context
+    2) finetune
+    3) finetune-and-context
+    and within each group:
+    history-only -> user-interest -> item-feature -> user-interest-and-item-feature
     """
     s = str(row.get("source_dir", "")).lower()
-    if "base" in s:
-        p = 0
-    elif "user-interest-and-item-feature" in s:
-        p = 3
-    elif "user-interest" in s:
-        p = 1
-    elif "item-feature" in s:
-        p = 2
+
+    if s.startswith("context/"):
+        group_p = 0
+    elif s.startswith("finetune/"):
+        group_p = 1
+    elif s.startswith("finetune-and-context/"):
+        group_p = 2
     else:
-        p = 9
-    return (p, s)
+        group_p = 9
+
+    if "history-only" in s or "only-history" in s or "base" in s or "context-only" in s:
+        model_p = 0
+    elif "user-interest-and-item-feature" in s:
+        model_p = 3
+    elif "user-interest" in s:
+        model_p = 1
+    elif "item-feature" in s:
+        model_p = 2
+    else:
+        model_p = 9
+    return (group_p, model_p, s)
 
 
 def _fmt(v) -> str:
@@ -250,6 +269,12 @@ def main():
         choices=["all", "lexical", "llm", "semantic"],
         help="Which metric group/detail files to aggregate and plot.",
     )
+    parser.add_argument(
+        "--subset_tag",
+        type=str,
+        default="",
+        help="Optional subset directory filter, for example 0.5+0.5 or 1+1.",
+    )
     args = parser.parse_args()
     args.eval_root = _with_dataset_subdir(args.eval_root, args.dataset)
     args.output_csv = _with_dataset_subdir(args.output_csv, args.dataset)
@@ -259,6 +284,7 @@ def main():
     eval_root = os.path.abspath(args.eval_root)
     detail_pattern = DETAIL_FILE_PATTERNS[args.metric_group]
     model_dirs = _discover_model_dirs(eval_root, detail_pattern)
+    model_dirs = _filter_model_dirs_by_subset(model_dirs, eval_root, args.subset_tag)
     if not model_dirs:
         print(f"[WARN] No {detail_pattern} found under: {eval_root}")
         return
@@ -338,7 +364,6 @@ def main():
         "source_dir",
         "num_generations",
         "count_total",
-        "count_with_review",
         "BLEU-1",
         "BLEU-2",
         "BLEU-3",

@@ -12,11 +12,6 @@ cn_prompt_template = {
         "你是一名用户兴趣分析师。基于下面多条评论，提炼该用户从评论中显露出的核心偏好。\n{reviews}\n输出必须是一句完整的英文句子，不能只是关键词罗列。最终只保留一行，格式必须是 review_interest: ...",
         "根据用户对多个物品的评论，总结其评论层面的长期兴趣点。\n评论集合：\n{reviews}\n请用一句完整的英文句子表达，不要写成若干概括词。只输出 review_interest: ...",
     ],
-    "history_interest": [
-        "请根据以下历史交互物品列表，总结该用户长期的历史交互兴趣。\n历史物品：{hist_items}\n请输出一整句自然、流畅的英文句子，不要只写几个词或短语。最终只保留一行：history_interest: ...",
-        "你是一名推荐系统分析师。请从该用户的历史交互物品中推断其稳定兴趣。\n{hist_items}\n输出必须是一句完整的英文句子，不能只是关键词罗列。格式严格为 history_interest: ...",
-        "根据用户历史交互过的物品，概括其长期兴趣偏好。\n历史物品列表：{hist_items}\n请用一句完整的英文句子表达，不要写成若干概括词。只输出 history_interest: ...",
-    ],
 }
 
 en_prompt_template = {
@@ -33,9 +28,9 @@ en_prompt_template = {
         "Please read these reviews written by the same user and describe the user's persistent interests in a natural and coherent English description. The output should contain only the interest description itself, without introductory wording, explanation, numbering, or any closing summary.\n{reviews}\nFormat: review_interest: ...",
     ],
     "review_interest_from_signals": [
-        "You are given extracted review-interest signals for one user. Summarize only the recurring themes already present in these signals. Do not introduce any new topic, scenario, hobby, or category that is not explicitly supported by the provided signals. If the signals are narrow, keep the summary narrow. Output only the final interest description itself as a short, coherent English paragraph of 1-2 sentences.\nSignals:\n{reviews}\nFormat: review_interest: ...",
-        "Please merge the following extracted review-based preference signals into one stable review_interest. Stay strictly grounded in the provided signals and do not invent any new subject beyond them. Do not generalize to unrelated domains. Output only the final interest description itself, written as a natural English paragraph of 1-2 sentences.\nSignals:\n{reviews}\nFormat: review_interest: ...",
-        "Read the following review-derived preference signals and produce a conservative summary of the user's review_interest. Only keep themes that are directly repeated or clearly supported by the signals. Do not add new themes, analogies, or speculative interpretations. Output only a short English paragraph of 1-2 sentences.\nSignals:\n{reviews}\nFormat: review_interest: ...",
+        "You are given extracted review-interest signals for one user. Group the recurring preference themes already present in these signals. Output as many stable preferences as are clearly supported, and place each preference on its own line using the format interest_1: ..., interest_2: ..., and so on. Prefer recurring themes over one-off details. Ignore isolated product names, rare brands, character names, or narrow item-specific facts unless they are clearly repeated. Do not introduce any new topic, scenario, hobby, or category that is not explicitly supported by the provided signals.\nSignals:\n{reviews}\nOutput only the final lines.",
+        "Please merge the following extracted review-based preference signals into stable review-interest lines. Stay strictly grounded in the provided signals and do not invent any new subject beyond them. Output every clearly supported stable preference as a separate line in the format interest_1: ..., interest_2: ..., and so on. Drop outlier details that appear only once or do not reflect a stable preference.\nSignals:\n{reviews}\nOutput only the final lines.",
+        "Read the following review-derived preference signals and produce a conservative multi-line summary of the user's review_interest. Keep every stable preference that is directly repeated or clearly supported by multiple signals, and write each one on its own line as interest_1: ..., interest_2: ..., etc. Ignore isolated named products, one-off use cases, and speculative interpretations.\nSignals:\n{reviews}\nOutput only the final lines.",
     ],
     "single_review_interest_no_image": [
         "Given one user review about item '{item_title}', extract the preference signal revealed by this review.\nReview: {review}\nOutput only the preference description itself, written as a natural and coherent English description without bullet points or extra explanation.",
@@ -51,20 +46,5 @@ en_prompt_template = {
         "Determine whether the attached image is relevant to the following review about '{item_title}'.\nReview: {review}\nReturn only True or False.",
         "Judge whether the attached image matches the review content for item '{item_title}'.\nReview: {review}\nOutput strictly True or False.",
         "Is the attached image actually related to this review of '{item_title}'?\nReview: {review}\nReturn only a boolean value: True or False.",
-    ],
-    "history_interest": [
-        "Summarize the user's long-term interaction interests from the following historical items. The output must contain only the interest description itself, written as a natural and coherent English description. Do not add lead-ins, explanations, bullet points, numbering, or concluding phrases.\nHistorical items: {hist_items}\nFormat: history_interest: ...",
-        "Infer the user's long-term interests from this historical interaction list. Output only the interest content itself, written as a fluent and coherent English description. Do not use bullet points, and do not add any evaluation, summary statement, or meta commentary before the actual interest description.\n{hist_items}\nFormat: history_interest: ...",
-        "Please read the user's historical interacted items and describe the user's stable history-based interests in a natural and coherent English description. The output should contain only the interest description itself, without introductory wording, explanation, numbering, or any closing summary.\nHistorical item list: {hist_items}\nFormat: history_interest: ...",
-    ],
-    "history_interest_summary": [
-        "Merge the following chunk-level history-interest summaries into one stable long-term interaction interest. The output must contain only the final interest description itself, written as a natural and coherent English description. Do not add lead-ins, explanations, bullet points, numbering, or concluding phrases.\nChunk summaries:\n{hist_summaries}\nFormat: history_interest: ...",
-        "Combine these partial history-interest summaries into one final history-based interest for the user. Output only the final interest content itself, written as a fluent and coherent English description. Do not use bullet points, and do not add any evaluation, summary statement, or meta commentary before the actual interest description.\n{hist_summaries}\nFormat: history_interest: ...",
-        "Please read these segmented history signals and describe the user's stable interaction interest in a natural and coherent English description. The output should contain only the final interest description itself, without introductory wording, explanation, numbering, or any closing summary.\nSegment summaries:\n{hist_summaries}\nFormat: history_interest: ...",
-    ],
-    "user_interest_summary": [
-        "Merge the following review-based and history-based interests into one stable user-interest summary. The output must contain only the final interest description itself, written as a natural and coherent English description. Do not add lead-ins, explanations, bullet points, numbering, or concluding phrases.\nreview_interest: {review_interest}\nhistory_interest: {history_interest}\nFormat: user_interest: ...",
-        "Combine the following review-side and interaction-side interests into one final user interest. Output only the final interest content itself, written as a fluent and coherent English description. Do not use bullet points, and do not add any evaluation, summary statement, or meta commentary before the actual interest description.\nreview_interest: {review_interest}\nhistory_interest: {history_interest}\nFormat: user_interest: ...",
-        "Please read the two signals below and describe the user's overall stable interest in a natural and coherent English description. The output should contain only the final interest description itself, without introductory wording, explanation, numbering, or any closing summary.\nreview_interest: {review_interest}\nhistory_interest: {history_interest}\nFormat: user_interest: ...",
     ],
 }

@@ -128,17 +128,19 @@ en_template = {
 Use only the evidence below. Do not invent details.
 Ignore empty, missing, or uninformative fields.
 
+Write a detailed English explanation of why this item matches the user.
+Refer to the user directly as "the user".
+Use the item-side evidence as the primary anchor.
+When the item feature evidence contains different kinds of item traits, you may describe them in separate paragraphs or sections.
+Integrate the matching analysis naturally into the explanation.
+You may use more than one paragraph when it makes the explanation clearer.
+Use concrete wording, reuse supported evidence terms, and avoid boilerplate, unsupported analogies, unsupported traits, and repetition.
+
 Recommended item: "{item_title}"
 User history:
 {history}
 Item feature evidence:
 {item_feature}
-
-Write a detailed English explanation of why this item matches this user.
-Use the item-side evidence as the primary anchor.
-Integrate the matching analysis naturally into the explanation.
-You may use more than one paragraph when it makes the explanation clearer.
-Use concrete wording, reuse supported evidence terms, and avoid boilerplate, unsupported analogies, unsupported traits, and repetition.
 
 Return only:
 answer: <explanation>"""
@@ -224,8 +226,28 @@ def top_ids_by_pct(all_ids, pct, activity_map=None, strategy="hybrid"):
 def _clip_text(text: str, max_chars: int) -> str:
     s = str(text or "").strip()
     if max_chars > 0 and len(s) > max_chars:
-        return s[:max_chars].rstrip() + " ..."
+        if max_chars <= 4:
+            return s[:max_chars].rstrip()
+        return s[:max_chars - 4].rstrip() + " ..."
     return s
+
+
+def _merge_balanced_feature_parts(parts: List[str], max_chars: int) -> str:
+    valid_parts = [str(part or "").strip() for part in parts if str(part or "").strip()]
+    if not valid_parts:
+        return ""
+    merged = "\n".join(valid_parts)
+    if max_chars <= 0 or len(merged) <= max_chars:
+        return merged
+    sep_total = max(0, len(valid_parts) - 1)
+    available = max(1, max_chars - sep_total)
+    base = max(1, available // len(valid_parts))
+    rem = available % len(valid_parts)
+    clipped_parts = []
+    for idx, part in enumerate(valid_parts):
+        budget = base + (1 if idx < rem else 0)
+        clipped_parts.append(_clip_text(part, budget))
+    return "\n".join(clipped_parts)
 
 
 def _load_item_feature_map(path: str, max_chars: int) -> Dict[int, str]:
@@ -258,7 +280,7 @@ def _load_item_feature_map(path: str, max_chars: int) -> Dict[int, str]:
                 text = val
                 break
         if text:
-            out[iid] = _clip_text(format_item_feature_summary(text), max_chars)
+            out[iid] = format_item_feature_summary(text)
     return out
 
 
@@ -280,8 +302,12 @@ def _merge_item_feature_maps(paths: List[str], max_chars: int) -> Dict[int, str]
         single_map = _load_item_feature_map(path, max_chars)
         for item_id, text in single_map.items():
             merged.setdefault(item_id, [])
-            merged[item_id].append(f"{source}: {format_item_feature_summary(text)}")
-    return {item_id: "\n".join(parts) for item_id, parts in merged.items() if parts}
+            merged[item_id].append(f"{source} feature: {format_item_feature_summary(text)}")
+    return {
+        item_id: _merge_balanced_feature_parts(parts, max_chars)
+        for item_id, parts in merged.items()
+        if parts
+    }
 
 
 def _append_rows_to_csv(csv_path: str, rows: List[Dict], header_cols: List[str]):
@@ -574,8 +600,8 @@ if __name__ == "__main__":
     parser.add_argument("--num_workers", type=int, default=32)
     parser.add_argument("--item_feature_file", type=str, default="")
     parser.add_argument("--item_feature_files", type=str, nargs="*", default=[])
-    parser.add_argument("--max_history_items", type=int, default=30)
-    parser.add_argument("--max_item_feature_chars", type=int, default=600)
+    parser.add_argument("--max_history_items", type=int, default=16)
+    parser.add_argument("--max_item_feature_chars", type=int, default=1024)
     parser.add_argument("--meta_item_file", type=str, default="data/meta_item.csv")
     parser.add_argument("--history_file", type=str, default="data/history.csv")
     parser.add_argument("--recommendation_file", type=str, default="data/amazon_industrial_and_scientific_top10.txt")

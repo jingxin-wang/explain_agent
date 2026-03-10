@@ -141,31 +141,19 @@ def _apply_dataset_paths(args):
 
 
 JOINT_BALANCED_PROMPT_TEMPLATE = """You are writing a high-quality recommendation explanation.
-Use only the evidence below. Do not invent facts.
+Use only the evidence below. Do not invent details.
 Ignore empty, missing, or uninformative fields.
 
-Recommended item: "{item_title}"
-User history:
-{history}
-User preference evidence:
-{user_interest}
-Item feature evidence:
-{item_feature}
+User preference evidence and item feature evidence are the most important evidence. You should prioritize them over generic wording.
 
-Write a detailed English explanation of why this item matches this user.
+Write a detailed English explanation of why this item matches the user.
+Refer to the user directly as "the user".
 When possible, use both user-side and item-side evidence in a balanced way.
 If the user-side evidence is weak or mismatched, do not force a connection; rely on the supported item-side evidence instead.
+When the item feature evidence contains different kinds of item traits, you may describe them in separate paragraphs or sections.
 Integrate the matching analysis naturally into the explanation.
 You may use more than one paragraph when it makes the explanation clearer.
 Use concrete wording, reuse supported evidence terms, and avoid boilerplate, unsupported analogies, unsupported traits, and repetition.
-
-Return only:
-answer: <explanation>"""
-
-
-ITEM_ANCHORED_PROMPT_TEMPLATE = """You are writing a high-quality recommendation explanation.
-Use only the evidence below. Do not invent facts.
-Ignore empty, missing, or uninformative fields.
 
 Recommended item: "{item_title}"
 User history:
@@ -175,19 +163,11 @@ User preference evidence:
 Item feature evidence:
 {item_feature}
 
-Write a detailed English explanation of why this item matches this user.
-Use the item-side evidence as the primary anchor, and mention a user-side cue only when the match is explicit.
-Integrate the matching analysis naturally into the explanation.
-You may use more than one paragraph when it makes the explanation clearer.
-Use concrete wording, reuse supported evidence terms, and avoid boilerplate, unsupported analogies, unsupported traits, and repetition.
-
 Return only:
 answer: <explanation>"""
 
 
-def _get_prompt_template(style: str) -> str:
-    if style == "item_anchored":
-        return ITEM_ANCHORED_PROMPT_TEMPLATE
+def _get_prompt_template() -> str:
     return JOINT_BALANCED_PROMPT_TEMPLATE
 
 
@@ -390,7 +370,7 @@ def _merge_item_feature_maps(paths: List[str], max_chars: int) -> Dict[int, str]
         single_map = _load_item_feature_map(path, max_chars)
         for item_id, text in single_map.items():
             merged.setdefault(item_id, [])
-            merged[item_id].append(f"{source}: {format_item_feature_summary(text)}")
+            merged[item_id].append(f"{source} feature: {format_item_feature_summary(text)}")
     return {item_id: _clip_text("\n".join(parts), max_chars) for item_id, parts in merged.items()}
 
 
@@ -536,7 +516,7 @@ def generate_pseudo_gold(args):
     kept_item_ids = top_ids_by_pct(all_item_ids, args.item_top_pct, activity_map=item_activity, strategy=args.subset_strategy)
     kept_users_sorted = sorted(kept_user_ids)
 
-    prompt_template = _get_prompt_template(args.teacher_style)
+    prompt_template = _get_prompt_template()
     jobs = list(
         _build_jobs(
             kept_users_sorted,
@@ -569,7 +549,6 @@ if __name__ == "__main__":
     parser.add_argument("--batch_size", type=int, default=200)
     parser.add_argument("--output_dir", type=str, default="outputs")
     parser.add_argument("--output_file", type=str, default="pseudo_gold_joint_gen1.csv")
-    parser.add_argument("--teacher_style", type=str, default="joint_balanced", choices=["joint_balanced", "item_anchored"])
     parser.add_argument("--api_port", type=int, default=6013)
     parser.add_argument("--api_model_name", type=str, default="pseudo_gold_teacher")
     parser.add_argument("--text_infer_backend", type=str, default="vllm", choices=["api", "vllm"])
@@ -585,9 +564,9 @@ if __name__ == "__main__":
     parser.add_argument("--user_interest_files", type=str, nargs="*", default=[])
     parser.add_argument("--item_feature_file", type=str, default="")
     parser.add_argument("--item_feature_files", type=str, nargs="*", default=[])
-    parser.add_argument("--max_history_items", type=int, default=30)
-    parser.add_argument("--max_user_interest_chars", type=int, default=600)
-    parser.add_argument("--max_item_feature_chars", type=int, default=800)
+    parser.add_argument("--max_history_items", type=int, default=16)
+    parser.add_argument("--max_user_interest_chars", type=int, default=1024)
+    parser.add_argument("--max_item_feature_chars", type=int, default=1024)
     parser.add_argument("--meta_item_file", type=str, default="data/meta_item.csv")
     parser.add_argument("--history_file", type=str, default="data/history.csv")
     parser.add_argument("--recommendation_file", type=str, default="data/amazon_industrial_and_scientific_top10.txt")

@@ -9,14 +9,30 @@ from collections import Counter
 from typing import Dict, List
 
 import pandas as pd
+from tqdm import tqdm
 
-from call_llm_local import call_llm_no_image_batch
+from call_llm_local import (
+    call_llm_no_image_batch,
+    close_local_vllm,
+    configure_local_vllm,
+    get_local_vllm_last_stats,
+    is_local_vllm_enabled,
+    warmup_local_vllm,
+)
 from summary_utils import format_item_feature_summary, format_user_preference_summary
 
 
 DEFAULT_DATASET = "Video_Games"
 _PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
 _RANGE_RE = re.compile(r".*_(\d+)_(\d+)\.[^.]+$")
+_TARGET_KIND_ALIASES = {
+    "user": "user_interest",
+    "user_interest": "user_interest",
+    "item": "item_feature",
+    "item_feature": "item_feature",
+    "joint": "joint",
+    "user_interest_and_item_feature": "joint",
+}
 _STOPWORDS = {
     "the", "a", "an", "and", "or", "for", "to", "of", "in", "on", "with", "by",
     "from", "at", "into", "per", "pack", "set", "black", "blue", "red", "white",
@@ -51,6 +67,19 @@ def _dataset_slug(dataset: str) -> str:
     return str(dataset or "").strip().lower()
 
 
+def _resolve_target_kinds(values: List[str]) -> List[str]:
+    raw_values = values or ["user_interest", "item_feature", "joint"]
+    resolved = []
+    seen = set()
+    for value in raw_values:
+        key = _TARGET_KIND_ALIASES.get(str(value or "").strip().lower())
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        resolved.append(key)
+    return resolved or ["user_interest", "item_feature", "joint"]
+
+
 def _with_dataset_subdir(path: str, dataset: str) -> str:
     p = str(path or "").strip()
     if (not p) or os.path.isabs(p):
@@ -79,9 +108,35 @@ def _resolve_external_output_path(path: str, dataset: str) -> str:
     return p
 
 
+def _resolve_recommendation_file(path: str, dataset: str) -> str:
+    p = _with_dataset_subdir(path, dataset)
+    if p and os.path.exists(p):
+        return p
+
+    candidates = [
+        os.path.join("data", dataset, f"{dataset}_top10.txt"),
+        os.path.join("data", dataset, f"{dataset.lower()}_top10.txt"),
+        os.path.join("data", dataset, "top10.txt"),
+        p,
+    ]
+    seen = set()
+    for candidate in candidates:
+        if not candidate:
+            continue
+        norm = candidate.replace("\\", "/")
+        if norm in seen:
+            continue
+        seen.add(norm)
+        if os.path.exists(candidate):
+            return candidate
+    return p
+
+
 def _apply_dataset_paths(args):
     for key in ["review_file", "meta_item_file", "history_file", "output_dir"]:
         setattr(args, key, _with_dataset_subdir(getattr(args, key), args.dataset))
+    if hasattr(args, "recommendation_file"):
+        args.recommendation_file = _resolve_recommendation_file(args.recommendation_file, args.dataset)
     args.user_interest_file = _resolve_external_output_path(args.user_interest_file, args.dataset)
     args.user_interest_files = [
         _resolve_external_output_path(path, args.dataset)
@@ -119,7 +174,27 @@ def _clip_text(text: str, max_chars: int) -> str:
     text = str(text or "").strip()
     if max_chars <= 0 or len(text) <= max_chars:
         return text
-    return text[:max_chars].rstrip() + " ..."
+    if max_chars <= 4:
+        return text[:max_chars].rstrip()
+    return text[:max_chars - 4].rstrip() + " ..."
+
+
+def _merge_balanced_feature_parts(parts: List[str], max_chars: int) -> str:
+    valid_parts = [str(part or "").strip() for part in parts if str(part or "").strip()]
+    if not valid_parts:
+        return ""
+    merged = "\n".join(valid_parts)
+    if max_chars <= 0 or len(merged) <= max_chars:
+        return merged
+    sep_total = max(0, len(valid_parts) - 1)
+    available = max(1, max_chars - sep_total)
+    base = max(1, available // len(valid_parts))
+    rem = available % len(valid_parts)
+    clipped_parts = []
+    for idx, part in enumerate(valid_parts):
+        budget = base + (1 if idx < rem else 0)
+        clipped_parts.append(_clip_text(part, budget))
+    return "\n".join(clipped_parts)
 
 
 def _clean_user_profile_text(text: str) -> str:
@@ -131,8 +206,7 @@ def _clean_user_profile_text(text: str) -> str:
         "",
         text,
     ).strip()
-    text = re.sub(r"\s+", " ", text).strip()
-    return "" if text.lower() == "nan" else text
+    return re.sub(r"\s+", " ", text).strip()
 
 
 def _normalize_csv_text(value) -> str:
@@ -182,35 +256,11 @@ def _is_usable_explain_text(text: str) -> bool:
     return True
 
 
-def _clean_item_feature_text(text: str, max_chars: int) -> str:
+def _clean_item_feature_text(text: str, max_chars: int = 0) -> str:
     text = format_item_feature_summary(text)
     if not text:
         return ""
-    cleaned_lines = []
-    banned_fragments = [
-        "based on the provided review data",
-        "to process the item features",
-        "here is the summarized list",
-        "the image provided does not contain any direct visual information",
-        "the image provided does not contain",
-        "i will summarize the key points",
-        "i will summarize",
-    ]
-    for raw_line in text.splitlines():
-        line = _normalize_csv_text(raw_line)
-        if not line:
-            continue
-        lower = line.lower()
-        if any(fragment in lower for fragment in banned_fragments):
-            continue
-        if lower.startswith("image:") and (
-            "does not contain" in lower or
-            "not directly related" in lower
-        ):
-            continue
-        cleaned_lines.append(line)
-    cleaned = "\n".join(cleaned_lines).strip()
-    return _clip_text(cleaned, max_chars) if cleaned else ""
+    return _clip_text(text, max_chars) if max_chars and max_chars > 0 else text
 
 
 def _tokenize_for_match(text: str):
@@ -441,22 +491,23 @@ def _extract_answer(text: str) -> str:
 
 def _build_user_interest_prompt(item_title: str, history_str: str, user_interest: str) -> str:
     return (
-        "You are writing a recommendation explanation.\n"
+        "You are writing a high-quality recommendation explanation.\n"
         "Use only the evidence below. Do not invent details.\n"
         "Ignore empty, missing, or uninformative fields.\n\n"
+        "Write a detailed English explanation of why this item matches the user.\n"
+        "Refer to the user directly as \"the user\".\n"
+        "User preference evidence is the most important evidence in this explanation.\n"
+        "The explanation must explicitly connect the recommendation to the provided user preference evidence whenever that evidence is informative.\n"
+        "Do not rely mainly on generic history patterns when clear user preference evidence is available.\n"
+        "If the user-side evidence is weak or mismatched, keep the explanation conservative instead of forcing a connection.\n"
+        "Integrate the matching analysis naturally into the explanation.\n"
+        "You may use more than one paragraph when it makes the explanation clearer.\n"
+        "Use concrete wording, reuse supported evidence terms, and avoid boilerplate, unsupported analogies, unsupported traits, and repetition.\n\n"
         f"Recommended item: \"{item_title}\"\n"
         "User history:\n"
         f"{history_str}\n"
         "User preference evidence:\n"
         f"{user_interest}\n\n"
-        "Write a detailed English explanation of why this item fits the user.\n"
-        "Use the user-side evidence when it is clearly informative.\n"
-        "If the user-side evidence is weak or mismatched, keep the explanation conservative instead of forcing a connection.\n"
-        "Integrate the matching analysis naturally into the explanation.\n"
-        "Do not compress the explanation into a single short sentence when more grounded detail is available.\n"
-        "When possible, explain both what in the user's preferences matches and why the item could still be useful or appealing in practice.\n"
-        "You may use more than one paragraph when it makes the explanation clearer.\n"
-        "Use concrete wording, reuse supported evidence terms, and avoid boilerplate, unsupported analogies, unsupported traits, and repetition.\n\n"
         "Return only:\n"
         "answer: <explanation>"
     )
@@ -464,21 +515,21 @@ def _build_user_interest_prompt(item_title: str, history_str: str, user_interest
 
 def _build_item_feature_prompt(item_title: str, history_str: str, item_feature: str) -> str:
     return (
-        "You are writing a recommendation explanation.\n"
+        "You are writing a high-quality recommendation explanation.\n"
         "Use only the evidence below. Do not invent details.\n"
         "Ignore empty, missing, or uninformative fields.\n\n"
+        "Write a detailed English explanation of why this item matches the user.\n"
+        "Refer to the user directly as \"the user\".\n"
+        "Use the item-side evidence as the primary anchor.\n"
+        "When the item feature evidence contains different kinds of item traits, you may describe them in separate paragraphs or sections.\n"
+        "Integrate the matching analysis naturally into the explanation.\n"
+        "You may use more than one paragraph when it makes the explanation clearer.\n"
+        "Use concrete wording, reuse supported evidence terms, and avoid boilerplate, unsupported analogies, unsupported traits, and repetition.\n\n"
         f"Recommended item: \"{item_title}\"\n"
         "User history:\n"
         f"{history_str}\n"
         "Item feature evidence:\n"
         f"{item_feature}\n\n"
-        "Write a detailed English explanation of why this item fits the user.\n"
-        "Use the item-side evidence as the main support.\n"
-        "Integrate the matching analysis naturally into the explanation.\n"
-        "Do not compress the explanation into a single short sentence when more grounded detail is available.\n"
-        "When possible, explain both the most relevant item traits and why those traits could be useful or appealing in practice.\n"
-        "You may use more than one paragraph when it makes the explanation clearer.\n"
-        "Use concrete wording, reuse supported evidence terms, and avoid boilerplate, unsupported analogies, unsupported traits, and repetition.\n\n"
         "Return only:\n"
         "answer: <explanation>"
     )
@@ -486,9 +537,18 @@ def _build_item_feature_prompt(item_title: str, history_str: str, item_feature: 
 
 def _build_joint_prompt(item_title: str, history_str: str, user_interest: str, item_feature: str) -> str:
     return (
-        "You are writing a recommendation explanation.\n"
+        "You are writing a high-quality recommendation explanation.\n"
         "Use only the evidence below. Do not invent details.\n"
         "Ignore empty, missing, or uninformative fields.\n\n"
+        "User preference evidence and item feature evidence are the most important evidence. You should prioritize them over generic wording.\n\n"
+        "Write a detailed English explanation of why this item matches the user.\n"
+        "Refer to the user directly as \"the user\".\n"
+        "When possible, use both user-side and item-side evidence in a balanced way.\n"
+        "If the user-side evidence is weak or mismatched, do not force a connection; rely on the supported item-side evidence instead.\n"
+        "When the item feature evidence contains different kinds of item traits, you may describe them in separate paragraphs or sections.\n"
+        "Integrate the matching analysis naturally into the explanation.\n"
+        "You may use more than one paragraph when it makes the explanation clearer.\n"
+        "Use concrete wording, reuse supported evidence terms, and avoid boilerplate, unsupported analogies, unsupported traits, and repetition.\n\n"
         f"Recommended item: \"{item_title}\"\n"
         "User history:\n"
         f"{history_str}\n"
@@ -496,17 +556,41 @@ def _build_joint_prompt(item_title: str, history_str: str, user_interest: str, i
         f"{user_interest}\n"
         "Item feature evidence:\n"
         f"{item_feature}\n\n"
-        "Write a detailed English explanation of why this item fits the user.\n"
-        "When possible, use both user-side and item-side evidence in a balanced way.\n"
-        "If the user-side evidence is weak or mismatched, do not force a connection; rely on the supported item-side evidence instead.\n"
-        "Integrate the matching analysis naturally into the explanation.\n"
-        "Do not compress the explanation into a single short sentence when more grounded detail is available.\n"
-        "When possible, explain both the user-side match and the item-side evidence, and clarify why the recommendation could be useful or appealing in practice.\n"
-        "You may use more than one paragraph when it makes the explanation clearer.\n"
-        "Use concrete wording, reuse supported evidence terms, and avoid boilerplate, unsupported analogies, unsupported traits, and repetition.\n\n"
         "Return only:\n"
         "answer: <explanation>"
     )
+
+
+def _prompt_to_sft_fields(prompt: str) -> Dict[str, str]:
+    text = str(prompt or "").strip()
+    if not text:
+        return {"system": "", "instruction": "", "input": ""}
+    lines = text.splitlines()
+    system = lines[0].strip() if lines else ""
+    system = re.sub(r"(?i)\bhigh-quality\s+", "", system).strip()
+    body = "\n".join(lines[1:]).strip()
+    body = re.sub(r"\n\s*Return only:\s*\n\s*answer:\s*<explanation>\s*$", "", body, flags=re.I).strip()
+    markers = [
+        'Recommended item: "',
+        "Recommended item:",
+    ]
+    split_idx = -1
+    for marker in markers:
+        idx = body.find(marker)
+        if idx >= 0:
+            split_idx = idx
+            break
+    if split_idx >= 0:
+        instruction = body[:split_idx].strip()
+        input_text = body[split_idx:].strip()
+    else:
+        instruction = body.strip()
+        input_text = ""
+    return {
+        "system": system,
+        "instruction": instruction,
+        "input": input_text,
+    }
 
 
 def _generate_outputs_with_llm(examples: List[Dict], api_port: int, api_model_name: str, infer_backend: str, batch_size: int, desc: str):
@@ -514,7 +598,9 @@ def _generate_outputs_with_llm(examples: List[Dict], api_port: int, api_model_na
         return []
     prompts = [example["prompt"] for example in examples]
     outputs = []
-    for start in range(0, len(prompts), max(1, batch_size)):
+    total_batches = (len(prompts) + max(1, batch_size) - 1) // max(1, batch_size)
+    progress = tqdm(range(0, len(prompts), max(1, batch_size)), total=total_batches, desc=f"[LLM] {desc}", unit="batch")
+    for start in progress:
         batch = prompts[start:start + max(1, batch_size)]
         batch_outputs = call_llm_no_image_batch(
             batch,
@@ -523,11 +609,18 @@ def _generate_outputs_with_llm(examples: List[Dict], api_port: int, api_model_na
             infer_backend=infer_backend,
         )
         outputs.extend(batch_outputs)
+        if is_local_vllm_enabled(infer_backend):
+            stats = get_local_vllm_last_stats()
+            if stats:
+                progress.set_postfix_str(
+                    f"tok/s in={stats.get('prompt_tok_s', 0.0):.0f} "
+                    f"out={stats.get('output_tok_s', 0.0):.0f} "
+                    f"total={stats.get('total_tok_s', 0.0):.0f} "
+                    f"cum={stats.get('cum_total_tok_s', 0.0):.0f}"
+                )
     filtered = []
     for example, output in zip(examples, outputs):
-        answer = _clean_explain_text(_extract_answer(output))
-        if not _is_usable_explain_text(answer):
-            continue
+        answer = _extract_answer(output).strip()
         filtered.append(
             {
                 "instruction": example["instruction"],
@@ -565,8 +658,6 @@ def _generate_outputs_with_templates(examples: List[Dict], desc: str):
             example.get("user_interest_sources", {}),
             example.get("item_feature_sources", {}),
         )
-        if not _is_usable_explain_text(answer):
-            continue
         out.append(
             {
                 "instruction": example["instruction"],
@@ -583,10 +674,40 @@ def _format_user_profile_text(text: str, max_chars: int) -> str:
     cleaned = _clean_user_profile_text(text)
     if not cleaned:
         return ""
-    structured = format_user_preference_summary(cleaned)
-    if structured:
-        return _clip_text(structured, max_chars)
     return _clip_text(cleaned, max_chars)
+
+
+def _extract_interest_entries(text: str) -> List[str]:
+    raw_text = str(text or "").replace("\\n", "\n").replace("\r", "\n").strip()
+    if not raw_text or raw_text.lower() == "nan":
+        return []
+    entries: List[str] = []
+    for raw_line in raw_text.split("\n"):
+        line = str(raw_line).strip()
+        if not line:
+            continue
+        line = re.sub(r"(?im)^\s*(user_interest|review_interest|history_interest)\s*:\s*", "", line).strip()
+        line = re.sub(r"(?im)^\s*interest[_ -]*\d+\s*:\s*", "", line).strip()
+        line = re.sub(r"\s+", " ", line).strip(" \"'")
+        if line and line.lower() != "nan":
+            entries.append(line)
+    return entries
+
+
+def _format_interest_entries(entries: List[str], max_chars: int) -> str:
+    seen = set()
+    cleaned = []
+    for entry in entries:
+        norm = re.sub(r"\s+", " ", str(entry or "")).strip()
+        key = norm.lower()
+        if not norm or key in seen:
+            continue
+        seen.add(key)
+        cleaned.append(norm)
+    if not cleaned:
+        return ""
+    text = "\n".join(f"interest_{idx}: {entry}" for idx, entry in enumerate(cleaned, start=1))
+    return _clip_text(text, max_chars)
 
 
 def _read_user_history(path: str) -> Dict[int, List[int]]:
@@ -701,56 +822,40 @@ def _load_user_interest_map(path: str, max_chars: int) -> Dict[int, str]:
     df = pd.read_csv(path)
     if "user_id" not in df.columns:
         return {}
-    value_cols = [c for c in [
-        "interest",
-        "user_interest",
-        "answer",
-        "cot",
-        "user_cot",
-        "review_interest",
-        "history_interest",
-        "review",
-        "explain",
-    ] if c in df.columns]
-    out: Dict[int, str] = {}
+    value_cols = [
+        c for c in ["interest", "user_interest", "review_interest", "history_interest", "explain", "summary"]
+        if c in df.columns
+    ]
+    if not value_cols and ("review_interest" not in df.columns and "history_interest" not in df.columns):
+        return {}
+    out = {}
     for _, row in df.iterrows():
         try:
             user_id = int(row["user_id"])
         except Exception:
             continue
-        if "interest" in df.columns:
-            interest = _format_user_profile_text(row.get("interest", ""), max_chars)
-            if interest:
-                out[user_id] = interest
-                continue
         if "user_interest" in df.columns:
-            user_interest = _format_user_profile_text(row.get("user_interest", ""), max_chars)
-            if user_interest:
-                out[user_id] = user_interest
-                continue
-
-        review_interest = _clean_user_profile_text(row.get("review_interest", ""))
-        history_interest = _clean_user_profile_text(row.get("history_interest", ""))
-        if review_interest or history_interest:
-            merged = "\n".join(
-                part for part in [
-                    f"review_interest: {review_interest}" if review_interest else "",
-                    f"history_interest: {history_interest}" if history_interest else "",
-                ]
-                if part
-            )
-            formatted = _format_user_profile_text(merged, max_chars)
+            formatted = _format_user_profile_text(row.get("user_interest", ""), max_chars)
             if formatted:
                 out[user_id] = formatted
                 continue
 
+        review_interest = _clean_user_profile_text(row.get("review_interest", ""))
+        history_interest = _clean_user_profile_text(row.get("history_interest", ""))
+        if review_interest:
+            merged = "\n".join(
+                [
+                    f"review_interest: {review_interest}" if review_interest else "",
+                    f"history_interest: {history_interest}" if history_interest else "",
+                ]
+            ).strip()
+            out[user_id] = _clip_text(merged, max_chars)
+            continue
         for col in value_cols:
-            val = str(row.get(col, "")).strip()
-            if val and val.lower() != "nan":
-                formatted = _format_user_profile_text(val, max_chars)
-                if formatted:
-                    out[user_id] = formatted
-                    break
+            formatted = _format_user_profile_text(row.get(col, ""), max_chars)
+            if formatted:
+                out[user_id] = formatted
+                break
     return out
 
 
@@ -779,25 +884,26 @@ def _load_user_interest_source_maps(paths: List[str], max_chars: int) -> Dict[in
 
 
 def _merge_user_interest_maps(paths: List[str], max_chars: int) -> Dict[int, str]:
-    merged: Dict[int, List[str]] = {}
+    merged: Dict[int, str] = {}
     for path in paths:
-        source = _interest_source_name(path)
         single = _load_user_interest_map(path, max_chars)
         for user_id, text in single.items():
-            merged.setdefault(user_id, [])
-            if source == "user_interest":
-                merged[user_id].append(text)
-            else:
-                merged[user_id].append(f"{source}: {text}")
-    out = {}
-    for user_id, parts in merged.items():
-        cleaned_parts = [
-            part for part in parts
-            if part and ("nan" not in part.lower())
-        ]
-        if cleaned_parts:
-            out[user_id] = "\n".join(cleaned_parts)
-    return out
+            prev = merged.get(user_id, "")
+            if not prev:
+                merged[user_id] = text
+                continue
+            if ("review_interest:" in prev and "history_interest:" in prev) and (
+                "review_interest:" not in text and "history_interest:" not in text
+            ):
+                continue
+            if ("review_interest:" in text or "history_interest:" in text) and (
+                "review_interest:" not in prev and "history_interest:" not in prev
+            ):
+                merged[user_id] = text
+                continue
+            if len(text) > len(prev):
+                merged[user_id] = text
+    return merged
 
 
 def _load_user_interest_rows(path: str, max_chars: int) -> List[Dict]:
@@ -1001,8 +1107,22 @@ def _merge_item_feature_maps(paths: List[str], max_chars: int) -> Dict[int, str]
         single = _load_single_item_feature_map(path, max_chars)
         for item_id, text in single.items():
             merged.setdefault(item_id, [])
-            merged[item_id].append(f"{source}: {text}")
-    return {item_id: "\n".join(parts) for item_id, parts in merged.items() if parts}
+            merged[item_id].append(f"{source} feature: {format_item_feature_summary(text)}")
+    out = {}
+    for item_id, parts in merged.items():
+        cleaned_parts = []
+        seen = set()
+        for part in parts:
+            if not part:
+                continue
+            key = re.sub(r"\s+", " ", part).strip().lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            cleaned_parts.append(part)
+        if cleaned_parts:
+            out[item_id] = _clip_text("\n".join(cleaned_parts), max_chars)
+    return out
 
 
 def _build_history_titles(user_hist: Dict[int, List[int]], user_id: int, item_id: int, meta_items: Dict[int, Dict], kept_items: set, max_history_items: int) -> str:
@@ -1042,15 +1162,15 @@ def _build_joint_input(item_title: str, history_str: str, user_interest: str, it
 
 
 def build_datasets(args):
-    review_df = pd.read_csv(args.review_file)
+    target_kinds = set(_resolve_target_kinds(args.target_kinds))
     meta_item_df = pd.read_csv(args.meta_item_file)
     meta_items = meta_item_df.set_index("item_id")[["title"]].fillna("").to_dict("index")
-    title_to_item_id = {}
-    for item_id, meta in meta_items.items():
-        title = str(meta.get("title", "")).strip()
-        if title and title not in title_to_item_id:
-            title_to_item_id[title] = item_id
     user_hist = _read_user_history(args.history_file)
+    user_recommend_items: Dict[int, List[int]] = {}
+    with open(args.recommendation_file, "r", encoding="utf-8") as f:
+        for line in f:
+            user_id_str, items_str = line.split("\t")
+            user_recommend_items[int(user_id_str)] = [int(x) for x in items_str.split(" ") if x]
 
     kept_users, kept_items = _compute_top_ids(
         user_hist,
@@ -1064,14 +1184,9 @@ def build_datasets(args):
     if args.user_interest_file:
         user_interest_paths.append(args.user_interest_file)
     if not user_interest_paths:
-        auto_path = _locate_combined_output(args.user_interest_prefix, args.user_interest_suffix, start_idx_plus_1=1)
+        auto_path = _locate_combined_output(args.review_interest_prefix, args.user_interest_suffix, start_idx_plus_1=1)
         if auto_path:
             user_interest_paths.append(auto_path)
-    if not user_interest_paths:
-        for prefix in [args.review_interest_prefix, args.history_interest_prefix]:
-            auto_path = _locate_combined_output(prefix, args.user_interest_suffix, start_idx_plus_1=1)
-            if auto_path:
-                user_interest_paths.append(auto_path)
     user_interest_paths = [path for path in user_interest_paths if path]
     if not user_interest_paths:
         raise FileNotFoundError(
@@ -1108,84 +1223,18 @@ def build_datasets(args):
     item_feature_examples = []
     joint_examples = []
 
-    if user_interest_supervision_rows or item_feature_supervision_rows or joint_supervision_rows:
-        for row in user_interest_supervision_rows:
-            user_id = row["user_id"]
-            item_id = row["item_id"]
-            if user_id not in kept_users or item_id not in kept_items:
-                continue
-            item_title = row["item_title"] or meta_items.get(item_id, {}).get("title", "")
-            if not item_title:
-                continue
-            history_str = row["history_str"] or _build_history_titles(
-                user_hist, user_id, item_id, meta_items, kept_items, args.max_history_items
-            )
-            target = row["target"]
-            user_interest = user_interest_map.get(user_id, "")
-            if user_interest:
-                input_text = _build_basic_input(item_title, history_str)
-                _append_example(
-                    user_interest_examples,
-                    "Write a detailed English explanation of why this item fits the user.",
-                    "Use the user preference evidence when it is clearly informative. If it is weak or mismatched, keep the explanation conservative instead of forcing a connection. Integrate the matching analysis naturally into the explanation. You may use more than one paragraph when it makes the explanation clearer.",
-                    input_text,
-                    target,
-                )
-
-        for row in item_feature_supervision_rows:
-            user_id = row["user_id"]
-            item_id = row["item_id"]
-            if user_id not in kept_users or item_id not in kept_items:
-                continue
-            item_title = row["item_title"] or meta_items.get(item_id, {}).get("title", "")
-            item_feature = item_feature_map.get(item_id, "")
-            if (not item_title) or (not item_feature):
-                continue
-            history_str = row["history_str"] or _build_history_titles(
-                user_hist, user_id, item_id, meta_items, kept_items, args.max_history_items
-            )
-            input_text = _build_basic_input(item_title, history_str)
-            _append_example(
-                item_feature_examples,
-                "Write a detailed English explanation of why this item fits the user.",
-                "Use the item feature summary as the main support. Integrate the matching analysis naturally into the explanation. You may use more than one paragraph when it makes the explanation clearer.",
-                input_text,
-                row["target"],
-            )
-
-        for row in joint_supervision_rows:
-            user_id = row["user_id"]
-            item_id = row["item_id"]
-            if user_id not in kept_users or item_id not in kept_items:
-                continue
-            item_title = row["item_title"] or meta_items.get(item_id, {}).get("title", "")
-            user_interest = user_interest_map.get(user_id, "")
-            item_feature = item_feature_map.get(item_id, "")
-            if (not item_title) or (not user_interest) or (not item_feature):
-                continue
-            history_str = row["history_str"] or _build_history_titles(
-                user_hist, user_id, item_id, meta_items, kept_items, args.max_history_items
-            )
-            input_text = _build_joint_input(item_title, history_str, user_interest, item_feature)
-            _append_example(
-                joint_examples,
-                "Write a detailed English explanation of why this item fits the user.",
-                "When possible, use both user preference evidence and item feature evidence in a balanced way. If the user-side evidence is weak or mismatched, do not force a connection; rely on the supported item-side evidence instead. Integrate the matching analysis naturally into the explanation. You may use more than one paragraph when it makes the explanation clearer.",
-                input_text,
-                row["target"],
-            )
-    else:
-        user_interest_jobs = []
-        item_feature_jobs = []
-        joint_jobs = []
-        for _, row in review_df.iterrows():
-            try:
-                user_id = int(row["user_id"])
-                item_id = int(row["item_id"])
-            except Exception:
-                continue
-            if user_id not in kept_users or item_id not in kept_items:
-                continue
+    user_interest_jobs = []
+    item_feature_jobs = []
+    joint_jobs = []
+    for user_id in tqdm(sorted(kept_users), total=len(kept_users), desc="[Build Jobs]", unit="user"):
+        items = user_hist.get(user_id, [])
+        if not items:
+            continue
+        rec_list = user_recommend_items.get(user_id, [])[:10]
+        candidates = [item_id for item_id in rec_list if item_id in kept_items and item_id in meta_items]
+        if not candidates:
+            continue
+        for item_id in candidates:
             item_title = meta_items.get(item_id, {}).get("title", "")
             if not item_title:
                 continue
@@ -1194,87 +1243,95 @@ def build_datasets(args):
             )
             user_interest = user_interest_map.get(user_id, "")
             item_feature = item_feature_map.get(item_id, "")
-            if user_interest:
-                input_text = _build_basic_input(item_title, history_str)
+            if ("user_interest" in target_kinds) and user_interest:
+                prompt = _build_user_interest_prompt(item_title, history_str, user_interest)
+                sft_fields = _prompt_to_sft_fields(prompt)
                 user_interest_jobs.append(
                     {
                         "kind": "user",
-                        "instruction": "Write a detailed English explanation of why this item fits the user.",
-                        "system": "Use the user preference evidence when it is clearly informative. If it is weak or mismatched, keep the explanation conservative instead of forcing a connection. Integrate the matching analysis naturally into the explanation. You may use more than one paragraph when it makes the explanation clearer.",
-                        "input": input_text,
+                        "instruction": sft_fields["instruction"],
+                        "system": sft_fields["system"],
+                        "input": sft_fields["input"],
                         "item_title": item_title,
                         "history_str": history_str,
                         "user_interest": user_interest,
                         "user_interest_sources": user_interest_source_map.get(user_id, {}),
-                        "prompt": _build_user_interest_prompt(item_title, history_str, user_interest),
+                        "prompt": prompt,
                     }
                 )
-            if item_feature:
-                input_text = _build_basic_input(item_title, history_str)
+            if ("item_feature" in target_kinds) and item_feature:
+                prompt = _build_item_feature_prompt(item_title, history_str, item_feature)
+                sft_fields = _prompt_to_sft_fields(prompt)
                 item_feature_jobs.append(
                     {
                         "kind": "item",
-                        "instruction": "Write a detailed English explanation of why this item fits the user.",
-                        "system": "Use the item feature summary as the main support. Integrate the matching analysis naturally into the explanation. You may use more than one paragraph when it makes the explanation clearer.",
-                        "input": input_text,
+                        "instruction": sft_fields["instruction"],
+                        "system": sft_fields["system"],
+                        "input": sft_fields["input"],
                         "item_title": item_title,
                         "history_str": history_str,
                         "item_feature": item_feature,
                         "item_feature_sources": item_feature_source_map.get(item_id, {}),
-                        "prompt": _build_item_feature_prompt(item_title, history_str, item_feature),
+                        "prompt": prompt,
                     }
                 )
-            if user_interest and item_feature:
-                input_text = _build_joint_input(item_title, history_str, user_interest, item_feature)
+            if ("joint" in target_kinds) and user_interest and item_feature:
+                prompt = _build_joint_prompt(item_title, history_str, user_interest, item_feature)
+                sft_fields = _prompt_to_sft_fields(prompt)
                 joint_jobs.append(
                     {
                         "kind": "joint",
-                        "instruction": "Write a detailed English explanation of why this item fits the user.",
-                        "system": "When possible, use both user preference evidence and item feature evidence in a balanced way. If the user-side evidence is weak or mismatched, do not force a connection; rely on the supported item-side evidence instead. Integrate the matching analysis naturally into the explanation. You may use more than one paragraph when it makes the explanation clearer.",
-                        "input": input_text,
+                        "instruction": sft_fields["instruction"],
+                        "system": sft_fields["system"],
+                        "input": sft_fields["input"],
                         "item_title": item_title,
                         "history_str": history_str,
                         "user_interest": user_interest,
                         "item_feature": item_feature,
                         "user_interest_sources": user_interest_source_map.get(user_id, {}),
                         "item_feature_sources": item_feature_source_map.get(item_id, {}),
-                        "prompt": _build_joint_prompt(item_title, history_str, user_interest, item_feature),
+                        "prompt": prompt,
                     }
                 )
 
-        if args.input_only:
-            user_interest_examples = _convert_jobs_to_input_only(user_interest_jobs, "user_interest")
-            item_feature_examples = _convert_jobs_to_input_only(item_feature_jobs, "item_feature")
-            joint_examples = _convert_jobs_to_input_only(joint_jobs, "joint")
-        elif args.text_infer_backend == "template":
-            user_interest_examples = _generate_outputs_with_templates(user_interest_jobs, "user_interest")
-            item_feature_examples = _generate_outputs_with_templates(item_feature_jobs, "item_feature")
-            joint_examples = _generate_outputs_with_templates(joint_jobs, "joint")
-        else:
-            user_interest_examples = _generate_outputs_with_llm(
-                user_interest_jobs,
-                args.user_interest_api_port,
-                args.user_interest_api_model_name,
-                args.text_infer_backend,
-                args.llm_batch_size,
-                "user_interest",
-            )
-            item_feature_examples = _generate_outputs_with_llm(
-                item_feature_jobs,
-                args.item_feature_api_port,
-                args.item_feature_api_model_name,
-                args.text_infer_backend,
-                args.llm_batch_size,
-                "item_feature",
-            )
-            joint_examples = _generate_outputs_with_llm(
-                joint_jobs,
-                args.joint_api_port,
-                args.joint_api_model_name,
-                args.text_infer_backend,
-                args.llm_batch_size,
-                "joint",
-            )
+    print(
+        f"[Jobs] user_interest={len(user_interest_jobs)} "
+        f"item_feature={len(item_feature_jobs)} joint={len(joint_jobs)}"
+    )
+
+    if args.input_only:
+        user_interest_examples = _convert_jobs_to_input_only(user_interest_jobs, "user_interest")
+        item_feature_examples = _convert_jobs_to_input_only(item_feature_jobs, "item_feature")
+        joint_examples = _convert_jobs_to_input_only(joint_jobs, "joint")
+    elif args.text_infer_backend == "template":
+        user_interest_examples = _generate_outputs_with_templates(user_interest_jobs, "user_interest")
+        item_feature_examples = _generate_outputs_with_templates(item_feature_jobs, "item_feature")
+        joint_examples = _generate_outputs_with_templates(joint_jobs, "joint")
+    else:
+        user_interest_examples = _generate_outputs_with_llm(
+            user_interest_jobs,
+            args.user_interest_api_port,
+            args.user_interest_api_model_name,
+            args.text_infer_backend,
+            args.llm_batch_size,
+            "user_interest",
+        )
+        item_feature_examples = _generate_outputs_with_llm(
+            item_feature_jobs,
+            args.item_feature_api_port,
+            args.item_feature_api_model_name,
+            args.text_infer_backend,
+            args.llm_batch_size,
+            "item_feature",
+        )
+        joint_examples = _generate_outputs_with_llm(
+            joint_jobs,
+            args.joint_api_port,
+            args.joint_api_model_name,
+            args.text_infer_backend,
+            args.llm_batch_size,
+            "joint",
+        )
 
     os.makedirs(args.output_dir, exist_ok=True)
     slug = _dataset_slug(args.dataset)
@@ -1283,27 +1340,36 @@ def build_datasets(args):
         "item_feature": os.path.join(args.output_dir, f"explain_item_feature_{slug}.json"),
         "joint": os.path.join(args.output_dir, f"explain_user_interest_and_item_feature_{slug}.json"),
     }
-    with open(paths["user_interest"], "w", encoding="utf-8") as f:
-        json.dump(user_interest_examples, f, ensure_ascii=False, indent=2)
-    with open(paths["item_feature"], "w", encoding="utf-8") as f:
-        json.dump(item_feature_examples, f, ensure_ascii=False, indent=2)
-    with open(paths["joint"], "w", encoding="utf-8") as f:
-        json.dump(joint_examples, f, ensure_ascii=False, indent=2)
-
-    print(f"[Saved] user_interest={len(user_interest_examples)} -> {paths['user_interest']}")
-    print(f"[Saved] item_feature={len(item_feature_examples)} -> {paths['item_feature']}")
-    print(f"[Saved] joint={len(joint_examples)} -> {paths['joint']}")
+    if "user_interest" in target_kinds:
+        with open(paths["user_interest"], "w", encoding="utf-8") as f:
+            json.dump(user_interest_examples, f, ensure_ascii=False, indent=2)
+        print(f"[Saved] user_interest={len(user_interest_examples)} -> {paths['user_interest']}")
+    if "item_feature" in target_kinds:
+        with open(paths["item_feature"], "w", encoding="utf-8") as f:
+            json.dump(item_feature_examples, f, ensure_ascii=False, indent=2)
+        print(f"[Saved] item_feature={len(item_feature_examples)} -> {paths['item_feature']}")
+    if "joint" in target_kinds:
+        with open(paths["joint"], "w", encoding="utf-8") as f:
+            json.dump(joint_examples, f, ensure_ascii=False, indent=2)
+        print(f"[Saved] joint={len(joint_examples)} -> {paths['joint']}")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--dataset", type=str, default=DEFAULT_DATASET)
+    parser.add_argument(
+        "--target_kinds",
+        nargs="+",
+        default=["user_interest", "item_feature", "joint"],
+        help="Choose which SFT data to generate: user_interest, item_feature, joint",
+    )
     parser.add_argument("--user_top_pct", type=float, default=100.0)
     parser.add_argument("--item_top_pct", type=float, default=100.0)
     parser.add_argument("--subset_strategy", type=str, default="hybrid", choices=["range", "spread", "hybrid"])
     parser.add_argument("--review_file", type=str, default="data/review.csv")
     parser.add_argument("--meta_item_file", type=str, default="data/meta_item.csv")
     parser.add_argument("--history_file", type=str, default="data/history.csv")
+    parser.add_argument("--recommendation_file", type=str, default="data/amazon_industrial_and_scientific_top10.txt")
     parser.add_argument(
         "--user_interest_file",
         type=str,
@@ -1380,6 +1446,13 @@ if __name__ == "__main__":
     parser.add_argument("--text_infer_backend", type=str, default="api", choices=["api", "vllm", "template"])
     parser.add_argument("--llm_batch_size", type=int, default=64)
     parser.add_argument("--input_only", action="store_true", default=False)
+    parser.add_argument("--vllm_model_path", type=str, default="")
+    parser.add_argument("--vllm_tensor_parallel_size", type=int, default=1)
+    parser.add_argument("--vllm_gpu_memory_utilization", type=float, default=0.85)
+    parser.add_argument("--vllm_max_model_len", type=int, default=4096)
+    parser.add_argument("--vllm_max_num_seqs", type=int, default=128)
+    parser.add_argument("--vllm_dtype", type=str, default="auto")
+    parser.add_argument("--vllm_max_new_tokens", type=int, default=512)
     parser.add_argument("--user_interest_api_port", type=int, default=6012)
     parser.add_argument("--user_interest_api_model_name", type=str, default="explain_user_interest")
     parser.add_argument("--item_feature_api_port", type=int, default=6011)
@@ -1391,9 +1464,24 @@ if __name__ == "__main__":
         type=str,
         default="/home/jingxin-wang/paper/explain_agent/code/module6/LLaMA-Factory/data",
     )
-    parser.add_argument("--max_history_items", type=int, default=30)
-    parser.add_argument("--max_user_interest_chars", type=int, default=600)
-    parser.add_argument("--max_item_feature_chars", type=int, default=600)
+    parser.add_argument("--max_history_items", type=int, default=16)
+    parser.add_argument("--max_user_interest_chars", type=int, default=1024)
+    parser.add_argument("--max_item_feature_chars", type=int, default=1024)
     args = parser.parse_args()
     _apply_dataset_paths(args)
-    build_datasets(args)
+    configure_local_vllm(
+        enabled=is_local_vllm_enabled(args.text_infer_backend),
+        model_path=args.vllm_model_path,
+        tensor_parallel_size=args.vllm_tensor_parallel_size,
+        gpu_memory_utilization=args.vllm_gpu_memory_utilization,
+        max_model_len=args.vllm_max_model_len,
+        max_num_seqs=args.vllm_max_num_seqs,
+        dtype=args.vllm_dtype,
+        max_new_tokens=args.vllm_max_new_tokens,
+    )
+    try:
+        if is_local_vllm_enabled(args.text_infer_backend):
+            warmup_local_vllm()
+        build_datasets(args)
+    finally:
+        close_local_vllm()

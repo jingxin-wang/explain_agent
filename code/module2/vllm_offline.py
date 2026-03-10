@@ -6,6 +6,7 @@ from typing import List, Sequence
 import gc
 import math
 import os
+import time
 
 from tqdm import tqdm
 
@@ -44,6 +45,10 @@ class OfflineTextLLM:
             trust_remote_code=True,
         )
         self._tokenizer = self._llm.get_tokenizer()
+        self._last_stats = {}
+        self._cum_prompt_tokens = 0
+        self._cum_output_tokens = 0
+        self._cum_elapsed = 0.0
 
     def close(self) -> None:
         llm = getattr(self, "_llm", None)
@@ -59,6 +64,7 @@ class OfflineTextLLM:
             pass
         self._llm = None
         self._tokenizer = None
+        self._last_stats = {}
         gc.collect()
 
     @staticmethod
@@ -115,16 +121,53 @@ class OfflineTextLLM:
         try:
             for start in range(0, len(prompts), max(1, batch_size)):
                 batch_prompts = list(prompts[start:start + max(1, batch_size)])
+                t0 = time.perf_counter()
                 batch_outputs = self._generate_batch_with_retry(
                     batch_prompts,
                     max_new_tokens=max_new_tokens,
                     temperature=temperature,
                 )
+                elapsed = max(time.perf_counter() - t0, 1e-6)
+                prompt_tokens = sum(self.count_text_tokens(p) for p in batch_prompts)
+                output_tokens = sum(self.count_text_tokens(t) for t in batch_outputs)
+                self._update_stats(prompt_tokens, output_tokens, elapsed)
                 outputs.extend(batch_outputs)
                 progress.update(len(batch_prompts))
+                if show_progress:
+                    stats = self.get_last_stats()
+                    if stats:
+                        progress.set_postfix_str(
+                            f"tok/s in={stats.get('prompt_tok_s', 0.0):.0f} "
+                            f"out={stats.get('output_tok_s', 0.0):.0f} "
+                            f"total={stats.get('total_tok_s', 0.0):.0f} "
+                            f"cum={stats.get('cum_total_tok_s', 0.0):.0f}"
+                        )
         finally:
             progress.close()
         return outputs
+
+    def _update_stats(self, prompt_tokens: int, output_tokens: int, elapsed: float) -> None:
+        self._cum_prompt_tokens += int(prompt_tokens)
+        self._cum_output_tokens += int(output_tokens)
+        self._cum_elapsed += float(elapsed)
+        total_tokens = int(prompt_tokens) + int(output_tokens)
+        cum_total_tokens = self._cum_prompt_tokens + self._cum_output_tokens
+        self._last_stats = {
+            "prompt_tokens": int(prompt_tokens),
+            "output_tokens": int(output_tokens),
+            "total_tokens": total_tokens,
+            "elapsed": float(elapsed),
+            "prompt_tok_s": float(prompt_tokens) / elapsed if elapsed > 0 else 0.0,
+            "output_tok_s": float(output_tokens) / elapsed if elapsed > 0 else 0.0,
+            "total_tok_s": float(total_tokens) / elapsed if elapsed > 0 else 0.0,
+            "cum_prompt_tokens": self._cum_prompt_tokens,
+            "cum_output_tokens": self._cum_output_tokens,
+            "cum_elapsed": self._cum_elapsed,
+            "cum_total_tok_s": float(cum_total_tokens) / self._cum_elapsed if self._cum_elapsed > 0 else 0.0,
+        }
+
+    def get_last_stats(self) -> dict:
+        return dict(self._last_stats)
 
     def _generate_batch_with_retry(
         self,
@@ -223,6 +266,11 @@ class OfflineVisionLLM:
             config.model_path,
             trust_remote_code=True,
         )
+        self._tokenizer = getattr(self._processor, "tokenizer", None)
+        self._last_stats = {}
+        self._cum_prompt_tokens = 0
+        self._cum_output_tokens = 0
+        self._cum_elapsed = 0.0
 
     def close(self) -> None:
         llm = getattr(self, "_llm", None)
@@ -238,6 +286,8 @@ class OfflineVisionLLM:
             pass
         self._llm = None
         self._processor = None
+        self._tokenizer = None
+        self._last_stats = {}
         gc.collect()
 
     @staticmethod
@@ -357,16 +407,64 @@ class OfflineVisionLLM:
         try:
             for start in range(0, len(preloaded), max(1, batch_size)):
                 batch_preloaded = preloaded[start:start + max(1, batch_size)]
+                t0 = time.perf_counter()
                 batch_outputs = self._generate_batch_with_retry(
                     batch_preloaded,
                     max_new_tokens=max_new_tokens,
                     temperature=temperature,
                 )
+                elapsed = max(time.perf_counter() - t0, 1e-6)
+                prompt_tokens = sum(self.count_text_tokens(prompt) for prompt, _ in batch_preloaded)
+                output_tokens = sum(self.count_text_tokens(text) for text in batch_outputs)
+                self._update_stats(prompt_tokens, output_tokens, elapsed)
                 outputs.extend(batch_outputs)
                 progress.update(len(batch_preloaded))
+                stats = self.get_last_stats()
+                if stats:
+                    progress.set_postfix_str(
+                        f"tok/s in={stats.get('prompt_tok_s', 0.0):.0f} "
+                        f"out={stats.get('output_tok_s', 0.0):.0f} "
+                        f"total={stats.get('total_tok_s', 0.0):.0f} "
+                        f"cum={stats.get('cum_total_tok_s', 0.0):.0f}"
+                    )
         finally:
             progress.close()
         return outputs
+
+    def _update_stats(self, prompt_tokens: int, output_tokens: int, elapsed: float) -> None:
+        self._cum_prompt_tokens += int(prompt_tokens)
+        self._cum_output_tokens += int(output_tokens)
+        self._cum_elapsed += float(elapsed)
+        total_tokens = int(prompt_tokens) + int(output_tokens)
+        cum_total_tokens = self._cum_prompt_tokens + self._cum_output_tokens
+        self._last_stats = {
+            "prompt_tokens": int(prompt_tokens),
+            "output_tokens": int(output_tokens),
+            "total_tokens": total_tokens,
+            "elapsed": float(elapsed),
+            "prompt_tok_s": float(prompt_tokens) / elapsed if elapsed > 0 else 0.0,
+            "output_tok_s": float(output_tokens) / elapsed if elapsed > 0 else 0.0,
+            "total_tok_s": float(total_tokens) / elapsed if elapsed > 0 else 0.0,
+            "cum_prompt_tokens": self._cum_prompt_tokens,
+            "cum_output_tokens": self._cum_output_tokens,
+            "cum_elapsed": self._cum_elapsed,
+            "cum_total_tok_s": float(cum_total_tokens) / self._cum_elapsed if self._cum_elapsed > 0 else 0.0,
+        }
+
+    def get_last_stats(self) -> dict:
+        return dict(self._last_stats)
+
+    def count_text_tokens(self, text: str) -> int:
+        tokenizer = getattr(self, "_tokenizer", None)
+        if tokenizer is None or not isinstance(text, str):
+            return 0
+        try:
+            return len(tokenizer.encode(text, add_special_tokens=False))
+        except Exception:
+            try:
+                return len(tokenizer.encode(text))
+            except Exception:
+                return 0
 
     def _generate_batch_with_retry(
         self,

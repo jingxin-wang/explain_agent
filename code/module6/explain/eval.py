@@ -1,4 +1,5 @@
 import argparse
+import ast
 import glob
 import json
 import os
@@ -103,8 +104,8 @@ def _auto_fill_user_interest_files(dataset: str, user_interest_files: Optional[L
         os.path.join(os.path.dirname(__file__), "..", "..", "module2", "output", dataset)
     )
     candidates = [
+        _pick_latest_csv(os.path.join(base_dir, "review_interest_*_points.csv")),
         _pick_latest_csv(os.path.join(base_dir, "review_interest_*.csv")),
-        _pick_latest_csv(os.path.join(base_dir, "history_interest_*.csv")),
     ]
     return [path for path in candidates if path]
 
@@ -130,8 +131,69 @@ def _clean_evidence_text(text: str) -> str:
     return re.sub(r"\s+", " ", s).strip()
 
 
-def _load_user_interest_map(paths: List[str]) -> Dict[int, str]:
-    merged: Dict[int, str] = {}
+def _clip_evidence_text(text: str, max_chars: int) -> str:
+    s = str(text or "").strip()
+    if max_chars <= 0 or len(s) <= max_chars:
+        return s
+    if max_chars <= 4:
+        return s[:max_chars].rstrip()
+    return s[:max_chars - 4].rstrip() + " ..."
+
+
+def _merge_balanced_feature_parts(parts: List[str], max_chars: int) -> str:
+    valid_parts = [str(part or "").strip() for part in parts if str(part or "").strip()]
+    if not valid_parts:
+        return ""
+    merged = "\n".join(valid_parts)
+    if max_chars <= 0 or len(merged) <= max_chars:
+        return merged
+    sep_total = max(0, len(valid_parts) - 1)
+    available = max(1, max_chars - sep_total)
+    base = max(1, available // len(valid_parts))
+    rem = available % len(valid_parts)
+    clipped_parts = []
+    for idx, part in enumerate(valid_parts):
+        budget = base + (1 if idx < rem else 0)
+        clipped_parts.append(_clip_evidence_text(part, budget))
+    return "\n".join(clipped_parts)
+
+
+def _extract_interest_entries(text: str) -> List[str]:
+    raw_text = str(text or "").replace("\\n", "\n").replace("\r", "\n").strip()
+    if not raw_text or raw_text.lower() == "nan":
+        return []
+    entries: List[str] = []
+    for raw_line in raw_text.split("\n"):
+        line = str(raw_line).strip()
+        if not line:
+            continue
+        line = re.sub(r"(?im)^\s*(user_interest|review_interest|history_interest)\s*:\s*", "", line).strip()
+        line = re.sub(r"(?im)^\s*interest[_ -]*\d+\s*:\s*", "", line).strip()
+        line = re.sub(r"\s+", " ", line).strip(" \"'")
+        if line and line.lower() != "nan":
+            entries.append(line)
+    return entries
+
+
+def _format_interest_entries(entries: List[str], max_chars: int = 0) -> str:
+    seen = set()
+    cleaned = []
+    for entry in entries:
+        norm = re.sub(r"\s+", " ", str(entry or "")).strip()
+        key = norm.lower()
+        if not norm or key in seen:
+            continue
+        seen.add(key)
+        cleaned.append(norm)
+    if not cleaned:
+        return ""
+    text = "\n".join(f"interest_{idx}: {entry}" for idx, entry in enumerate(cleaned, start=1))
+    return _clip_evidence_text(text, max_chars)
+
+
+def _load_user_interest_map(paths: List[str], max_chars: int = 1024) -> Dict[int, str]:
+    grouped: Dict[int, List[str]] = {}
+    fallback: Dict[int, str] = {}
     for path in paths:
         if not path or not os.path.exists(path):
             continue
@@ -154,12 +216,24 @@ def _load_user_interest_map(paths: List[str]) -> Dict[int, str]:
             for col in value_cols:
                 text = _clean_evidence_text(row.get(col, ""))
                 if text:
-                    merged[user_id] = text
+                    entries = _extract_interest_entries(text)
+                    if entries:
+                        grouped.setdefault(user_id, []).extend(entries)
+                    elif user_id not in fallback:
+                        fallback[user_id] = _clip_evidence_text(text, max_chars)
                     break
+    merged: Dict[int, str] = {}
+    for user_id, entries in grouped.items():
+        formatted = _format_interest_entries(entries, max_chars)
+        if formatted:
+            merged[user_id] = formatted
+    for user_id, text in fallback.items():
+        if user_id not in merged and text:
+            merged[user_id] = text
     return merged
 
 
-def _load_item_feature_map(paths: List[str]) -> Dict[int, str]:
+def _load_item_feature_map(paths: List[str], max_chars: int = 1024) -> Dict[int, str]:
     merged_parts: Dict[int, List[str]] = {}
     for path in paths:
         if not path or not os.path.exists(path):
@@ -179,15 +253,20 @@ def _load_item_feature_map(paths: List[str]) -> Dict[int, str]:
             for col in value_cols:
                 text = _clean_evidence_text(row.get(col, ""))
                 if text:
-                    merged_parts.setdefault(item_id, []).append(f"{source}: {text}")
+                    merged_parts.setdefault(item_id, []).append(f"{source} feature: {text}")
                     break
-    return {item_id: "\n".join(parts) for item_id, parts in merged_parts.items() if parts}
+    return {
+        item_id: _merge_balanced_feature_parts(parts, max_chars)
+        for item_id, parts in merged_parts.items()
+        if parts
+    }
 
 
 # ===================== Prompts =====================
 
 EVAL_PROMPT_UNIFIED = """
 You are an expert evaluator for recommendation explanations.
+Interpret references to the user in third person, and prefer wording that directly refers to "the user".
 
 User-interest evidence and recommended-item feature evidence are the most important parts of this evaluation and should carry more weight than general writing quality.
 You must explicitly check whether the explanation uses the user-interest evidence and the item-feature evidence in a sensible way.
@@ -245,6 +324,11 @@ Recommended item:
 {item_title}
 [/ITEM]
 
+System explanation:
+[EXPLANATION]
+{explanation}
+[/EXPLANATION]
+
 User history:
 [HISTORY]
 {history}
@@ -259,11 +343,6 @@ Recommended item feature evidence:
 [ITEM_FEATURE]
 {item_feature}
 [/ITEM_FEATURE]
-
-System explanation:
-[EXPLANATION]
-{explanation}
-[/EXPLANATION]
 """.strip()
 
 
@@ -319,6 +398,22 @@ def compute_rouge_l(ref: str, hyp: str) -> float:
     p = lcs / n
     q = lcs / m
     return 0.0 if (p + q) == 0 else (2 * p * q) / (p + q)
+
+
+def _truncate_history_text(history: str, max_items: int) -> str:
+    text = str(history or "").strip()
+    if (not text) or max_items <= 0:
+        return text
+    try:
+        parsed = ast.literal_eval(text)
+        if isinstance(parsed, list):
+            return str(parsed[-max_items:])
+    except Exception:
+        pass
+    parts = [part.strip() for part in text.split("', '")]
+    if len(parts) > max_items:
+        return "['" + "', '".join(parts[-max_items:]).strip("[]'") + "']"
+    return text
 
 
 # ===================== LLM scoring =====================
@@ -834,7 +929,6 @@ def save_summary_plots(summary_df: pd.DataFrame, save_dir: str) -> None:
 SUMMARY_COLS = [
     "name",
     "count_total",
-    "count_with_review",
     "BLEU-1", "BLEU-2", "BLEU-3", "BLEU-4", "ROUGE-L",
     "BERTScore-P", "BERTScore-R", "BERTScore-F1", "BartScore", "BLEURT",
     "GPTScore-RefHypo", "GPTScore-HypoRef", "GPTScore-AvgF", "GPTScore-HarmF",
@@ -865,13 +959,13 @@ SEMANTIC_DETAIL_COLS = BASE_DETAIL_COLS + [
 ]
 
 SUMMARY_GROUP_COLS = {
-    "lexical": ["name", "count_total", "count_with_review", "BLEU-1", "BLEU-2", "BLEU-3", "BLEU-4", "ROUGE-L"],
+    "lexical": ["name", "count_total", "BLEU-1", "BLEU-2", "BLEU-3", "BLEU-4", "ROUGE-L"],
     "llm": [
-        "name", "count_total", "count_with_review",
+        "name", "count_total",
         "Relevance", "Coherence", "Faithfulness", "Plausibility", "Helpfulness", "Overall",
     ],
     "semantic": [
-        "name", "count_total", "count_with_review",
+        "name", "count_total",
         "BERTScore-P", "BERTScore-R", "BERTScore-F1", "BartScore", "BLEURT",
         "GPTScore-RefHypo", "GPTScore-HypoRef", "GPTScore-AvgF", "GPTScore-HarmF",
     ],
@@ -1036,9 +1130,6 @@ def _summarize_group_detail_file(path: str, group: str) -> Dict[str, float]:
     df = pd.read_csv(path)
     summary: Dict[str, float] = {
         "count_total": float(len(df)),
-        "count_with_review": float(pd.to_numeric(df["have_review"], errors="coerce").fillna(0).sum())
-        if "have_review" in df.columns
-        else 0.0,
     }
     for src, dst in GROUP_METRIC_RENAME[group].items():
         if src in df.columns:
@@ -1086,6 +1177,9 @@ def evaluate_one_file(
     reference_col: str = "auto",
     user_interest_files: Optional[List[str]] = None,
     item_feature_files: Optional[List[str]] = None,
+    max_history_items: int = 16,
+    max_user_interest_chars: int = 1024,
+    max_item_feature_chars: int = 1024,
 ) -> Tuple[pd.DataFrame, Dict[str, float]]:
     print(f"\n========== Evaluating: {explain_file} ==========")
 
@@ -1112,8 +1206,8 @@ def evaluate_one_file(
         _resolve_external_output_path(path, dataset)
         for path in _auto_fill_item_feature_files(dataset, item_feature_files)
     ]
-    user_interest_map = _load_user_interest_map(user_interest_paths)
-    item_feature_map = _load_item_feature_map(item_feature_paths)
+    user_interest_map = _load_user_interest_map(user_interest_paths, max_user_interest_chars)
+    item_feature_map = _load_item_feature_map(item_feature_paths, max_item_feature_chars)
     print(
         f"[Eval Evidence] user_interest_users={len(user_interest_map)}, "
         f"user_interest_files={len(user_interest_paths)}, "
@@ -1165,6 +1259,7 @@ def evaluate_one_file(
         has_review = pd.notna(review) and str(review).strip() != ""
         item_title = str(row["item_title"]) if "item_title" in df.columns and pd.notna(row["item_title"]) else ""
         history = str(row["history"]) if "history" in df.columns and pd.notna(row["history"]) else ""
+        history = _truncate_history_text(history, max_history_items)
         user_interest = user_interest_map.get(int(row["user_id"]), "")
         item_feature = item_feature_map.get(int(row["item_id"]), "")
 
@@ -1336,7 +1431,6 @@ def evaluate_one_file(
 
     summary: Dict[str, float] = {}
     summary["count_total"] = float(len(df))
-    summary["count_with_review"] = float(count_with_review)
 
     if has_ref_mask.any():
         summary["BLEU-1"] = float(df.loc[has_ref_mask, "bleu1"].mean())
@@ -1457,8 +1551,11 @@ def main():
     parser.add_argument("--vllm_max_new_tokens", type=int, default=256)
     parser.add_argument("--llm_batch_size", type=int, default=32)
     parser.add_argument("--num_workers", type=int, default=1)
+    parser.add_argument("--max_history_items", type=int, default=16)
     parser.add_argument("--user_interest_files", nargs="*", default=None)
     parser.add_argument("--item_feature_files", nargs="*", default=None)
+    parser.add_argument("--max_user_interest_chars", type=int, default=1024)
+    parser.add_argument("--max_item_feature_chars", type=int, default=1024)
 
     args = parser.parse_args()
     _apply_dataset_paths(args)
@@ -1543,6 +1640,9 @@ def main():
                 reference_col=args.reference_col,
                 user_interest_files=args.user_interest_files,
                 item_feature_files=args.item_feature_files,
+                max_history_items=args.max_history_items,
+                max_user_interest_chars=args.max_user_interest_chars,
+                max_item_feature_chars=args.max_item_feature_chars,
             )
 
             name = os.path.splitext(os.path.basename(f))[0]

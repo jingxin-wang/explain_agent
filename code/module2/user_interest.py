@@ -543,32 +543,15 @@ def build_image_relevance_prompt(item_title, review_text):
     return template.format(item_title=item_title, review=_normalize_text(review_text))
 
 
-def build_history_interest_prompt(hist_items, keep_ratio=1.0):
-    hist_items_for_prompt = hist_items
-    if isinstance(hist_items, list):
-        keep_n = max(1, int(len(hist_items) * keep_ratio))
-        hist_items_for_prompt = hist_items[-keep_n:]
-    template = random.choice(en_prompt_template['history_interest'])
-    return template.format(hist_items=hist_items_for_prompt)
-
-
-def build_history_interest_summary_prompt(hist_summaries):
-    if isinstance(hist_summaries, list):
-        hist_summaries = "\n".join(
-            f"{idx + 1}. {str(text).strip()}"
-            for idx, text in enumerate(hist_summaries)
-            if str(text).strip()
-        )
-    template = random.choice(en_prompt_template['history_interest_summary'])
-    return template.format(hist_summaries=hist_summaries)
-
-
-def build_user_interest_summary_prompt(review_interest, history_interest):
-    template = random.choice(en_prompt_template['user_interest_summary'])
-    return template.format(
-        review_interest=_normalize_text(review_interest),
-        history_interest=_normalize_text(history_interest),
-    )
+def _clean_interest_line(text: str) -> str:
+    candidate = _strip_reasoning_preface(text)
+    candidate = _trim_incomplete_tail(candidate)
+    candidate = _clip_sentence(candidate, max_chars=180)
+    if not _is_usable_summary_value(candidate, min_chars=8, min_words=2):
+        return ""
+    if candidate[-1] not in ".!?":
+        candidate = candidate.rstrip(" ,;:-") + "."
+    return candidate
 
 
 def _clean_interest_summary(text: str, prefix: str) -> str:
@@ -582,11 +565,7 @@ def _clean_interest_summary(text: str, prefix: str) -> str:
     candidates = []
     for raw in raw_candidates:
         cleaned = re.sub(rf"(?i)^{prefix}\s*:\s*", "", raw).strip()
-        cleaned = re.sub(
-            r"(?i)^(review_interest|history_interest|user_interest|preference_focus|decision_basis|fit_signal)\s*:\s*",
-            "",
-            cleaned,
-        ).strip()
+        cleaned = re.sub(r"(?i)^(review_interest|user_interest|preference_focus|decision_basis|fit_signal|interest[_ -]*\d+)\s*:\s*", "", cleaned).strip()
         if cleaned:
             candidates.append(cleaned)
         for sentence in _split_sentences(cleaned):
@@ -595,33 +574,66 @@ def _clean_interest_summary(text: str, prefix: str) -> str:
 
     fallback = ""
     for candidate in candidates:
-        candidate = _strip_reasoning_preface(candidate)
-        candidate = _trim_incomplete_tail(candidate)
-        candidate = _clip_sentence(candidate, max_chars=180)
-        if candidate and not fallback:
-            fallback = candidate
-        if _looks_like_reasoning_preface(candidate):
-            continue
-        if not _is_usable_summary_value(candidate, min_chars=8, min_words=2):
-            continue
-        if candidate[-1] not in ".!?":
-            candidate = candidate.rstrip(" ,;:-") + "."
-        return candidate
+        cleaned = _clean_interest_line(candidate)
+        if cleaned and not fallback:
+            fallback = cleaned
+        if cleaned:
+            return cleaned
 
-    fallback = _strip_reasoning_preface(fallback)
-    fallback = _trim_incomplete_tail(fallback)
-    fallback = _clip_sentence(fallback, max_chars=180)
-    if not _is_usable_summary_value(fallback, min_chars=8, min_words=2):
-        return ""
-    if fallback[-1] not in ".!?":
-        fallback = fallback.rstrip(" ,;:-") + "."
     return fallback
 
 
+def _clean_multi_interest_summary(text: str, prefix: str) -> str:
+    text = _prepare_summary_text(text)
+    if not text:
+        return ""
+
+    raw_lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if not raw_lines:
+        raw_lines = [text]
+
+    values = []
+    explicit_pattern = re.compile(r"(?i)^\s*(?:[-*]\s*)?(?:interest[_ -]*(\d+)|" + re.escape(prefix) + r")\s*:\s*(.+?)\s*$")
+    for raw in raw_lines:
+        m = explicit_pattern.match(raw)
+        if m:
+            cleaned = _clean_interest_line(m.group(2))
+            if cleaned:
+                values.append(cleaned)
+
+    if not values:
+        single = _clean_interest_summary(text, prefix)
+        if not single:
+            return ""
+        sentence_parts = [single]
+        for sentence in _split_sentences(single):
+            cleaned = _clean_interest_line(sentence)
+            if cleaned and cleaned not in sentence_parts:
+                sentence_parts.append(cleaned)
+        values = sentence_parts
+
+    deduped = []
+    seen = set()
+    for value in values:
+        key = _normalize_text(value).lower()
+        if (not key) or (key in seen):
+            continue
+        seen.add(key)
+        deduped.append(value)
+
+    if not deduped:
+        return ""
+
+    return "\n".join(f"interest_{idx}: {value}" for idx, value in enumerate(deduped, start=1))
+
+
 def postprocess_interest_pair(cot: str, answer: str, interest_type: str):
-    assert interest_type in {"review_interest", "history_interest", "user_interest"}
+    assert interest_type in {"review_interest", "user_interest"}
     source = answer if _normalize_text(answer) else cot
-    cleaned = _clean_interest_summary(source, interest_type)
+    if interest_type == "review_interest":
+        cleaned = _clean_multi_interest_summary(source, interest_type)
+    else:
+        cleaned = _clean_interest_summary(source, interest_type)
     if not cleaned:
         return "", ""
     return _normalize_text(cot), cleaned

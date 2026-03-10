@@ -26,7 +26,7 @@ DEFAULT_GPTSCORE_CHECKPOINT = "google/flan-t5-xl"
 
 
 DEFAULT_MODELS = [
-    "base-llama",
+    "history-only",
     "user-interest",
     "item-feature",
     "user-interest-and-item-feature",
@@ -168,7 +168,6 @@ def _evaluate_gptscore(args, models: List[str]) -> None:
 
         save_base = _save_base_for_model(args.eval_root, model_name, args.subset_tag)
         semantic_dir = os.path.join(save_base, "semantic")
-        output_dir = os.path.join(save_base, "gptscore")
         for explain_file in explain_files:
             evaluate_gptscore_one_file(
                 review_file=args.reference_file,
@@ -178,8 +177,8 @@ def _evaluate_gptscore(args, models: List[str]) -> None:
                 aspect=args.gptscore_aspect,
                 batch_size=args.gptscore_batch_size,
                 max_samples=args.max_samples,
-                output_dir=output_dir,
-                write_separate_files=args.gptscore_write_separate_files,
+                output_dir="",
+                write_separate_files=False,
                 reference_col=args.reference_col,
             )
         _refresh_semantic_summary(semantic_dir)
@@ -223,7 +222,6 @@ def main() -> None:
     parser.add_argument("--gptscore_checkpoint", type=str, default=DEFAULT_GPTSCORE_CHECKPOINT)
     parser.add_argument("--gptscore_batch_size", type=int, default=4)
     parser.add_argument("--gptscore_aspect", type=str, default="quality")
-    parser.add_argument("--gptscore_write_separate_files", action="store_true", default=True)
     args = parser.parse_args()
 
     args.out_root = _with_dataset_subdir(args.out_root, args.dataset)

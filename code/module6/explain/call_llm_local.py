@@ -88,7 +88,8 @@ def call_llm_no_image(prompt, port, model_name="review_summary_agent", infer_bac
                 "role": "system",
                 "content": (
                     "You are a strict scoring evaluator. "
-                    "You must follow the user's requested output format exactly. "
+                    "You must follow the requested output format exactly. "
+                    "Refer to the user in third person as 'the user'. "
                     "Do not add explanations, markdown, headers, or extra text."
                 ),
             },

@@ -113,6 +113,7 @@ def _auto_fill_user_interest_files(args) -> None:
     # Default to the more reliable review-side profile; history-side summaries can
     # still be added explicitly through --user_interest_files when needed.
     candidates = [
+        _pick_latest_csv(os.path.join(base_dir, "review_interest_*_points.csv")),
         _pick_latest_csv(os.path.join(base_dir, "review_interest_*.csv")),
     ]
     args.user_interest_files = [path for path in candidates if path]
@@ -138,13 +139,8 @@ en_template = {
 Use only the evidence below. Do not invent details.
 Ignore empty, missing, or uninformative fields.
 
-Recommended item: "{item_title}"
-User history:
-{history}
-User preference evidence:
-{user_interest}
-
-Write a detailed English explanation of why this item matches this user.
+Write a detailed English explanation of why this item matches the user.
+Refer to the user directly as "the user".
 User preference evidence is the most important evidence in this explanation.
 The explanation must explicitly connect the recommendation to the provided user preference evidence whenever that evidence is informative.
 Do not rely mainly on generic history patterns when clear user preference evidence is available.
@@ -152,6 +148,12 @@ If the user-side evidence is weak or mismatched, keep the explanation conservati
 Integrate the matching analysis naturally into the explanation.
 You may use more than one paragraph when it makes the explanation clearer.
 Use concrete wording, reuse supported evidence terms, and avoid boilerplate, unsupported analogies, unsupported traits, and repetition.
+
+Recommended item: "{item_title}"
+User history:
+{history}
+User preference evidence:
+{user_interest}
 
 Return only:
 answer: <explanation>"""
@@ -263,6 +265,39 @@ def _format_user_profile_text(text: str, max_chars: int) -> str:
     return _clip_text(cleaned, max_chars)
 
 
+def _extract_interest_entries(text: str) -> List[str]:
+    raw_text = str(text or "").replace("\\n", "\n").replace("\r", "\n").strip()
+    if not raw_text or raw_text.lower() == "nan":
+        return []
+    entries: List[str] = []
+    for raw_line in raw_text.split("\n"):
+        line = str(raw_line).strip()
+        if not line:
+            continue
+        line = re.sub(r"(?im)^\s*(user_interest|review_interest|history_interest)\s*:\s*", "", line).strip()
+        line = re.sub(r"(?im)^\s*interest[_ -]*\d+\s*:\s*", "", line).strip()
+        line = re.sub(r"\s+", " ", line).strip(" \"'")
+        if line and line.lower() != "nan":
+            entries.append(line)
+    return entries
+
+
+def _format_interest_entries(entries: List[str], max_chars: int) -> str:
+    seen = set()
+    cleaned = []
+    for entry in entries:
+        norm = re.sub(r"\s+", " ", str(entry or "")).strip()
+        key = norm.lower()
+        if not norm or key in seen:
+            continue
+        seen.add(key)
+        cleaned.append(norm)
+    if not cleaned:
+        return ""
+    text = "\n".join(f"interest_{idx}: {entry}" for idx, entry in enumerate(cleaned, start=1))
+    return _clip_text(text, max_chars)
+
+
 def _load_user_interest_map(path: str, max_chars: int) -> Dict[int, str]:
     if not path:
         return {}
@@ -290,36 +325,29 @@ def _load_user_interest_map(path: str, max_chars: int) -> Dict[int, str]:
         print(f"[WARN] user_interest_file has no usable text column, skip: {path}")
         return {}
 
-    out: Dict[int, str] = {}
+    grouped_entries: Dict[int, List[str]] = {}
+    fallback_texts: Dict[int, str] = {}
     for _, row in df.iterrows():
         try:
             uid = int(row["user_id"])
         except Exception:
             continue
         if "interest" in df.columns:
-            formatted = _format_user_profile_text(row.get("interest", ""), max_chars)
-            if formatted:
-                out[uid] = formatted
+            entries = _extract_interest_entries(row.get("interest", ""))
+            if entries:
+                grouped_entries.setdefault(uid, []).extend(entries)
                 continue
         if "user_interest" in df.columns:
-            formatted = _format_user_profile_text(row.get("user_interest", ""), max_chars)
-            if formatted:
-                out[uid] = formatted
+            entries = _extract_interest_entries(row.get("user_interest", ""))
+            if entries:
+                grouped_entries.setdefault(uid, []).extend(entries)
                 continue
 
         review_interest = _clean_user_profile_text(row.get("review_interest", ""))
-        history_interest = _clean_user_profile_text(row.get("history_interest", ""))
-        if review_interest or history_interest:
-            merged = "\n".join(
-                part for part in [
-                    f"review_interest: {review_interest}" if review_interest else "",
-                    f"history_interest: {history_interest}" if history_interest else "",
-                ]
-                if part
-            )
-            formatted = _format_user_profile_text(merged, max_chars)
-            if formatted:
-                out[uid] = formatted
+        if review_interest:
+            entries = _extract_interest_entries(review_interest)
+            if entries:
+                grouped_entries.setdefault(uid, []).extend(entries)
                 continue
 
         for col in value_cols:
@@ -327,8 +355,16 @@ def _load_user_interest_map(path: str, max_chars: int) -> Dict[int, str]:
             if val and val.lower() != "nan":
                 formatted = _format_user_profile_text(val, max_chars)
                 if formatted:
-                    out[uid] = formatted
+                    fallback_texts[uid] = formatted
                     break
+    out: Dict[int, str] = {}
+    for uid, entries in grouped_entries.items():
+        formatted = _format_interest_entries(entries, max_chars)
+        if formatted:
+            out[uid] = formatted
+    for uid, text in fallback_texts.items():
+        if uid not in out and text:
+            out[uid] = text
     return out
 
 
@@ -337,20 +373,17 @@ def _load_user_interest_maps(paths: List[str], max_chars: int) -> Dict[int, str]
     for path in paths:
         cur_map = _load_user_interest_map(path, max_chars)
         for uid, text in cur_map.items():
-            if uid not in merged:
+            prev = merged.get(uid, "")
+            if not prev:
                 merged[uid] = text
                 continue
-
-            prev = merged[uid]
-            if ("review_interest:" in prev and "history_interest:" in prev) and (
-                "review_interest:" not in text and "history_interest:" not in text
-            ):
+            prev_entries = _extract_interest_entries(prev)
+            cur_entries = _extract_interest_entries(text)
+            if prev_entries or cur_entries:
+                merged[uid] = _format_interest_entries(prev_entries + cur_entries, max_chars) or prev or text
                 continue
-            if ("review_interest:" in text or "history_interest:" in text) and (
-                "review_interest:" not in prev and "history_interest:" not in prev
-            ):
-                continue
-            merged[uid] = text
+            if len(text) > len(prev):
+                merged[uid] = text
     return merged
 
 
@@ -655,8 +688,8 @@ if __name__ == "__main__":
         help="可选：多个用户兴趣文件路径，会按顺序合并；适合同时传 review_interest 和 interact/history_interest 文件。",
     )
     parser.add_argument("--user_cot_file", type=str, default="", help=argparse.SUPPRESS)
-    parser.add_argument("--max_history_items", type=int, default=30)
-    parser.add_argument("--max_user_interest_chars", type=int, default=600)
+    parser.add_argument("--max_history_items", type=int, default=16)
+    parser.add_argument("--max_user_interest_chars", type=int, default=1024)
     parser.add_argument("--max_user_cot_chars", type=int, default=None, help=argparse.SUPPRESS)
     parser.add_argument("--meta_item_file", type=str, default="data/meta_item.csv")
     parser.add_argument("--history_file", type=str, default="data/history.csv")

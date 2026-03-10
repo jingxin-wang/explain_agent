@@ -7,9 +7,6 @@ from user_interest import (
     build_good_review_prompt,
     build_review_interest_prompt,
     build_review_interest_from_signals_prompt,
-    build_history_interest_prompt,
-    build_history_interest_summary_prompt,
-    build_user_interest_summary_prompt,
     build_single_review_interest_prompt,
     build_single_review_interest_with_image_prompt,
     clean_interest_snippet,
@@ -95,18 +92,18 @@ finetune_cn_template = {
 
 finetune_en_template = {
     "instruction": [
-        "Summarize the user's interests from review evidence and historical interactions.",
-        "Based on the provided review evidence and historical interaction records, infer the user's stable interests.",
-        "Please extract both review-based interest and history-based interest from the user's behavior data.",
-        "Deconstruct user preference signals by combining review evidence and long-term interaction patterns.",
-        "Act as a user preference analyst. What review-based and history-based interests does this user exhibit?"
+        "Summarize the user's interests from review evidence.",
+        "Based on the provided review evidence, infer the user's stable interests.",
+        "Please extract review-based interests from the user's behavior data.",
+        "Deconstruct user preference signals from review evidence.",
+        "Act as a user preference analyst. What review-based interests does this user exhibit?"
     ],
     "system": [
-        "Please respond in clear and fluent English. Output exactly two lines: review_interest and history_interest. Each line must contain only a natural and coherent English description of the corresponding interest, not a list of keywords or short phrases. Start directly with the interest content, without lead-ins like 'Based on the reviews' or 'We can infer'.",
-        "Summarize the user's interests in English. Keep the answer natural and formatted as review_interest / history_interest, and make each field a coherent English description rather than a few words. Do not add any introductory wording before the content.",
-        "You are a user preference assistant. Output only two English lines: review_interest and history_interest. Each line should be a fluent and coherent English description, and should not begin with boilerplate such as 'From the provided data'.",
-        "Handle this user-interest summarization task in English. Be accurate and avoid extra explanation, but do not reduce the answer to keywords; each field must be a natural, coherent description that starts directly with the interest itself.",
-        "Use the evidence to infer stable user interests. Return only review_interest and history_interest in natural English, with each field written as a coherent description and without introductory phrases or meta-commentary."
+        "Please respond in clear and fluent English. Output only review_interest lines. Each line must contain a natural and coherent English description of one stable interest, not a list of keywords or short phrases. Start directly with the interest content, without lead-ins like 'Based on the reviews' or 'We can infer'.",
+        "Summarize the user's interests in English. Keep the answer natural and formatted as review_interest or interest_k lines, and make each line a coherent English description rather than a few words. Do not add any introductory wording before the content.",
+        "You are a user preference assistant. Output only review_interest content lines. Each line should be a fluent and coherent English description, and should not begin with boilerplate such as 'From the provided data'.",
+        "Handle this user-interest summarization task in English. Be accurate and avoid extra explanation, but do not reduce the answer to keywords; each line must be a natural, coherent description that starts directly with the interest itself.",
+        "Use the evidence to infer stable user interests. Return only review_interest content in natural English, without introductory phrases or meta-commentary."
     ],
 }
 
@@ -405,56 +402,43 @@ def _generate_user_interest_rows(user_payloads, args, desc_prefix):
         return rows
 
     if is_local_vllm_enabled(args.api_type):
-        progress = tqdm(total=len(user_payloads), desc=desc_prefix, leave=True)
-        try:
-            for batch_payloads in _batched(user_payloads, args.vllm_batch_size):
-                review_prompts = [
-                    build_review_interest_prompt(payload['review_samples'], 1.0)
-                    for payload in batch_payloads
-                ]
-                history_prompts = [
-                    build_history_interest_prompt(payload['hist_items'], 1.0)
-                    for payload in batch_payloads
-                ]
-                review_outputs = _parse_interest_outputs(
-                    call_base_llm_batch(args.api_type, review_prompts),
-                    'review_interest',
-                )
-                history_outputs = _parse_interest_outputs(
-                    call_base_llm_batch(args.api_type, history_prompts),
-                    'history_interest',
-                )
-                for payload, review_out, history_out in zip(batch_payloads, review_outputs, history_outputs):
-                    _, review_interest = review_out
-                    _, history_interest = history_out
-                    if (not review_interest) and (not history_interest):
-                        continue
-                    rows.append({
-                        'user_id': payload['user_id'],
-                        'review_samples': _format_review_samples(payload['review_samples']),
-                        'history_titles': str(payload['history_titles']),
-                        'review_interest': review_interest,
-                        'history_interest': history_interest,
-                    })
-                progress.update(len(batch_payloads))
-        finally:
-            progress.close()
+        review_prompts = [
+            build_review_interest_prompt(payload['review_samples'], 1.0)
+            for payload in user_payloads
+        ]
+        review_outputs = _parse_interest_outputs(
+            _get_offline_text_llm(args).generate_texts(
+                review_prompts,
+                max_new_tokens=args.vllm_summary_max_tokens,
+                batch_size=args.vllm_batch_size,
+                desc=desc_prefix,
+                show_progress=True,
+            ),
+            'review_interest',
+        )
+        for payload, review_out in zip(user_payloads, review_outputs):
+            _, review_interest = review_out
+            if not review_interest:
+                continue
+            rows.append({
+                'user_id': payload['user_id'],
+                'review_samples': _format_review_samples(payload['review_samples']),
+                'history_titles': str(payload['history_titles']),
+                'review_interest': review_interest,
+            })
         return rows
 
     iterator = tqdm(user_payloads, desc=desc_prefix)
     for payload in iterator:
         review_answer = call_base_llm(args.api_type, build_review_interest_prompt(payload['review_samples'], 1.0))
         _, review_interest = postprocess_interest_pair("", review_answer, 'review_interest')
-        history_answer = call_base_llm(args.api_type, build_history_interest_prompt(payload['hist_items'], 1.0))
-        _, history_interest = postprocess_interest_pair("", history_answer, 'history_interest')
-        if (not review_interest) and (not history_interest):
+        if not review_interest:
             continue
         rows.append({
             'user_id': payload['user_id'],
             'review_samples': _format_review_samples(payload['review_samples']),
             'history_titles': str(payload['history_titles']),
             'review_interest': review_interest,
-            'history_interest': history_interest,
         })
     return rows
 
@@ -882,7 +866,14 @@ def _run_good_review_batch_vllm(samples, args):
                 for sample_idx in batch_ids
             ]
             try:
-                outputs = call_base_llm_batch(args.api_type, prompts)
+                outputs = _get_offline_text_llm(args).generate_texts(
+                    prompts,
+                    max_new_tokens=8,
+                    temperature=0.0,
+                    batch_size=args.vllm_batch_size,
+                    desc="[GOOD][vLLM] judge",
+                    show_progress=True,
+                )
             except Exception as exc:
                 tqdm.write(f"[GOOD][WARN] batch failed: {exc}")
                 for sample_idx in batch_ids:
@@ -952,7 +943,7 @@ def get_and_save_user_interest_from_good_review(user_inters, item_titles, args):
             for payload in user_payloads[current_start_idx:current_end_idx]
         ]
         rows = _generate_user_interest_rows(chunk_payloads, args, f"[USER-INTEREST] {current_start_idx+1}-{current_end_idx}")
-        interest_df = pd.DataFrame(rows, columns=['user_id', 'review_samples', 'history_titles', 'review_interest', 'history_interest'])
+        interest_df = pd.DataFrame(rows, columns=['user_id', 'review_samples', 'history_titles', 'review_interest'])
         save_path = f'{args.user_interest_save_path_prefix}_{current_start_idx+1}_{current_end_idx}.{args.user_interest_save_path_suffix}'
         os.makedirs(os.path.dirname(save_path), exist_ok=True)
         interest_df.to_csv(save_path, index=False)
@@ -1280,89 +1271,7 @@ def _segment_hist_items(hist_items, segment_size):
 
 
 def get_and_save_interact_stage(review_df, user_inters, item_titles, args):
-    user_payloads = _build_user_payloads_from_review_rows(_eligible_review_rows(review_df, user_inters, item_titles))
-    user_payloads = _filter_user_payloads_for_save(user_payloads, getattr(args, 'kept_user_ids', None))
-    start_idx = args.user_interest_start_idx
-    end_idx = len(user_payloads)
-    if start_idx >= end_idx:
-        print(f"[Warning] eligible user count={end_idx}, user_interest_start_idx={start_idx} out of range, skip interact stage.")
-        return
-
-    for current_start_idx in range(start_idx, end_idx, args.save_step):
-        current_end_idx = min(current_start_idx + args.save_step, end_idx)
-        chunk_payloads = user_payloads[current_start_idx:current_end_idx]
-        rows = []
-        seg_prompts = []
-        seg_meta = []
-        row_map = {}
-
-        for payload in chunk_payloads:
-            row = {
-                'user_id': payload['user_id'],
-                'history_titles': str(payload['history_titles']),
-                'history_interest': '',
-            }
-            rows.append(row)
-            row_map[payload['user_id']] = row
-            hist_items = list(payload['hist_items'])
-            segments = _segment_hist_items(hist_items, args.user_history_segment_size)
-            for seg in segments:
-                seg_prompts.append(build_history_interest_prompt(seg, 1.0))
-                seg_meta.append(payload['user_id'])
-
-        seg_outputs = []
-        if seg_prompts:
-            if args.text_infer_backend == 'vllm':
-                seg_outputs = _get_offline_text_llm(args).generate_texts(
-                    seg_prompts,
-                    max_new_tokens=args.vllm_interest_max_tokens,
-                    batch_size=args.vllm_batch_size,
-                    desc=f"[INTERACT][SEG] {current_start_idx+1}-{current_end_idx}",
-                    show_progress=True,
-                )
-            else:
-                seg_outputs = [
-                    call_base_llm(args.api_type, prompt)
-                    for prompt in tqdm(seg_prompts, desc=f"[INTERACT][SEG] {current_start_idx+1}-{current_end_idx}")
-                ]
-
-        partial_map = {payload['user_id']: [] for payload in chunk_payloads}
-        for user_id, output in zip(seg_meta, seg_outputs):
-            history_interest = _extract_interest_text(output, 'history_interest')
-            if history_interest:
-                partial_map[user_id].append(history_interest)
-
-        final_prompts = []
-        final_meta = []
-        for payload in chunk_payloads:
-            user_id = payload['user_id']
-            partial_summaries = partial_map.get(user_id, [])
-            if not partial_summaries:
-                final_prompts.append(build_history_interest_prompt(payload['hist_items'], 1.0))
-                final_meta.append((user_id, partial_summaries, True))
-                continue
-            final_prompts.append(build_history_interest_summary_prompt(partial_summaries))
-            final_meta.append((user_id, partial_summaries, False))
-
-        final_outputs = _generate_interest_with_retries(
-            final_prompts,
-            args,
-            'history_interest',
-            desc=f"[INTERACT][FINAL] {current_start_idx+1}-{current_end_idx}",
-            show_progress=True,
-        )
-
-        for (user_id, partial_summaries, used_direct_history), output in zip(final_meta, final_outputs):
-            final_interest = _extract_interest_text(output, 'history_interest')
-            if not final_interest and partial_summaries:
-                final_interest = max(partial_summaries, key=len)
-            row_map[user_id]['history_interest'] = final_interest
-
-        out_df = pd.DataFrame(rows, columns=['user_id', 'history_titles', 'history_interest'])
-        save_path = f'{args.interact_interest_save_path_prefix}_{current_start_idx+1}_{current_end_idx}.{args.user_interest_save_path_suffix}'
-        os.makedirs(os.path.dirname(save_path), exist_ok=True)
-        out_df.to_csv(save_path, index=False)
-        print(f"[INTERACT] saved: {save_path} | rows={len(out_df)}")
+    raise RuntimeError("history_interest / interact stage has been removed from module2.")
 
 # ===================== 分片发现与合并（连续链条） =====================
 
@@ -1384,10 +1293,23 @@ def _discover_chunks(save_path_prefix, save_path_suffix):
     out.sort(key=lambda x: (x[0], x[1]))
     return out
 
+
+def _explode_interest_lines(interest_text):
+    text = str(interest_text or "").replace("\\n", "\n").replace("\r", "\n")
+    rows = []
+    for line in text.split("\n"):
+        cleaned = str(line).strip()
+        if not cleaned:
+            continue
+        cleaned = re.sub(r"^\s*interest[_ -]*\d+\s*:\s*", "", cleaned, flags=re.I).strip()
+        cleaned = cleaned.strip(" \"'")
+        if cleaned:
+            rows.append(cleaned)
+    return rows
+
 def combine_user_interest_file(args):
     start_idx_plus_1 = args.user_interest_start_idx + 1
     review_chunks = _discover_chunks(args.review_interest_save_path_prefix, args.user_interest_save_path_suffix)
-    interact_chunks = _discover_chunks(args.interact_interest_save_path_prefix, args.user_interest_save_path_suffix)
 
     def _build_chain(chunks):
         by_start = {s: (e, fp) for s, e, fp in chunks}
@@ -1400,20 +1322,15 @@ def combine_user_interest_file(args):
         return chain
 
     review_chain = _build_chain(review_chunks)
-    interact_chain = _build_chain(interact_chunks)
-    print(f"[COMBINE] review_chain={len(review_chain)}, interact_chain={len(interact_chain)}, start={start_idx_plus_1}")
+    print(f"[COMBINE] review_chain={len(review_chain)}, start={start_idx_plus_1}")
 
     if review_chain:
         review_df = pd.concat([pd.read_csv(fp) for _, _, fp in review_chain], ignore_index=True)
     else:
         review_df = pd.DataFrame(columns=['user_id', 'review_interest'])
-    if interact_chain:
-        interact_df = pd.concat([pd.read_csv(fp) for _, _, fp in interact_chain], ignore_index=True)
-    else:
-        interact_df = pd.DataFrame(columns=['user_id', 'history_titles', 'history_interest'])
 
-    if review_df.empty and interact_df.empty:
-        raise FileNotFoundError("未找到 review/interact 用户兴趣分片，请先运行对应阶段。")
+    if review_df.empty:
+        raise FileNotFoundError("未找到 review 用户兴趣分片，请先运行 review finalize 阶段。")
 
     review_save_path = None
     if not review_df.empty:
@@ -1427,26 +1344,25 @@ def combine_user_interest_file(args):
         review_df.to_csv(review_save_path, index=False)
         print(f"[COMBINE] saved review_interest: {review_save_path} | rows={len(review_df)}")
 
-    interact_save_path = None
-    if not interact_df.empty:
-        interact_df = interact_df[['user_id', 'history_interest']].copy()
-        interact_df['history_interest'] = interact_df['history_interest'].fillna('').astype(str).str.strip()
-        interact_df = interact_df.rename(columns={'history_interest': 'interest'})
-        interact_df = interact_df.sort_values(by=['user_id']).drop_duplicates(subset=['user_id'], keep='last')
-        interact_max_end = interact_chain[-1][1]
-        interact_save_path = f'{args.interact_interest_save_path_prefix}_{start_idx_plus_1}_{interact_max_end}.{args.user_interest_save_path_suffix}'
-        os.makedirs(os.path.dirname(interact_save_path), exist_ok=True)
-        interact_df.to_csv(interact_save_path, index=False)
-        print(f"[COMBINE] saved history_interest: {interact_save_path} | rows={len(interact_df)}")
+        exploded_rows = []
+        for row in review_df.itertuples(index=False):
+            for interest in _explode_interest_lines(row.interest):
+                exploded_rows.append({
+                    'user_id': row.user_id,
+                    'interest': interest,
+                })
+        exploded_df = pd.DataFrame(exploded_rows, columns=['user_id', 'interest'])
+        review_points_save_path = review_save_path.replace(f".{args.user_interest_save_path_suffix}", f"_points.{args.user_interest_save_path_suffix}")
+        exploded_df.to_csv(review_points_save_path, index=False)
+        print(f"[COMBINE] saved review_interest points: {review_points_save_path} | rows={len(exploded_df)}")
 
     tmp_path = f'output/{args.dataset}/tmp/'
     os.makedirs(tmp_path, exist_ok=True)
-    for chain, keep_path in ((review_chain, review_save_path), (interact_chain, interact_save_path)):
-        for _, _, file_path in chain:
-            dest_path = f'{tmp_path}{os.path.basename(file_path)}'
-            if (keep_path is None) or (os.path.abspath(file_path) != os.path.abspath(keep_path)):
-                shutil.move(file_path, dest_path)
-    print("[COMBINE] done: merged shards into separate review/history interest files.")
+    for _, _, file_path in review_chain:
+        dest_path = f'{tmp_path}{os.path.basename(file_path)}'
+        if (review_save_path is None) or (os.path.abspath(file_path) != os.path.abspath(review_save_path)):
+            shutil.move(file_path, dest_path)
+    print("[COMBINE] done: merged shards into review interest file.")
 
 # ===================== 生成微调数据（自动定位合并成果） =====================
 
@@ -1531,7 +1447,7 @@ if __name__ == '__main__':
     parser.add_argument('--get_review_base_stage', action='store_true', default=False)
     parser.add_argument('--get_review_vision_stage', action='store_true', default=False)
     parser.add_argument('--get_review_finalize_stage', action='store_true', default=False)
-    parser.add_argument('--get_interact_stage', action='store_true', default=False)
+    parser.add_argument('--get_interact_stage', action='store_true', default=False, help=argparse.SUPPRESS)
 
     parser.add_argument('--review_path', type=str, default='data/review.csv')
     parser.add_argument('--meta_item_path', type=str, default='data/meta_item.csv')
@@ -1575,10 +1491,8 @@ if __name__ == '__main__':
                         help='兴趣总结输出不符合格式时的最大重试次数（包含首次请求）')
     parser.add_argument('--user_review_max_samples', type=int, default=5,
                         help='每个用户最多保留多少条评论样本用于评论兴趣抽取')
-    parser.add_argument('--user_history_max_items', type=int, default=30,
-                        help='每个用户最多保留多少个历史交互物品用于历史兴趣抽取')
-    parser.add_argument('--user_history_segment_size', type=int, default=20,
-                        help='interact 兴趣抽取时每段历史交互的最大物品数')
+    parser.add_argument('--user_history_max_items', type=int, default=30, help=argparse.SUPPRESS)
+    parser.add_argument('--user_history_segment_size', type=int, default=20, help=argparse.SUPPRESS)
     parser.add_argument('--review_image_max_num', type=int, default=4)
     parser.add_argument('--vision_image_cache_dir', type=str, default='output/tmp/vision_image_cache')
     parser.add_argument('--vision_download_workers', type=int, default=16)
@@ -1595,7 +1509,7 @@ if __name__ == '__main__':
     parser.add_argument('--review_base_mid_save_path_prefix', type=str, default='output/tmp/review_base_mid')
     parser.add_argument('--review_vision_mid_save_path_prefix', type=str, default='output/tmp/review_vision_mid')
     parser.add_argument('--review_interest_save_path_prefix', type=str, default='output/review_interest')
-    parser.add_argument('--interact_interest_save_path_prefix', type=str, default='output/interact_interest')
+    parser.add_argument('--interact_interest_save_path_prefix', type=str, default='output/interact_interest', help=argparse.SUPPRESS)
     parser.add_argument('--review_mid_save_path_suffix', type=str, default='csv')
     parser.add_argument('--review_start_idx', type=int, default=0)
 
@@ -1650,7 +1564,6 @@ if __name__ == '__main__':
         if args.api_type == 'local' and args.text_infer_backend == 'vllm' and (
             args.get_review_base_stage
             or args.get_review_finalize_stage
-            or args.get_interact_stage
         ):
             _get_offline_text_llm(args)
         if args.api_type == 'local' and args.vision_infer_backend == 'vllm' and args.get_review_vision_stage:
