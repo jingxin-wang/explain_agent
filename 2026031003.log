@@ -86,6 +86,7 @@ python generate_pseudo_gold.py \
   --output_dir outputs/Office_Products/pseudo-gold/1+1 \
   --output_file pseudo_gold_joint_gen.csv
 
+
 # 解释（上下文）
 cd /home/jingxin-wang/paper/explain_agent/code/module6/explain
 
@@ -599,6 +600,7 @@ python build_explain_sft_data.py \
   --item_top_pct 1 \
   --subset_strategy hybrid \
   --output_dir /home/jingxin-wang/paper/explain_agent/code/module6/LLaMA-Factory/data/Office_Products
+
 
 # 微调
 cd /home/jingxin-wang/paper/explain_agent/code/module6/LLaMA-Factory

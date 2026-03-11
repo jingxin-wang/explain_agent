@@ -5,6 +5,7 @@ import math
 import os
 from typing import Dict, List, Tuple
 import matplotlib.pyplot as plt
+from matplotlib import colors as mcolors
 
 DEFAULT_DATASET = "amazon_industrial_and_scientific"
 
@@ -208,6 +209,26 @@ def _plot_order_key(row: Dict[str, float]) -> Tuple[int, str]:
     return (group_p, model_p, s)
 
 
+def _build_series_colors(rows: List[Dict[str, float]]) -> Dict[str, str]:
+    palette = list(mcolors.TABLEAU_COLORS.values()) + [
+        "#393b79",
+        "#637939",
+        "#8c6d31",
+        "#843c39",
+        "#7b4173",
+        "#3182bd",
+        "#e6550d",
+        "#31a354",
+        "#756bb1",
+        "#636363",
+    ]
+    color_map: Dict[str, str] = {}
+    for idx, row in enumerate(rows):
+        source = str(row.get("source_dir", ""))
+        color_map[source] = palette[idx % len(palette)]
+    return color_map
+
+
 def _fmt(v) -> str:
     if isinstance(v, float):
         if math.isnan(v):
@@ -358,6 +379,7 @@ def main():
         return
 
     rows.sort(key=_plot_order_key)
+    series_colors = _build_series_colors(rows)
 
     # Build header with stable order: first source info, then commonly used metrics, then rest.
     preferred = [
@@ -430,7 +452,8 @@ def main():
         for metric in core_metrics:
             v = r.get(metric, math.nan)
             vals.append(math.nan if (isinstance(v, float) and math.isnan(v)) else float(v))
-        plt.scatter(mx, vals, s=55, label=str(r.get("source_dir", "")))
+        source = str(r.get("source_dir", ""))
+        plt.scatter(mx, vals, s=55, label=source, color=series_colors.get(source, "#1f77b4"))
     plt.xticks(mx, core_metrics, rotation=30, ha="right")
     plt.ylabel("Metric Value")
     plt.title("All Metrics Comparison (Gen1-5 Mean)")
@@ -451,7 +474,8 @@ def main():
             continue
 
         plt.figure(figsize=(max(10, len(labels) * 2.4), 5))
-        plt.scatter(x, vals, s=55)
+        colors = [series_colors.get(label, "#1f77b4") for label in labels]
+        plt.scatter(x, vals, s=55, c=colors)
         plt.xticks(x, labels, rotation=20, ha="right")
         plt.ylabel(metric)
         plt.title(f"Model Comparison by {metric} (Gen1-5 Mean)")

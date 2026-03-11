@@ -272,6 +272,8 @@ User-interest evidence and recommended-item feature evidence are the most import
 You must explicitly check whether the explanation uses the user-interest evidence and the item-feature evidence in a sensible way.
 If one side is ignored without a clear reason, or if the explanation forces an unnatural connection between the two sides, you should lower the score.
 User-interest evidence and recommended-item feature evidence are both critical. A high score requires strong grounding in these evidence sources rather than generic recommendation language.
+Recommended-item feature evidence should be used in a rich and broad way, not merely by repeating or paraphrasing the item title.
+If the explanation's item-side support is limited to the item title, product name, or a shallow restatement of the title without making meaningful use of broader item-feature evidence, you should lower the score.
 
 Hard scoring rules:
 - Relevance, Faithfulness, Plausibility, Helpfulness, and Overall should be determined mainly by how well the explanation uses user-interest evidence and item-feature evidence.
@@ -279,15 +281,19 @@ Hard scoring rules:
 - If the explanation does not make meaningful use of either user-interest evidence or item-feature evidence, Relevance, Faithfulness, Plausibility, Helpfulness, and Overall must be very low.
 - The explanation cannot receive a high Overall score if it only sounds fluent but does not connect to user-interest evidence or item-feature evidence.
 - The highest scores should be reserved for explanations that accurately use both evidence types, or strongly and faithfully use one evidence type when the other side is clearly unavailable or weak.
+- If the explanation claims to use item-side evidence but mostly stays at the level of the item title or product name, Relevance, Faithfulness, Helpfulness, and Overall should be lowered.
+- If the provided evidence does not support a convincing recommendation, it is acceptable for the explanation to explicitly say that the item is not a strong match for the user. This should not be penalized merely for being cautious or negative.
+- If the explanation turns weak, mismatched, or unsupported evidence into a positive recommendation by relying on generic praise such as high-quality, versatile, useful, or excellent choice, you should lower Relevance, Faithfulness, and Overall substantially.
+- When the evidence is weak, narrow, mismatched, or conflicting, honest explanation of the mismatch is more faithful than a forced positive recommendation.
 
 Please evaluate the explanation along six dimensions:
 
-1. Relevance: how well the explanation connects the recommendation to the provided user-interest evidence and/or the item-feature evidence, with these evidence sources given top priority.
+1. Relevance: how well the explanation connects the recommendation to the provided user-interest evidence and/or the item-feature evidence, with these evidence sources given top priority. A cautious explanation that correctly identifies a mismatch can still be highly relevant. If item-side evidence is used, it should go beyond the item title and make meaningful use of broader item traits.
 2. Coherence: how clear and logically organized the explanation is.
-3. Faithfulness: how well the explanation is supported by the provided user-interest and item-feature evidence, without hallucination or forced links. This should heavily depend on those two evidence sources.
+3. Faithfulness: how well the explanation is supported by the provided user-interest and item-feature evidence, without hallucination or forced links. This should heavily depend on those two evidence sources, and honest acknowledgment of mismatch is preferable to unsupported positivity. Repeating only the item title is not faithful use of richer item-feature evidence.
 4. Plausibility: how reasonable and believable the explanation is as a recommendation rationale, with primary emphasis on whether it is grounded in the user-interest evidence and/or the item-feature evidence.
-5. Helpfulness: how much the explanation could help a user understand the recommendation, mainly through showing how the user's interests and the item's traits match each other.
-6. Overall: your overall judgment of the explanation quality, giving high weight to whether it makes good use of user-interest evidence and item-feature evidence.
+5. Helpfulness: how much the explanation could help a user understand the recommendation, mainly through showing how the user's interests and the item's traits match each other. Explanations that use richer, broader item-feature evidence are more helpful than those that simply restate the title.
+6. Overall: your overall judgment of the explanation quality, giving high weight to whether it makes good use of user-interest evidence and item-feature evidence. Do not reward unsupported positive recommendation language over faithful evidence use.
 
 For each dimension, give a score from 0 to 10 (integer), where:
 0 = very bad, 10 = excellent.

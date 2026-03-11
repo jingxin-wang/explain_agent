@@ -168,8 +168,13 @@ User preference evidence and item feature evidence are the most important eviden
 
 Write a detailed English explanation of why this item matches the user.
 Refer to the user directly as "the user".
-When possible, use both user-side and item-side evidence in a balanced way.
-If the user-side evidence is weak or mismatched, do not force a connection; rely on the supported item-side evidence instead.
+The explanation should explicitly ground itself in both user-side evidence and item-side evidence whenever both are informative.
+Do not let the explanation collapse into an item-only description when meaningful user preference evidence is available.
+When both evidence sources are informative, mention at least one concrete user-side cue and at least one concrete item-side cue, and explain how they connect.
+If the user-side evidence is weak or mismatched, do not force a connection; state that the user-side support is limited and rely on the supported item-side evidence instead.
+If the user-side evidence is unavailable or not informative, make that limitation explicit instead of pretending that both sides support the recommendation equally.
+Do not merely rewrite the item feature evidence as a generic product description.
+Do not use vague user claims such as the user values quality, reliability, convenience, or versatility unless those claims are directly supported by the provided user preference evidence.
 When the item feature evidence contains different kinds of item traits, you may describe them in separate paragraphs or sections.
 Integrate the matching analysis naturally into the explanation.
 You may use more than one paragraph when it makes the explanation clearer.
