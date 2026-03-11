@@ -20,6 +20,12 @@ from image_feature import extract_image_feature
 from combine_item_feature import get_finetune_data
 
 DEFAULT_DATASET = "amazon_industrial_and_scientific"
+_ATTRIBUTE_STOPWORDS = {
+    'a', 'an', 'and', 'are', 'as', 'at', 'be', 'but', 'by', 'for', 'from', 'in',
+    'is', 'it', 'its', 'of', 'on', 'or', 'that', 'the', 'their', 'this', 'to',
+    'with', 'into', 'through', 'about', 'over', 'under', 'includes', 'include',
+    'item', 'product', 'features', 'feature', 'description', 'brand'
+}
 
 
 def _with_dataset_subdir(path: str, dataset: str) -> str:
@@ -43,6 +49,7 @@ def _apply_dataset_paths(args):
     keys = [
         "meta_item_path",
         "review_path",
+        "recommendation_file",
         "text_attribute_feature_save_path",
         "num_attribute_feature_save_path",
         "review_feature_save_path_prefix",
@@ -56,8 +63,27 @@ def _apply_dataset_paths(args):
     for key in keys:
         if hasattr(args, key):
             setattr(args, key, _with_dataset_subdir(getattr(args, key), args.dataset))
+
+
+def _resolve_recommendation_file(path: str, dataset: str) -> str:
+    candidates = []
+    if path:
+        candidates.append(path)
+    candidates.extend([
+        os.path.join("data", dataset, f"{dataset}_top10.txt"),
+        os.path.join("data", dataset, f"{dataset.lower()}_top10.txt"),
+        os.path.join("data", dataset, "top10.txt"),
+    ])
+    seen = set()
+    for candidate in candidates:
+        if not candidate or candidate in seen:
+            continue
+        seen.add(candidate)
+        if os.path.exists(candidate):
+            return candidate
+    return path
 from api_module3 import call_base_llm, call_vision_llm
-from review_feature import get_item_review, filter_review, str2bool_relevance
+from review_feature import get_item_review, filter_review
 from item_feature_prompt_template import en_prompt_template
 from vllm_offline import OfflineTextLLM, OfflineVisionLLM, VLLMConfig
 
@@ -71,7 +97,40 @@ def read_meta_item(meta_item_path):
 def read_review(review_path):
     return pd.read_csv(review_path)
 
+
+def read_recommendation_data(recommendation_file):
+    if not recommendation_file or not os.path.exists(recommendation_file):
+        return {}, Counter()
+    rec_by_user = {}
+    rec_counter = Counter()
+    with open(recommendation_file, 'r', encoding='utf-8') as f:
+        for line in f:
+            parts = line.strip().split()
+            if len(parts) <= 1:
+                continue
+            try:
+                user_id = int(parts[0])
+            except ValueError:
+                continue
+            item_ids = []
+            for item_id in parts[1:]:
+                try:
+                    item_id_int = int(item_id)
+                except ValueError:
+                    continue
+                item_ids.append(item_id_int)
+                rec_counter[item_id_int] += 1
+            if item_ids:
+                rec_by_user[user_id] = item_ids
+    return rec_by_user, rec_counter
+
 # ===================== Top 物品筛选 =====================
+
+def _activity_stats(selected_ids, activity_map):
+    if not selected_ids:
+        return 0.0, 0, 0
+    values = [int(activity_map.get(cur_id, 0)) for cur_id in selected_ids]
+    return sum(values) / len(values), min(values), max(values)
 
 def _spread_select(sorted_ids, keep_n):
     if keep_n <= 0:
@@ -115,7 +174,7 @@ def _select_ids(all_ids, keep_n, activity_map, strategy):
     return selected
 
 
-def select_top_items(meta_items: dict, item_top_pct: float, strategy: str = 'hybrid', review_df=None):
+def select_top_items(meta_items: dict, item_top_pct: float, strategy: str = 'hybrid', review_df=None, recommendation_counter=None):
     """选择 item_top_pct% 物品。
 
     strategy:
@@ -128,13 +187,168 @@ def select_top_items(meta_items: dict, item_top_pct: float, strategy: str = 'hyb
     keep_n = total if item_top_pct >= 100 else math.ceil(total * max(0.0, item_top_pct) / 100.0)
     item_activity = Counter(review_df['item_id'].tolist()) if review_df is not None and 'item_id' in review_df.columns else Counter()
     kept_item_ids = _select_ids(all_item_ids, keep_n, item_activity, strategy)
-    kept = [(item_id, meta_items[item_id]) for item_id in all_item_ids if item_id in kept_item_ids]
+    ranked_ids = [item_id for item_id in all_item_ids if item_id in kept_item_ids]
+    if recommendation_counter:
+        ranked_ids.sort(key=lambda item_id: (-int(recommendation_counter.get(item_id, 0)), item_id))
+        recommended_kept = sum(1 for item_id in ranked_ids if recommendation_counter.get(item_id, 0) > 0)
+        print(f"[Recommendation] prioritized selected items: recommended_kept={recommended_kept}/{len(ranked_ids)}")
+    kept = [(item_id, meta_items[item_id]) for item_id in ranked_ids]
     avg_activity = (sum(item_activity.get(item_id, 0) for item_id in kept_item_ids) / len(kept_item_ids)) if kept_item_ids else 0.0
     print(f"[Top Items] total={total}, keep_pct={item_top_pct}%, keep_count={keep_n}, "
           f"strategy={strategy}, avg_item_activity={avg_activity:.2f}")
     return kept
 
+
+def compute_top_review_sets(meta_items, review_df, user_top_pct, item_top_pct, strategy='hybrid'):
+    all_user_ids = sorted(int(x) for x in review_df['user_id'].dropna().unique().tolist()) if 'user_id' in review_df.columns else []
+    user_activity = Counter(int(x) for x in review_df['user_id'].tolist()) if 'user_id' in review_df.columns else Counter()
+    total_users = len(all_user_ids)
+    keep_users = total_users if user_top_pct >= 100 else math.ceil(total_users * max(0.0, user_top_pct) / 100.0)
+    kept_user_ids = _select_ids(all_user_ids, keep_users, user_activity, strategy) if all_user_ids else set()
+
+    all_item_ids = sorted(meta_items.keys())
+    item_activity = Counter(int(x) for x in review_df['item_id'].tolist()) if 'item_id' in review_df.columns else Counter()
+    total_items = len(all_item_ids)
+    keep_items = total_items if item_top_pct >= 100 else math.ceil(total_items * max(0.0, item_top_pct) / 100.0)
+    kept_item_ids = _select_ids(all_item_ids, keep_items, item_activity, strategy)
+
+    user_avg_act, user_min_act, user_max_act = _activity_stats(kept_user_ids, user_activity)
+    item_avg_act, item_min_act, item_max_act = _activity_stats(kept_item_ids, item_activity)
+    print("[Range Check] Users: total={}, keep_pct={}%, keep_count={}, strategy={}, activity(avg/min/max)={:.2f}/{}/{}".format(
+        total_users, user_top_pct, keep_users, strategy, user_avg_act, user_min_act, user_max_act
+    ))
+    print("[Range Check] Items: total={}, keep_pct={}%, keep_count={}, strategy={}, activity(avg/min/max)={:.2f}/{}/{}".format(
+        total_items, item_top_pct, keep_items, strategy, item_avg_act, item_min_act, item_max_act
+    ))
+    return kept_user_ids, kept_item_ids, total_users, total_items, keep_users, keep_items
+
+
+def filter_review_df_by_sets(review_df, kept_user_ids, kept_item_ids):
+    if review_df.empty:
+        return review_df.copy()
+    filtered_df = review_df.copy()
+    if kept_user_ids:
+        filtered_df = filtered_df[filtered_df['user_id'].astype(int).isin(kept_user_ids)]
+    if kept_item_ids is not None and kept_item_ids:
+        filtered_df = filtered_df[filtered_df['item_id'].astype(int).isin(kept_item_ids)]
+    return filtered_df.copy()
+
+
+def build_recommended_item_ids(rec_by_user, kept_user_ids, meta_items, recommended_item_topk):
+    if not rec_by_user:
+        return []
+    topk = min(10, max(1, int(recommended_item_topk)))
+    allowed_users = set(int(x) for x in kept_user_ids) if kept_user_ids else set(rec_by_user.keys())
+    counter = Counter()
+    first_seen = {}
+    order = 0
+    for user_id in sorted(allowed_users):
+        for item_id in rec_by_user.get(user_id, [])[:topk]:
+            if item_id not in meta_items:
+                continue
+            counter[item_id] += 1
+            if item_id not in first_seen:
+                first_seen[item_id] = order
+                order += 1
+    ranked_item_ids = sorted(counter.keys(), key=lambda item_id: (-counter[item_id], first_seen[item_id], item_id))
+    return ranked_item_ids
+
+
+def log_recommended_item_range(rec_by_user, kept_user_ids, recommended_item_topk, recommended_item_ids):
+    kept_users = sorted(int(x) for x in kept_user_ids) if kept_user_ids else sorted(int(x) for x in rec_by_user.keys())
+    topk = min(10, max(1, int(recommended_item_topk)))
+    user_count = len(kept_users)
+    theoretical_max = user_count * topk
+    unique_count = len(recommended_item_ids or [])
+    print(
+        "[Range Check] Recommended Items: users={}, topk_per_user={}, "
+        "max_candidate_mentions={}, unique_items_after_merge={}".format(
+            user_count,
+            topk,
+            theoretical_max,
+            unique_count,
+        )
+    )
+
+
+def build_top_review_items(meta_items, filtered_review_df, kept_item_ids, recommendation_counter=None):
+    review_item_ids = set(int(x) for x in filtered_review_df['item_id'].dropna().unique().tolist()) if 'item_id' in filtered_review_df.columns else set()
+    selected_ids = [item_id for item_id in sorted(meta_items.keys()) if item_id in kept_item_ids and item_id in review_item_ids]
+    if recommendation_counter:
+        selected_ids.sort(key=lambda item_id: (-int(recommendation_counter.get(item_id, 0)), item_id))
+    print(f"[Top Review Items] items_after_user_item_intersection={len(selected_ids)}")
+    return [(item_id, meta_items[item_id]) for item_id in selected_ids]
+
+
+def build_items_from_recommendations(meta_items, recommended_item_ids, review_df=None):
+    if not recommended_item_ids:
+        return []
+    review_item_ids = None
+    if review_df is not None and 'item_id' in review_df.columns:
+        review_item_ids = set(int(x) for x in review_df['item_id'].dropna().unique().tolist())
+    selected_ids = []
+    for item_id in recommended_item_ids:
+        if item_id not in meta_items:
+            continue
+        if review_item_ids is not None and item_id not in review_item_ids:
+            continue
+        selected_ids.append(item_id)
+    return [(item_id, meta_items[item_id]) for item_id in selected_ids]
+
+
+def compute_top_user_ids(review_df, user_top_pct, strategy='hybrid'):
+    all_user_ids = sorted(int(x) for x in review_df['user_id'].dropna().unique().tolist()) if 'user_id' in review_df.columns else []
+    user_activity = Counter(int(x) for x in review_df['user_id'].tolist()) if 'user_id' in review_df.columns else Counter()
+    total_users = len(all_user_ids)
+    keep_users = total_users if user_top_pct >= 100 else math.ceil(total_users * max(0.0, user_top_pct) / 100.0)
+    kept_user_ids = _select_ids(all_user_ids, keep_users, user_activity, strategy) if all_user_ids else set()
+    user_avg_act, user_min_act, user_max_act = _activity_stats(kept_user_ids, user_activity)
+    print("[Range Check] Users: total={}, keep_pct={}%, keep_count={}, strategy={}, activity(avg/min/max)={:.2f}/{}/{}".format(
+        total_users, user_top_pct, keep_users, strategy, user_avg_act, user_min_act, user_max_act
+    ))
+    return kept_user_ids
+
 # ===================== 属性特征（直接计算） =====================
+
+
+def _build_attribute_refine_prompt(meta_item, raw_text_feature):
+    title = str(meta_item.get('title', '') or '').strip()
+    raw_text_feature = str(raw_text_feature or '').strip()
+    return (
+        "You are rewriting structured product metadata into a natural item feature summary.\n"
+        "Task:\n"
+        "1. Keep only information grounded in the provided metadata.\n"
+        "2. Rewrite it into one concise, fluent English paragraph.\n"
+        "3. Remove template wording like 'this item' or 'it includes' when possible.\n"
+        "4. Do not invent details, ratings, opinions, or user preferences.\n"
+        "5. Focus on brand, notable features, and description details that help understand the item.\n"
+        "6. Output only the rewritten paragraph.\n\n"
+        f"Item title: {title}\n"
+        f"Metadata summary:\n{raw_text_feature if raw_text_feature else '(empty)'}"
+    )
+
+
+def _attribute_terms(text):
+    return [tok for tok in re.findall(r"[A-Za-z0-9]+", str(text or "").lower()) if tok and tok not in _ATTRIBUTE_STOPWORDS]
+
+
+def _attribute_should_fallback(meta_item, raw_text_feature, rewritten_text):
+    rewritten_terms = set(_attribute_terms(rewritten_text))
+    if not rewritten_terms:
+        return True
+
+    title = str(meta_item.get('title', '') or '').strip()
+    title_terms = set(_attribute_terms(title))
+    if title_terms and rewritten_terms.isdisjoint(title_terms):
+        return True
+
+    raw_terms = set(_attribute_terms(raw_text_feature))
+    if not raw_terms:
+        return False
+
+    overlap_ratio = len(rewritten_terms & raw_terms) / max(1, len(raw_terms))
+    return overlap_ratio < 0.12
+
 
 def get_feature_directly(meta_items):
     num_features, text_features = dict(), dict()
@@ -143,6 +357,51 @@ def get_feature_directly(meta_items):
         num_features[item_id] = num_feature
         text_features[item_id] = text_feature
     return num_features, text_features
+
+
+def rewrite_attribute_features(meta_items, text_features, args):
+    if not text_features:
+        return text_features
+
+    item_ids = []
+    prompts = []
+    rewritten = {}
+    for item_id, raw_feature in sorted(text_features.items()):
+        raw_feature = str(raw_feature or '').strip()
+        if not raw_feature:
+            rewritten[item_id] = ''
+            continue
+        item_ids.append(item_id)
+        prompts.append(_build_attribute_refine_prompt(meta_items.get(item_id, {}), raw_feature))
+
+    if not prompts:
+        return rewritten
+
+    if args.text_infer_backend == 'vllm':
+        llm = _get_offline_text_llm(args)
+        outputs = llm.generate_texts(
+            prompts,
+            max_new_tokens=args.vllm_feature_max_tokens,
+            batch_size=args.vllm_batch_size,
+            desc="[ATTRIBUTE][vLLM] rewrite",
+        )
+    else:
+        outputs = []
+        for prompt in tqdm(prompts, desc='[ATTRIBUTE][API] rewrite'):
+            outputs.append(call_base_llm(args.api_type, prompt))
+
+    fallback_count = 0
+    for item_id, output in zip(item_ids, outputs):
+        text = str(output or '').strip()
+        raw_text = text_features[item_id]
+        if (not text) or _attribute_should_fallback(meta_items.get(item_id, {}), raw_text, text):
+            rewritten[item_id] = raw_text
+            fallback_count += 1
+        else:
+            rewritten[item_id] = text
+    if fallback_count:
+        print(f"[ATTRIBUTE] rewrite_fallback={fallback_count}/{len(item_ids)}")
+    return rewritten
 
 def save_attribute_feature(save_path, features, type):
     assert type in ['num', 'text'], f"Item attribute feature type must be in ['num', 'text'], got '{type}'."
@@ -161,7 +420,7 @@ def save_attribute_feature(save_path, features, type):
 
 # ===================== LLM 特征（评论/图片） =====================
 
-def get_feature_with_llm_slice(items_slice, api_type, image_max_num, type, review_df=None):
+def get_feature_with_llm_slice(items_slice, api_type, image_max_num, type, args, review_df=None):
     """
     items_slice: list[(item_id, meta_item dict)]
     type: 'review' | 'image'
@@ -173,7 +432,15 @@ def get_feature_with_llm_slice(items_slice, api_type, image_max_num, type, revie
     for item_id, meta_item in tqdm(items_slice, desc=f'get item {type} feature: {len(items_slice)} items'):
         item_title = meta_item['title']
         if type == 'review':
-            feature = extract_review_feature(review_df, item_id, item_title, api_type, image_max_num)
+            feature = extract_review_feature(
+                review_df,
+                item_id,
+                item_title,
+                api_type,
+                image_max_num,
+                max_review_samples=args.item_review_max_samples,
+                sample_strategy=args.item_review_sample_strategy,
+            )
         else:  # image
             image_urls = meta_item['imageURL']
             if image_urls != '':
@@ -184,7 +451,7 @@ def get_feature_with_llm_slice(items_slice, api_type, image_max_num, type, revie
         features[item_id] = feature
     return features
 
-def get_feature_with_llm_slice_parallel(items_slice, api_type, image_max_num, type, num_workers, review_df=None):
+def get_feature_with_llm_slice_parallel(items_slice, api_type, image_max_num, type, num_workers, args, review_df=None):
     assert type in ['review', 'image'], f"LLM feature type must be in ['review', 'image'], got '{type}'."
     if not items_slice:
         return {}
@@ -193,7 +460,15 @@ def get_feature_with_llm_slice_parallel(items_slice, api_type, image_max_num, ty
         item_id, meta_item = x
         item_title = meta_item['title']
         if type == 'review':
-            feature = extract_review_feature(review_df, item_id, item_title, api_type, image_max_num)
+            feature = extract_review_feature(
+                review_df,
+                item_id,
+                item_title,
+                api_type,
+                image_max_num,
+                max_review_samples=args.item_review_max_samples,
+                sample_strategy=args.item_review_sample_strategy,
+            )
         else:
             image_urls = meta_item['imageURL']
             if image_urls != '':
@@ -248,6 +523,7 @@ def get_and_save_feature_with_llm(top_items, args, type, review_df=None):
                 image_max_num=args.review_image_max_num,
                 type='review',
                 num_workers=args.num_workers,
+                args=args,
                 review_df=review_df
             )
         else:
@@ -257,6 +533,7 @@ def get_and_save_feature_with_llm(top_items, args, type, review_df=None):
                 image_max_num=args.item_image_max_num,
                 type='image',
                 num_workers=args.num_workers,
+                args=args,
                 review_df=None
             )
 
@@ -492,24 +769,46 @@ def _close_offline_llms():
     _VISION_LLM = None
 
 
-def _extract_bool(text: str) -> bool:
-    if not isinstance(text, str):
-        return False
-    parsed = str2bool_relevance(text)
-    return parsed is True
+def _warmup_requested_offline_llms(args):
+    need_text = (
+        args.text_infer_backend == 'vllm'
+        and (
+            'attribute' in args.feature_types
+            or 'review' in args.feature_types
+            or args.get_review_base_stage
+            or args.get_review_finalize_stage
+            or args.get_image_finalize_stage
+        )
+    )
+    need_vision = (
+        args.vision_infer_backend == 'vllm'
+        and (
+            'image' in args.feature_types
+            or args.get_review_vision_stage
+            or args.get_image_vision_stage
+        )
+    )
+    if need_text:
+        _get_offline_text_llm(args)
+    if need_vision:
+        _get_offline_vision_llm(args)
 
 
 def _build_review_base_rows_vllm(items_slice, review_df, args):
     llm = _get_offline_text_llm(args)
 
     rows = []
-    relevance_prompts = []
-    relevance_meta = []
+    feature_prompts = []
+    feature_meta = []
 
     for item_id, meta_item in items_slice:
         item_title = meta_item['title']
         reviews = get_item_review(review_df, item_id)
-        filtered_reviews = filter_review(reviews)
+        filtered_reviews = filter_review(
+            reviews,
+            max_review_samples=args.item_review_max_samples,
+            sample_strategy=args.item_review_sample_strategy,
+        )
         row = {
             'item_id': item_id,
             'item_title': item_title,
@@ -519,43 +818,19 @@ def _build_review_base_rows_vllm(items_slice, review_df, args):
         rows.append(row)
         for review in filtered_reviews:
             review_text = review['text']
-            prompt = random.choice(en_prompt_template['item_relevance']).format(
-                item_title=item_title, review=review_text
-            )
-            relevance_prompts.append(prompt)
-            relevance_meta.append({
-                'row': row,
-                'item_title': item_title,
-                'review_text': review_text,
-                'has_image': 'image' in review,
-                'image_urls': _safe_review_image_urls(review.get('image')),
-            })
-
-    relevance_outputs = llm.generate_texts(
-        relevance_prompts,
-        max_new_tokens=args.vllm_relevance_max_tokens,
-        batch_size=args.vllm_batch_size,
-        desc="[REVIEW-BASE][vLLM] item_relevance",
-    )
-
-    feature_prompts = []
-    feature_meta = []
-    for meta, output in zip(relevance_meta, relevance_outputs):
-        if not _extract_bool(output):
-            continue
-        if meta['has_image']:
-            if meta['image_urls']:
-                meta['row']['vision_candidates'].append({
-                    'review_text': meta['review_text'],
-                    'image_urls': meta['image_urls'][:args.review_image_max_num],
+            image_urls = _safe_review_image_urls(review.get('image'))
+            if image_urls:
+                row['vision_candidates'].append({
+                    'review_text': review_text,
+                    'image_urls': image_urls[:args.review_image_max_num],
                 })
-            continue
-        prompt = random.choice(en_prompt_template['single_review_no_image']).format(
-            item_title=meta['item_title'],
-            single_item_review=meta['review_text'],
-        )
-        feature_prompts.append(prompt)
-        feature_meta.append(meta)
+                continue
+            prompt = random.choice(en_prompt_template['single_review_no_image']).format(
+                item_title=item_title,
+                single_item_review=review_text,
+            )
+            feature_prompts.append(prompt)
+            feature_meta.append(row)
 
     feature_outputs = llm.generate_texts(
         feature_prompts,
@@ -564,9 +839,9 @@ def _build_review_base_rows_vllm(items_slice, review_df, args):
         desc="[REVIEW-BASE][vLLM] single_review_no_image",
     )
 
-    for meta, output in zip(feature_meta, feature_outputs):
+    for row, output in zip(feature_meta, feature_outputs):
         if isinstance(output, str) and output.strip():
-            meta['row']['base_features'].append(output.strip())
+            row['base_features'].append(output.strip())
 
     return [
         {
@@ -590,9 +865,6 @@ def _build_review_finalize_results_vllm(records, args):
         base_features = _json_loads(row['base_features'], [])
         vision_features = _json_loads(row['vision_features'], [])
         all_features = [x for x in (base_features + vision_features) if isinstance(x, str) and x.strip()]
-        max_features = max(1, int(args.vllm_finalize_max_features))
-        max_feature_chars = max(1, int(args.vllm_finalize_max_feature_chars))
-        all_features = [x[:max_feature_chars] for x in all_features[:max_features]]
         if not all_features:
             empty_item_ids.append(item_id)
             continue
@@ -623,9 +895,7 @@ def _build_image_finalize_results_vllm(records, args):
         item_id = int(row['item_id'])
         item_title = row['item_title']
         descriptions = _json_loads(row['descriptions'], [])
-        max_features = max(1, int(args.vllm_finalize_max_features))
-        max_feature_chars = max(1, int(args.vllm_finalize_max_feature_chars))
-        descriptions = [x[:max_feature_chars] for x in descriptions[:max_features] if isinstance(x, str) and x.strip()]
+        descriptions = [x for x in descriptions if isinstance(x, str) and x.strip()]
         if not descriptions:
             empty_item_ids.append(item_id)
             continue
@@ -650,9 +920,9 @@ def _build_image_finalize_results_vllm(records, args):
 
 def _build_review_vision_rows_vllm(records, args, local_image_map):
     rows = []
-    relevance_prompts = []
-    relevance_images = []
-    relevance_meta = []
+    feature_prompts = []
+    feature_images = []
+    feature_meta = []
 
     for row in records:
         item_id = int(row['item_id'])
@@ -675,41 +945,18 @@ def _build_review_vision_rows_vllm(records, args, local_image_map):
             image_urls = [u for u in image_urls if isinstance(u, str) and u.strip()]
             if not image_urls:
                 continue
-            prompt = random.choice(en_prompt_template['image_relevance']).format(
-                item_title=item_title, review=review_text
+            prompt = random.choice(en_prompt_template['single_review_with_image']).format(
+                item_title=item_title,
+                single_item_review=review_text,
             )
-            relevance_prompts.append(prompt)
-            relevance_images.append(image_urls[:args.review_image_max_num])
-            relevance_meta.append({
+            feature_prompts.append(prompt)
+            feature_images.append(image_urls[:args.review_image_max_num])
+            feature_meta.append({
                 'row': out_row,
-                'item_title': item_title,
-                'review_text': review_text,
                 'image_urls': image_urls[:args.review_image_max_num],
             })
 
     llm = _get_offline_vision_llm(args)
-    relevance_outputs = llm.generate_texts(
-        relevance_prompts,
-        relevance_images,
-        max_new_tokens=args.vllm_relevance_max_tokens,
-        batch_size=args.vllm_vision_batch_size,
-        desc="[REVIEW-VISION][vLLM] image_relevance",
-    )
-
-    feature_prompts = []
-    feature_images = []
-    feature_meta = []
-    for meta, output in zip(relevance_meta, relevance_outputs):
-        if not _extract_bool(output):
-            continue
-        prompt = random.choice(en_prompt_template['single_review_with_image']).format(
-            item_title=meta['item_title'],
-            single_item_review=meta['review_text'],
-        )
-        feature_prompts.append(prompt)
-        feature_images.append(meta['image_urls'])
-        feature_meta.append(meta)
-
     feature_outputs = llm.generate_texts(
         feature_prompts,
         feature_images,
@@ -780,9 +1027,8 @@ def _build_image_vision_rows_vllm(items_slice, args, local_image_map):
 def get_and_save_review_base_stage(top_items, review_df, args):
     """
     阶段1（base-only）：
-    - item_relevance（base）
     - 无图评论特征提取（base）
-    - 仅记录有图且相关的候选，供阶段2 vision 使用
+    - 仅记录有图评论候选，供阶段2 vision 使用
     """
     start_idx = args.item_review_start_idx
     end_idx_total = len(top_items)
@@ -806,20 +1052,16 @@ def get_and_save_review_base_stage(top_items, review_df, args):
                 item_id, meta_item = x
                 item_title = meta_item['title']
                 reviews = get_item_review(review_df, item_id)
-                filtered_reviews = filter_review(reviews)
+                filtered_reviews = filter_review(
+                    reviews,
+                    max_review_samples=args.item_review_max_samples,
+                    sample_strategy=args.item_review_sample_strategy,
+                )
 
                 base_features = []
                 vision_candidates = []
                 for review in filtered_reviews:
                     review_text = review['text']
-                    item_relevance_prompt = random.choice(en_prompt_template['item_relevance']).format(
-                        item_title=item_title, review=review_text
-                    )
-                    is_item_relevance_str = call_base_llm(args.api_type, item_relevance_prompt)
-                    is_item_relevance = str2bool_relevance(is_item_relevance_str)
-                    if is_item_relevance is not True:
-                        continue
-
                     if 'image' in review:
                         safe_urls = _safe_review_image_urls(review.get('image'))
                         if not safe_urls:
@@ -857,7 +1099,7 @@ def get_and_save_review_base_stage(top_items, review_df, args):
 def get_and_save_review_vision_stage(args):
     """
     阶段2（vision-only）：
-    - 对阶段1产出的有图候选做 image_relevance + single_review_with_image
+    - 对阶段1产出的有图候选做 single_review_with_image
     - 输出 vision_features，等待阶段3 base 汇总
     """
     start_idx_plus_1 = args.item_review_start_idx + 1
@@ -900,15 +1142,6 @@ def get_and_save_review_vision_stage(args):
                     review_text = cand.get('review_text', '')
                     image_urls = _safe_review_image_urls(cand.get('image_urls'))
                     if not image_urls:
-                        continue
-                    image_relevance_prompt = random.choice(en_prompt_template['image_relevance']).format(
-                        item_title=item_title, review=review_text
-                    )
-                    is_image_rel_str = call_vision_llm(args.api_type, image_relevance_prompt, image_urls[:args.review_image_max_num])
-                    if not is_image_rel_str:
-                        continue
-                    is_image_rel = str2bool_relevance(is_image_rel_str)
-                    if is_image_rel is not True:
                         continue
                     prompt = random.choice(en_prompt_template['single_review_with_image']).format(
                         item_title=item_title, single_item_review=review_text
@@ -1154,6 +1387,75 @@ def _combine_chain(save_path_prefix, save_path_suffix, start_idx):
     df_all = pd.concat(dfs, ignore_index=True).sort_values(by='item_id')
     return save_path, df_all, chain
 
+
+def _clean_combined_feature_df(df):
+    if df.empty:
+        return df.copy()
+    out = df.copy()
+    out['item_id'] = pd.to_numeric(out['item_id'], errors='coerce')
+    out = out[out['item_id'].notna()]
+    out['item_id'] = out['item_id'].astype(int)
+    out['feature'] = out['feature'].fillna('').astype(str).str.strip()
+    empty_like = {'', '[]', '{}', 'nan', 'none', 'null'}
+    out = out[~out['feature'].str.lower().isin(empty_like)]
+    out = out.drop_duplicates(subset=['item_id'], keep='first')
+    out = out.sort_values(by='item_id').reset_index(drop=True)
+    return out
+
+
+def _normalize_attribute_text_feature(text, max_chars=4000):
+    text = str(text or '').replace('\\n', '\n').strip()
+    if not text:
+        return ''
+
+    brand_match = re.search(r"this item's brand is\s*(.*?)(?:,|\.|$)", text, flags=re.IGNORECASE)
+    brand = brand_match.group(1).strip() if brand_match else ''
+
+    desc_match = re.search(r"it'?s description includes:\s*(.*)$", text, flags=re.IGNORECASE | re.DOTALL)
+    desc_text = desc_match.group(1).strip() if desc_match else text
+    desc_text = re.sub(r'^\s*\d+\.\s*', '', desc_text)
+    desc_text = re.sub(r'\n\s*\d+\.\s*', ' ', desc_text)
+    desc_text = re.sub(r'\s+', ' ', desc_text).strip(" ,;")
+
+    feature_match = re.search(r"the feature of this item includes:\s*(.*?)(?:it'?s description includes:|$)", text, flags=re.IGNORECASE | re.DOTALL)
+    feature_text = ''
+    if feature_match:
+        feature_text = feature_match.group(1).strip()
+        feature_text = re.sub(r'^\s*\d+\.\s*', '', feature_text)
+        feature_text = re.sub(r'\n\s*\d+\.\s*', '; ', feature_text)
+        feature_text = re.sub(r'\s+', ' ', feature_text).strip(" ,;")
+
+    pieces = []
+    if brand:
+        pieces.append(f"Brand: {brand}.")
+    if feature_text:
+        pieces.append(feature_text.rstrip('.;') + '.')
+    if desc_text:
+        pieces.append(desc_text.rstrip('.;') + '.')
+
+    cleaned = ' '.join(pieces) if pieces else re.sub(r'\s+', ' ', text)
+    cleaned = re.sub(r'\s+', ' ', cleaned).strip()
+    if max_chars and len(cleaned) > max_chars:
+        clipped = cleaned[:max_chars].rsplit(' ', 1)[0].rstrip(' ,;')
+        cleaned = (clipped if clipped else cleaned[:max_chars]).rstrip('.')
+        cleaned += '.'
+    return cleaned
+
+
+def _clean_text_attribute_feature_df(df, max_chars=4000):
+    out = _clean_combined_feature_df(df[['item_id', 'feature']])
+    if out.empty:
+        return out, 0, 0
+    template_mask = out['feature'].fillna('').astype(str).str.contains(
+        r"this item's brand is|the feature of this item includes|it'?s description includes:",
+        case=False,
+        regex=True,
+    )
+    long_mask = out['feature'].fillna('').astype(str).str.len() > max_chars
+    out['feature'] = out['feature'].map(lambda x: _normalize_attribute_text_feature(x, max_chars=max_chars))
+    out = _clean_combined_feature_df(out)
+    return out, int(template_mask.sum()), int(long_mask.sum())
+
 def combine_feature_file(args, type):
     """严格连续链式合并；type: 'review' | 'image'"""
     assert type in ['review', 'image'], f"Combined feature type must be in ['review', 'image'], got '{type}'."
@@ -1162,7 +1464,10 @@ def combine_feature_file(args, type):
     start_idx = getattr(args, f'item_{type}_start_idx')
 
     save_path, df_all, chain = _combine_chain(save_path_prefix, save_path_suffix, start_idx)
+    before_len = len(df_all)
+    df_all = _clean_combined_feature_df(df_all)
     df_all.to_csv(save_path, index=False)
+    print(f"[COMBINE] cleaned {type}: kept_rows={len(df_all)}/{before_len}")
 
     # 归档原分片
     tmp_path = f'output/{args.dataset}/tmp/'
@@ -1196,6 +1501,59 @@ def combine_feature_file(args, type):
                 shutil.move(file_path, dest_path)
 
     print(f"The {type} feature has been saved to {save_path}, and the temporary files involved are also saved to {tmp_path}")
+
+
+def combine_attribute_feature_file(args, type, expected_total=None):
+    assert type in ['text', 'num'], f"Combined attribute feature type must be in ['text', 'num'], got '{type}'."
+    src_path = args.text_attribute_feature_save_path if type == 'text' else args.num_attribute_feature_save_path
+    if not os.path.exists(src_path):
+        raise FileNotFoundError(f"attribute feature source not found: {src_path}")
+
+    df = pd.read_csv(src_path)
+    if 'item_id' not in df.columns:
+        raise ValueError(f"attribute feature file missing item_id column: {src_path}")
+
+    if type == 'text':
+        if 'feature' not in df.columns:
+            raise ValueError(f"text attribute feature file missing feature column: {src_path}")
+        before_len = len(df)
+        df, template_rewrites, long_clips = _clean_text_attribute_feature_df(df[['item_id', 'feature']])
+        end_idx = max(0, int(expected_total)) if expected_total is not None else len(df)
+        save_path = os.path.join(
+            os.path.dirname(os.path.dirname(src_path)) if os.path.basename(os.path.dirname(src_path)) == 'tmp' else os.path.dirname(src_path),
+            f'text_attribute_feature_1_{end_idx}.{args.feature_save_path_suffix}'
+        )
+        df.to_csv(save_path, index=False)
+        print(
+            f"[COMBINE] cleaned text attribute: kept_rows={len(df)}/{before_len}, "
+            f"template_rewrites={template_rewrites}, long_clips={long_clips}"
+        )
+    else:
+        df = df.copy()
+        df['item_id'] = pd.to_numeric(df['item_id'], errors='coerce')
+        df = df[df['item_id'].notna()]
+        df['item_id'] = df['item_id'].astype(int)
+        value_cols = [c for c in df.columns if c != 'item_id']
+        if value_cols:
+            keep_mask = pd.Series(False, index=df.index)
+            for col in value_cols:
+                col_values = df[col].fillna('').astype(str).str.strip().str.lower()
+                keep_mask = keep_mask | (~col_values.isin({'', 'nan', 'none', 'null'}))
+            df = df[keep_mask]
+        df = df.drop_duplicates(subset=['item_id'], keep='first').sort_values(by='item_id').reset_index(drop=True)
+        end_idx = max(0, int(expected_total)) if expected_total is not None else len(df)
+        save_path = os.path.join(
+            os.path.dirname(os.path.dirname(src_path)) if os.path.basename(os.path.dirname(src_path)) == 'tmp' else os.path.dirname(src_path),
+            f'num_attribute_feature_1_{end_idx}.{args.feature_save_path_suffix}'
+        )
+        df.to_csv(save_path, index=False)
+
+    tmp_path = f'output/{args.dataset}/tmp/'
+    os.makedirs(tmp_path, exist_ok=True)
+    dest_path = os.path.join(tmp_path, os.path.basename(src_path))
+    if os.path.abspath(src_path) != os.path.abspath(dest_path):
+        shutil.move(src_path, dest_path)
+    print(f"The {type} attribute feature has been saved to {save_path}, and the source file is archived to {tmp_path}")
 
 # ===================== 微调数据生成 =====================
 
@@ -1368,10 +1726,16 @@ if __name__ == '__main__':
     # 元数据与评论
     parser.add_argument('--meta_item_path', type=str, default='data/meta_item.csv')
     parser.add_argument('--review_path', type=str, default='data/review.csv')
+    parser.add_argument('--recommendation_file', type=str, default='data/top10.txt',
+                        help='推荐结果文件；若存在，则直接按被保留用户的推荐物品集合处理，优先于 item_top_pct')
+    parser.add_argument('--recommended_item_topk', type=int, default=10,
+                        help='推荐文件存在时，仅保留前多少个推荐物品用于特征提取；最大为 10')
 
     # Top 百分比控制（核心改动）
+    parser.add_argument('--user_top_pct', type=float, default=100.0,
+                        help='仅保留 review 中 user_id 升序前 X%% 的用户（用于 review 特征获取）')
     parser.add_argument('--item_top_pct', type=float, default=100.0,
-                        help='仅保留 item_id 升序前 X%% 的物品（用于 review/image 特征获取）')
+                        help='仅在没有可用推荐文件时生效：保留 item_id 升序前 X%% 的物品（用于 review/image 特征获取）')
     parser.add_argument('--subset_strategy', type=str, default='hybrid', choices=['range', 'spread', 'hybrid'],
                         help='top%% 子集选择策略：range=按最小ID截前X%%；spread=全范围均匀抽样；hybrid=70%%覆盖+30%%活跃优先')
 
@@ -1407,13 +1771,8 @@ if __name__ == '__main__':
     parser.add_argument('--vllm_vision_image_max_pixels', type=int, default=1048576,
                         help='多模态离线推理时图片总像素会先限制到该值以内，降低视觉 token 数')
     parser.add_argument('--vllm_dtype', type=str, default='auto')
-    parser.add_argument('--vllm_relevance_max_tokens', type=int, default=8)
     parser.add_argument('--vllm_feature_max_tokens', type=int, default=192)
     parser.add_argument('--vllm_summary_max_tokens', type=int, default=256)
-    parser.add_argument('--vllm_finalize_max_features', type=int, default=48,
-                        help='finalize 阶段最多保留多少条 feature / description 参与汇总')
-    parser.add_argument('--vllm_finalize_max_feature_chars', type=int, default=240,
-                        help='finalize 阶段每条 feature / description 最多保留多少字符')
     parser.add_argument('--vision_image_cache_dir', type=str, default='output/tmp/vision_image_cache')
     parser.add_argument('--vision_download_workers', type=int, default=16)
     parser.add_argument('--vision_download_timeout', type=int, default=15)
@@ -1421,6 +1780,10 @@ if __name__ == '__main__':
                         help='预下载失败时最多打印多少条失败示例；其余仅做数量汇总')
     parser.add_argument('--item_image_max_num', type=int, default=sys.maxsize)
     parser.add_argument('--review_image_max_num', type=int, default=sys.maxsize)
+    parser.add_argument('--item_review_max_samples', type=int, default=0,
+                        help='每个物品最多使用多少条 review 提取评论特征；<=0 表示保留全部 review')
+    parser.add_argument('--item_review_sample_strategy', type=str, default='spread', choices=['spread', 'head', 'tail'],
+                        help='物品评论固定采样策略：spread=稳定均匀抽样；head=保留最早若干条；tail=保留最近若干条')
 
     # 特征数据保存
     parser.add_argument('--text_attribute_feature_save_path', type=str, default='output/tmp/text_attribute_feature.csv')
@@ -1438,7 +1801,7 @@ if __name__ == '__main__':
 
     # 特征数据汇总
     parser.add_argument('--combine', action='store_true', default=False)
-    parser.add_argument('--combine_types', nargs='*', default=['review', 'image'])
+    parser.add_argument('--combine_types', nargs='*', default=['review', 'image'], choices=['review', 'image', 'attribute'])
 
     # 微调数据生成
     parser.add_argument('--generate_finetune_data', action='store_true', default=False)
@@ -1450,6 +1813,7 @@ if __name__ == '__main__':
 
     args = parser.parse_args()
     _apply_dataset_paths(args)
+    args.recommendation_file = _resolve_recommendation_file(args.recommendation_file, args.dataset)
     if args.num_workers < 1:
         raise ValueError('--num_workers must be >= 1')
 
@@ -1457,27 +1821,69 @@ if __name__ == '__main__':
         # 读取
         meta_items = read_meta_item(args.meta_item_path)
         review_df = read_review(args.review_path)
+        rec_by_user, recommendation_counter = read_recommendation_data(args.recommendation_file)
+        _warmup_requested_offline_llms(args)
+        if recommendation_counter:
+            print(f"[Recommendation] file={args.recommendation_file}")
 
-        # Top 物品列表（用于 review/image）
-        top_items = select_top_items(meta_items, args.item_top_pct, strategy=args.subset_strategy, review_df=review_df)
+        kept_user_ids = compute_top_user_ids(
+            review_df=review_df,
+            user_top_pct=args.user_top_pct,
+            strategy=args.subset_strategy,
+        )
+        recommended_item_ids = build_recommended_item_ids(
+            rec_by_user,
+            kept_user_ids,
+            meta_items,
+            args.recommended_item_topk,
+        )
+        if recommended_item_ids:
+            if args.recommended_item_topk > 10:
+                raise ValueError('--recommended_item_topk must be <= 10')
+            log_recommended_item_range(
+                rec_by_user,
+                kept_user_ids,
+                args.recommended_item_topk,
+                recommended_item_ids,
+            )
+
+        # 推荐文件存在时，直接按推荐物品集合处理；否则退回 item_top_pct 逻辑
+        if recommended_item_ids:
+            top_items = build_items_from_recommendations(meta_items, recommended_item_ids)
+            top_review_items = build_items_from_recommendations(meta_items, recommended_item_ids, review_df=review_df)
+        else:
+            top_items = select_top_items(
+                meta_items,
+                args.item_top_pct,
+                strategy=args.subset_strategy,
+                review_df=review_df,
+                recommendation_counter=recommendation_counter,
+            )
+            top_review_items = build_items_from_recommendations(
+                meta_items,
+                [item_id for item_id, _ in top_items],
+                review_df=review_df,
+            )
 
         # 获取与保存特征
         feature_types = args.feature_types
         if 'attribute' in feature_types:
-            # 属性特征对 Top 过滤通常不必做（保留全量更利于下游）；若需要也可在此加选择器
-            num_features, text_features = get_feature_directly(meta_items)
+            selected_meta_items = {item_id: meta_item for item_id, meta_item in top_items}
+            print(f"[ATTRIBUTE] selected_items={len(selected_meta_items)}")
+            num_features, text_features = get_feature_directly(selected_meta_items)
+            text_features = rewrite_attribute_features(selected_meta_items, text_features, args)
             save_attribute_feature(args.num_attribute_feature_save_path, num_features, type='num')
             save_attribute_feature(args.text_attribute_feature_save_path, text_features, type='text')
 
         if 'review' in feature_types:
-            get_and_save_feature_with_llm(top_items, args, type='review', review_df=review_df)
+            get_and_save_feature_with_llm(top_review_items, args, type='review', review_df=review_df)
 
         if 'image' in feature_types:
             get_and_save_feature_with_llm(top_items, args, type='image')
 
         # 串行 API 流水（与 feature_types 独立，可单独执行）
         if args.get_review_base_stage:
-            get_and_save_review_base_stage(top_items, review_df, args)
+            get_and_save_review_base_stage(top_review_items, review_df, args)
         if args.get_review_vision_stage:
             get_and_save_review_vision_stage(args)
         if args.get_review_finalize_stage:
@@ -1491,6 +1897,9 @@ if __name__ == '__main__':
         # 合并（连续链式）
         if args.combine:
             combine_types = args.combine_types
+            if 'attribute' in combine_types:
+                combine_attribute_feature_file(args, type='text', expected_total=len(top_items))
+                combine_attribute_feature_file(args, type='num', expected_total=len(top_items))
             if 'review' in combine_types:
                 combine_feature_file(args, type='review')
             if 'image' in combine_types:

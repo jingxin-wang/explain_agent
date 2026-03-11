@@ -589,7 +589,7 @@ python build_explain_sft_data.py \
 python build_explain_sft_data.py \
   --dataset Office_Products \
   --text_infer_backend vllm \
-  --target_kinds user_interest item_feature joint \
+  --target_kinds joint \
   --vllm_model_path Qwen/Qwen2.5-14B-Instruct-AWQ \
   --vllm_gpu_memory_utilization 0.85 \
   --vllm_max_model_len 4096 \

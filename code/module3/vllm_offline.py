@@ -6,6 +6,7 @@ from typing import Iterable, List, Sequence
 import gc
 import math
 import os
+import time
 
 from tqdm import tqdm
 
@@ -45,6 +46,11 @@ class OfflineTextLLM:
             trust_remote_code=True,
         )
         self._tokenizer = self._llm.get_tokenizer()
+        self._stats_batches = 0
+        self._stats_prompt_tokens = 0
+        self._stats_output_tokens = 0
+        self._stats_elapsed = 0.0
+        self._last_stats = {}
 
     def close(self) -> None:
         llm = getattr(self, "_llm", None)
@@ -61,6 +67,9 @@ class OfflineTextLLM:
         self._llm = None
         self._tokenizer = None
         gc.collect()
+
+    def get_last_stats(self) -> dict:
+        return dict(self._last_stats)
 
     @staticmethod
     def _truncate_text(text: str, keep_ratio: float) -> str:
@@ -124,6 +133,16 @@ class OfflineTextLLM:
                 )
                 outputs.extend(batch_outputs)
                 progress.update(len(batch_prompts))
+                stats = self.get_last_stats()
+                if stats:
+                    progress.set_postfix_str(
+                        "tok/s in={:.1f} out={:.1f} total={:.1f} cum={:.1f}".format(
+                            stats.get("prompt_tok_s", 0.0),
+                            stats.get("output_tok_s", 0.0),
+                            stats.get("total_tok_s", 0.0),
+                            stats.get("cum_total_tok_s", 0.0),
+                        )
+                    )
         finally:
             progress.close()
         return outputs
@@ -148,13 +167,44 @@ class OfflineTextLLM:
                     self._to_chat_prompt(self._truncate_text(prompt, keep_ratio))
                     for prompt in prompts
                 ]
+                prompt_token_count = sum(
+                    len(self._tokenizer.encode(prompt, add_special_tokens=False))
+                    for prompt in chat_prompts
+                )
+                start_time = time.perf_counter()
                 batch_outputs = self._llm.generate(chat_prompts, params, use_tqdm=False)
+                elapsed = max(time.perf_counter() - start_time, 1e-9)
                 outputs = []
+                output_token_count = 0
                 for out in batch_outputs:
                     text = ""
                     if getattr(out, "outputs", None):
                         text = out.outputs[0].text
+                        token_ids = getattr(out.outputs[0], "token_ids", None)
+                        if token_ids is not None:
+                            output_token_count += len(token_ids)
+                        else:
+                            output_token_count += len(self._tokenizer.encode(text, add_special_tokens=False))
                     outputs.append(text.strip())
+                self._stats_batches += 1
+                self._stats_prompt_tokens += prompt_token_count
+                self._stats_output_tokens += output_token_count
+                self._stats_elapsed += elapsed
+                prompt_tok_s = prompt_token_count / elapsed
+                output_tok_s = output_token_count / elapsed
+                total_tok_s = (prompt_token_count + output_token_count) / elapsed
+                cum_total_tok_s = (self._stats_prompt_tokens + self._stats_output_tokens) / max(self._stats_elapsed, 1e-9)
+                self._last_stats = {
+                    "batch": self._stats_batches,
+                    "reqs": len(prompts),
+                    "prompt_tokens": prompt_token_count,
+                    "output_tokens": output_token_count,
+                    "elapsed": elapsed,
+                    "prompt_tok_s": prompt_tok_s,
+                    "output_tok_s": output_tok_s,
+                    "total_tok_s": total_tok_s,
+                    "cum_total_tok_s": cum_total_tok_s,
+                }
                 return outputs
             except Exception as exc:
                 if self._is_context_too_long_error(exc):
@@ -197,6 +247,11 @@ class OfflineVisionLLM:
             config.model_path,
             trust_remote_code=True,
         )
+        self._stats_batches = 0
+        self._stats_prompt_tokens = 0
+        self._stats_output_tokens = 0
+        self._stats_elapsed = 0.0
+        self._last_stats = {}
 
     def close(self) -> None:
         llm = getattr(self, "_llm", None)
@@ -213,6 +268,9 @@ class OfflineVisionLLM:
         self._llm = None
         self._processor = None
         gc.collect()
+
+    def get_last_stats(self) -> dict:
+        return dict(self._last_stats)
 
     @staticmethod
     def _truncate_text(text: str, keep_ratio: float) -> str:
@@ -340,6 +398,16 @@ class OfflineVisionLLM:
                 )
                 outputs.extend(batch_outputs)
                 progress.update(len(batch_preloaded))
+                stats = self.get_last_stats()
+                if stats:
+                    progress.set_postfix_str(
+                        "tok/s in={:.1f} out={:.1f} total={:.1f} cum={:.1f}".format(
+                            stats.get("prompt_tok_s", 0.0),
+                            stats.get("output_tok_s", 0.0),
+                            stats.get("total_tok_s", 0.0),
+                            stats.get("cum_total_tok_s", 0.0),
+                        )
+                    )
         finally:
             progress.close()
         return outputs
@@ -361,23 +429,36 @@ class OfflineVisionLLM:
         for keep_ratio in self._config.prompt_keep_ratios:
             try:
                 inputs = []
+                prompt_texts = []
                 for prompt, images in preloaded:
                     if not images:
                         inputs.append(None)
                         continue
+                    prompt_text = self._to_chat_prompt(self._truncate_text(prompt, keep_ratio), len(images))
                     mm_data = images[0] if len(images) == 1 else images
                     inputs.append(
                         {
-                            "prompt": self._to_chat_prompt(self._truncate_text(prompt, keep_ratio), len(images)),
+                            "prompt": prompt_text,
                             "multi_modal_data": {"image": mm_data},
                         }
                     )
+                    prompt_texts.append(prompt_text)
                 valid_batch = [x for x in inputs if x is not None]
                 generated = []
                 if valid_batch:
+                    prompt_token_count = sum(
+                        len(self._processor.tokenizer.encode(prompt, add_special_tokens=False))
+                        for prompt in prompt_texts
+                    )
+                    start_time = time.perf_counter()
                     generated = self._llm.generate(valid_batch, params, use_tqdm=False)
+                    elapsed = max(time.perf_counter() - start_time, 1e-9)
+                else:
+                    prompt_token_count = 0
+                    elapsed = 1e-9
                 gen_iter = iter(generated)
                 outputs = []
+                output_token_count = 0
                 for item in inputs:
                     if item is None:
                         outputs.append("")
@@ -386,7 +467,31 @@ class OfflineVisionLLM:
                         text = ""
                         if getattr(out, "outputs", None):
                             text = out.outputs[0].text
+                            token_ids = getattr(out.outputs[0], "token_ids", None)
+                            if token_ids is not None:
+                                output_token_count += len(token_ids)
+                            else:
+                                output_token_count += len(self._processor.tokenizer.encode(text, add_special_tokens=False))
                         outputs.append(text.strip())
+                self._stats_batches += 1
+                self._stats_prompt_tokens += prompt_token_count
+                self._stats_output_tokens += output_token_count
+                self._stats_elapsed += elapsed
+                prompt_tok_s = prompt_token_count / elapsed
+                output_tok_s = output_token_count / elapsed
+                total_tok_s = (prompt_token_count + output_token_count) / elapsed
+                cum_total_tok_s = (self._stats_prompt_tokens + self._stats_output_tokens) / max(self._stats_elapsed, 1e-9)
+                self._last_stats = {
+                    "batch": self._stats_batches,
+                    "reqs": len(valid_batch),
+                    "prompt_tokens": prompt_token_count,
+                    "output_tokens": output_token_count,
+                    "elapsed": elapsed,
+                    "prompt_tok_s": prompt_tok_s,
+                    "output_tok_s": output_tok_s,
+                    "total_tok_s": total_tok_s,
+                    "cum_total_tok_s": cum_total_tok_s,
+                }
                 return outputs
             except Exception as exc:
                 if self._is_context_too_long_error(exc):

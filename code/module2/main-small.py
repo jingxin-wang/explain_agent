@@ -202,88 +202,41 @@ def _activity_stats(selected_ids, activity_map):
     return sum(values) / len(values), min(values), max(values)
 
 
-def compute_top_id_sets(user_inters, item_titles, review_arr, user_top_pct, item_top_pct, strategy='hybrid'):
-    """根据百分比计算保留的用户/物品集合。
-
-    strategy:
-    - range: 原逻辑，按 ID 升序取前 X%
-    - spread: 在全 ID 范围均匀抽样
-    - hybrid: 默认。70% 均匀覆盖 + 30% 活跃度优先
-    """
+def compute_top_user_only_sets(user_inters, review_arr, user_top_pct, strategy='hybrid'):
     all_user_ids = sorted(list(user_inters.keys()))
     total_users = len(all_user_ids)
     keep_users = total_users if user_top_pct >= 100 else math.ceil(total_users * (max(0.0, user_top_pct) / 100.0))
     user_activity = {user_id: len(items) for user_id, items in user_inters.items()}
     kept_user_ids = _select_ids(all_user_ids, keep_users, user_activity, strategy)
 
-    all_item_ids = sorted(list(item_titles.keys()))
-    total_items = len(all_item_ids)
-    keep_items = total_items if item_top_pct >= 100 else math.ceil(total_items * (max(0.0, item_top_pct) / 100.0))
-    item_activity_counter = Counter(int(row[1]) for row in review_arr) if len(review_arr) > 0 else Counter()
-    kept_item_ids = _select_ids(all_item_ids, keep_items, item_activity_counter, strategy)
-
     user_avg_act, user_min_act, user_max_act = _activity_stats(kept_user_ids, user_activity)
-    item_avg_act, item_min_act, item_max_act = _activity_stats(kept_item_ids, item_activity_counter)
 
     print("[Range Check] Users: total={}, keep_pct={}%, keep_count={}, strategy={}, activity(avg/min/max)={:.2f}/{}/{}".format(
         total_users, user_top_pct, keep_users, strategy, user_avg_act, user_min_act, user_max_act
     ))
-    print("[Range Check] Items: total={}, keep_pct={}%, keep_count={}, strategy={}, activity(avg/min/max)={:.2f}/{}/{}".format(
-        total_items, item_top_pct, keep_items, strategy, item_avg_act, item_min_act, item_max_act
-    ))
+    return kept_user_ids, total_users, keep_users
 
-    return kept_user_ids, kept_item_ids, total_users, total_items, keep_users, keep_items
-
-def filter_reviews_by_range(review_arr, kept_user_ids, kept_item_ids):
-    """按保留集合过滤 review 三元组 (user_id, item_id, review_text)"""
+def filter_reviews_by_user(review_arr, kept_user_ids):
+    """按保留用户集合过滤 review 三元组 (user_id, item_id, review_text)"""
     if review_arr.size == 0:
         return review_arr
-    filtered = [row for row in review_arr if int(row[0]) in kept_user_ids and int(row[1]) in kept_item_ids]
+    filtered = [row for row in review_arr if int(row[0]) in kept_user_ids]
     return pd.DataFrame(filtered, columns=['user_id','item_id','review']).to_numpy()
 
 # ===================== 统计符合条件数量 =====================
 
 def stat_eligible_counts(review_arr, user_inters, item_titles):
-    """
-    统计过滤后的 review_arr 中，满足用户兴趣抽取可处理条件的样本数量，
-    并给出剔除原因分布。
-    条件：user存在、item存在、item在该user的历史中（可index）。
-    """
+    """统计过滤后的 review_arr 数量。当前主流程不再额外做 user/item/history 一致性剔除。"""
     total_after_filter = len(review_arr)
-    ok = 0
-    miss_user = 0
-    miss_item = 0
-    not_in_user_history = 0
-
-    ok_user_ids = set()
-    ok_item_ids = set()
-
-    for user_id, item_id, _ in review_arr:
-        user_id = int(user_id)
-        item_id = int(item_id)
-
-        if user_id not in user_inters:
-            miss_user += 1
-            continue
-        if item_id not in item_titles:
-            miss_item += 1
-            continue
-        try:
-            _ = user_inters[user_id].index(item_id)
-        except ValueError:
-            not_in_user_history += 1
-            continue
-
-        ok += 1
-        ok_user_ids.add(user_id)
-        ok_item_ids.add(item_id)
+    ok_user_ids = {int(user_id) for user_id, _, _ in review_arr}
+    ok_item_ids = {int(item_id) for _, item_id, _ in review_arr}
 
     return {
         "total_after_filter": total_after_filter,
-        "eligible": ok,
-        "miss_user": miss_user,
-        "miss_item": miss_item,
-        "not_in_user_history": not_in_user_history,
+        "eligible": total_after_filter,
+        "miss_user": 0,
+        "miss_item": 0,
+        "not_in_user_history": 0,
         "eligible_unique_users": len(ok_user_ids),
         "eligible_unique_items": len(ok_item_ids),
     }
@@ -299,6 +252,16 @@ def _spread_pick(seq, keep_n):
             out.append(seq[pos])
             seen.add(pos)
     return out
+
+
+def _pick_review_samples(seq, keep_n, strategy):
+    if keep_n <= 0 or len(seq) <= keep_n:
+        return list(seq)
+    if strategy == 'head':
+        return list(seq[:keep_n])
+    if strategy == 'tail':
+        return list(seq[-keep_n:])
+    return _spread_pick(seq, keep_n)
 
 
 def _limit_history_titles(hist_items, max_items):
@@ -379,7 +342,11 @@ def _sample_user_payload(payload, args):
     review_samples = list(payload['review_samples'])
     hist_items = list(payload['hist_items'])
     if args.user_review_max_samples > 0:
-        review_samples = _spread_pick(review_samples, args.user_review_max_samples)
+        review_samples = _pick_review_samples(
+            review_samples,
+            args.user_review_max_samples,
+            args.user_review_sample_strategy,
+        )
     hist_items = _limit_history_titles(hist_items, args.user_history_max_items)
     return {
         'user_id': payload['user_id'],
@@ -448,18 +415,9 @@ def _build_user_interest_context(user_id, item_id, review_text, user_inters, ite
     user_id = int(user_id)
     item_id = int(item_id)
 
-    if item_id not in item_titles or user_id not in user_inters:
-        return None
-
-    item_title = item_titles[item_id]['title']
-    user_inter = user_inters[user_id]
-
-    try:
-        cut_pos = user_inter.index(item_id)
-    except ValueError:
-        return None
-
-    user_hists = user_inter[:cut_pos]
+    item_title = item_titles.get(item_id, {}).get('title', str(item_id))
+    user_inter = user_inters.get(user_id, [])
+    user_hists = user_inter
     hist_items = [item_titles[cur_item_id]['title'] for cur_item_id in user_hists if cur_item_id in item_titles]
     return {
         "user_id": user_id,
@@ -842,6 +800,39 @@ def _filter_user_payloads_for_save(user_payloads, kept_user_ids):
     return [payload for payload in user_payloads if int(payload['user_id']) in kept_user_ids]
 
 
+def _apply_review_sampling_to_payloads(user_payloads, args):
+    sampled_payloads = []
+    truncated_users = 0
+    original_reviews = 0
+    kept_reviews = 0
+    for payload in user_payloads:
+        original_count = len(payload.get('review_samples', []))
+        sampled_payload = dict(payload)
+        sampled_payload['review_samples'] = _pick_review_samples(
+            payload.get('review_samples', []),
+            args.user_review_max_samples,
+            args.user_review_sample_strategy,
+        )
+        kept_count = len(sampled_payload['review_samples'])
+        if kept_count < original_count:
+            truncated_users += 1
+        original_reviews += original_count
+        kept_reviews += kept_count
+        sampled_payloads.append(sampled_payload)
+    print(
+        "[REVIEW-SAMPLING] strategy={}, max_samples={}, users={}, truncated_users={}, "
+        "reviews_kept={}/{}".format(
+            args.user_review_sample_strategy,
+            args.user_review_max_samples,
+            len(sampled_payloads),
+            truncated_users,
+            kept_reviews,
+            original_reviews,
+        )
+    )
+    return sampled_payloads
+
+
 def _run_good_review_batch_vllm(samples, args):
     rows = []
     pending = {}
@@ -1056,6 +1047,7 @@ def get_and_save_review_base_stage(review_df, user_inters, item_titles, args):
     review_rows = _eligible_review_rows(review_df, user_inters, item_titles)
     user_payloads = _build_user_payloads_from_review_rows(review_rows)
     user_payloads = _filter_user_payloads_for_save(user_payloads, getattr(args, 'kept_user_ids', None))
+    user_payloads = _apply_review_sampling_to_payloads(user_payloads, args)
     start_idx = args.review_start_idx
     end_idx = len(user_payloads)
     save_step = args.save_step
@@ -1298,13 +1290,19 @@ def _explode_interest_lines(interest_text):
     text = str(interest_text or "").replace("\\n", "\n").replace("\r", "\n")
     rows = []
     for line in text.split("\n"):
-        cleaned = str(line).strip()
-        if not cleaned:
+        line = str(line).strip()
+        if not line:
             continue
-        cleaned = re.sub(r"^\s*interest[_ -]*\d+\s*:\s*", "", cleaned, flags=re.I).strip()
-        cleaned = cleaned.strip(" \"'")
-        if cleaned:
-            rows.append(cleaned)
+        parts = re.split(r"(?i)(?=(?:^|[,\s])interest[_ -]*\d+\s*:)", line)
+        for part in parts:
+            cleaned = str(part).strip()
+            if not cleaned:
+                continue
+            cleaned = re.sub(r"^[,\s]+", "", cleaned).strip()
+            cleaned = re.sub(r"^\s*interest[_ -]*\d+\s*:\s*", "", cleaned, flags=re.I).strip()
+            cleaned = cleaned.strip(" \"'")
+            if cleaned:
+                rows.append(cleaned)
     return rows
 
 def combine_user_interest_file(args):
@@ -1456,8 +1454,6 @@ if __name__ == '__main__':
     # 范围控制（按ID升序，取前百分比）
     parser.add_argument('--user_top_pct', type=float, default=100.0,
                         help='仅保留用户ID升序前X%%，默认100表示不过滤')
-    parser.add_argument('--item_top_pct', type=float, default=100.0,
-                        help='仅保留物品ID升序前Y%%，默认100表示不过滤')
     parser.add_argument('--subset_strategy', type=str, default='hybrid', choices=['range', 'spread', 'hybrid'],
                         help='top%% 子集选择策略：range=按最小ID截前X%%；spread=全范围均匀抽样；hybrid=70%%覆盖+30%%活跃优先')
 
@@ -1482,7 +1478,6 @@ if __name__ == '__main__':
     parser.add_argument('--vllm_vision_image_max_pixels', type=int, default=1048576)
     parser.add_argument('--vllm_dtype', type=str, default='auto')
     parser.add_argument('--vllm_base_max_tokens', type=int, default=128)
-    parser.add_argument('--vllm_judge_max_tokens', type=int, default=8)
     parser.add_argument('--vllm_interest_max_tokens', type=int, default=128)
     parser.add_argument('--vllm_summary_max_tokens', type=int, default=128)
     parser.add_argument('--vllm_batch_size', type=int, default=64,
@@ -1490,7 +1485,9 @@ if __name__ == '__main__':
     parser.add_argument('--interest_retry_max_attempts', type=int, default=3,
                         help='兴趣总结输出不符合格式时的最大重试次数（包含首次请求）')
     parser.add_argument('--user_review_max_samples', type=int, default=5,
-                        help='每个用户最多保留多少条评论样本用于评论兴趣抽取')
+                        help='review 全阶段中每个用户最多保留多少条评论样本；<=0 表示保留全部评论')
+    parser.add_argument('--user_review_sample_strategy', type=str, default='spread', choices=['spread', 'head', 'tail'],
+                        help='用户评论固定采样策略：spread=稳定均匀抽样；head=保留最早若干条；tail=保留最近若干条')
     parser.add_argument('--user_history_max_items', type=int, default=30, help=argparse.SUPPRESS)
     parser.add_argument('--user_history_segment_size', type=int, default=20, help=argparse.SUPPRESS)
     parser.add_argument('--review_image_max_num', type=int, default=4)
@@ -1576,17 +1573,14 @@ if __name__ == '__main__':
         user_inters = read_user_inters(args.history_path)
 
         # 范围计算与过滤
-        kept_user_ids, kept_item_ids, total_users, total_items, keep_users, keep_items = compute_top_id_sets(
+        kept_user_ids, total_users, keep_users = compute_top_user_only_sets(
             user_inters=user_inters,
-            item_titles=item_titles,
             review_arr=review_arr,
             user_top_pct=args.user_top_pct,
-            item_top_pct=args.item_top_pct,
             strategy=args.subset_strategy,
         )
         args.kept_user_ids = kept_user_ids
-        args.kept_item_ids = kept_item_ids
-        filtered_review_arr = filter_reviews_by_range(review_arr, kept_user_ids, kept_item_ids)
+        filtered_review_arr = filter_reviews_by_user(review_arr, kept_user_ids)
 
         # 统计（可与其它动作并存；若仅stat则退出）
         if args.stat:
@@ -1602,7 +1596,6 @@ if __name__ == '__main__':
             print(f"  not_in_user_history  = {stats['not_in_user_history']}")
             print("[STAT] Range summary:")
             print(f"  users_kept / total = {keep_users} / {total_users}")
-            print(f"  items_kept / total = {keep_items} / {total_items}")
             if not (args.get or args.get_good_review or args.get_user_interest_from_good_review or args.combine or args.generate_finetune_data):
                 raise SystemExit(0)
 

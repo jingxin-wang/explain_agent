@@ -7,28 +7,27 @@ from api_module3 import call_base_llm, call_vision_llm
 min_text_num = 0  # 评论文本最小长度
 max_text_num = float('inf') # 评论文本最大长度
 
-def str2bool_relevance(relevance_str):
-    if isinstance(relevance_str, bool): 
-        return relevance_str
-    if isinstance(relevance_str, str):
-        text = relevance_str.strip()
-        lower = text.lower()
-        if lower in {"true", "yes", "1"}:
-            return True
-        if lower in {"false", "no", "0"}:
-            return False
-        # Be tolerant to extra generated text such as "True." / "False\nbecause ..."
-        if lower.startswith("true"):
-            return True
-        if lower.startswith("false"):
-            return False
-        try:
-            relevance = ast.literal_eval(text.capitalize())
-            if isinstance(relevance, bool):
-                return relevance
-        except (SyntaxError, ValueError):
-            pass
-    return None
+
+def _spread_pick(seq, keep_n):
+    if keep_n <= 0 or len(seq) <= keep_n:
+        return list(seq)
+    positions = [round(i * (len(seq) - 1) / max(1, keep_n - 1)) for i in range(keep_n)]
+    out, seen = [], set()
+    for pos in positions:
+        if pos not in seen:
+            out.append(seq[pos])
+            seen.add(pos)
+    return out
+
+
+def _pick_reviews(seq, keep_n, strategy):
+    if keep_n <= 0 or len(seq) <= keep_n:
+        return list(seq)
+    if strategy == 'head':
+        return list(seq[:keep_n])
+    if strategy == 'tail':
+        return list(seq[-keep_n:])
+    return _spread_pick(seq, keep_n)
 
 def _safe_image_urls(image_urls_raw):
     if not isinstance(image_urls_raw, list):
@@ -48,7 +47,7 @@ def get_item_review(review_df, item_id):
             reviews.append({'user_id': user_id, 'text': review_text})
     return reviews
 
-def filter_review(reviews):
+def filter_review(reviews, max_review_samples=0, sample_strategy='spread'):
     # 1. 数据清洗：处理评论重复的记录（评论用户、文本和图片都重复）
     # 2. 数据过滤：
     #       2.1 过滤空评论
@@ -67,41 +66,26 @@ def filter_review(reviews):
         if identifier not in seen_review:
             filtered_reviews.append(review)
             seen_review.add(identifier)
-    return filtered_reviews
+    return _pick_reviews(filtered_reviews, max_review_samples, sample_strategy)
 
 
-def extract_review_feature(review_df, item_id, item_title, api_type, image_max_num):
+def extract_review_feature(review_df, item_id, item_title, api_type, image_max_num, max_review_samples=0, sample_strategy='spread'):
     reviews = get_item_review(review_df, item_id)
     # 数据清洗与过滤
-    filtered_reviews = filter_review(reviews)
+    filtered_reviews = filter_review(reviews, max_review_samples=max_review_samples, sample_strategy=sample_strategy)
     review_features = []
     for review in filtered_reviews:
         review_text = review['text']
-        # 判断 物品 与 评论 相关性
-        item_relevance_prompt = random.choice(en_prompt_template['item_relevance']).format(item_title=item_title, review=review_text)
-        is_item_elevance_str = call_base_llm(api_type, item_relevance_prompt)
-        is_item_relevance = str2bool_relevance(is_item_elevance_str)
-        if is_item_relevance == None: continue # 若模型解析错误或者解析的不是bool变量则跳过这条评论
-        if is_item_relevance:
-            if 'image' in review:
-                image_urls = _safe_image_urls(review.get('image'))
-                if not image_urls:
-                    continue
-                # 判断 评论文本 与 附带图像 相关性
-                image_relevance_prompt = random.choice(en_prompt_template['image_relevance']).format(item_title=item_title, review=review_text)
-                is_image_relevance_str = call_vision_llm(api_type, image_relevance_prompt, image_urls[:image_max_num])  # 最好使用 qwen-vl 大参数模型 api 对于判断评论文本和图片相关性更好。最大支持 max_image_nums 张图片
-                is_image_relevance = str2bool_relevance(is_image_relevance_str)
-                if is_image_relevance == None: continue # 若模型解析错误或者解析的不是bool变量则跳过这条评论
-                if is_image_relevance:
-                    prompt = random.choice(en_prompt_template['single_review_with_image']).format(item_title=item_title, single_item_review=review_text)
-                    review_feature = call_vision_llm(api_type, prompt, image_urls[:image_max_num])
-                else:
-                    prompt = random.choice(en_prompt_template['single_review_no_image']).format(item_title=item_title, single_item_review=review_text)
-                    review_feature = call_base_llm(api_type, prompt)
-            else:
-                prompt = random.choice(en_prompt_template['single_review_no_image']).format(item_title=item_title, single_item_review=review_text)
-                review_feature = call_base_llm(api_type, prompt)
-            review_features.append(review_feature)
+        if 'image' in review:
+            image_urls = _safe_image_urls(review.get('image'))
+            if not image_urls:
+                continue
+            prompt = random.choice(en_prompt_template['single_review_with_image']).format(item_title=item_title, single_item_review=review_text)
+            review_feature = call_vision_llm(api_type, prompt, image_urls[:image_max_num])
+        else:
+            prompt = random.choice(en_prompt_template['single_review_no_image']).format(item_title=item_title, single_item_review=review_text)
+            review_feature = call_base_llm(api_type, prompt)
+        review_features.append(review_feature)
     if review_features:
         review_feature_str = str()
         for idx, review_feature in enumerate(review_features):

@@ -1,0 +1,759 @@
+export HF_ENDPOINT="https://hf-mirror.com"
+
+# 数据集预处理
+cd /home/jingxin-wang/paper/explain_agent/code/preprocess
+python prepare_data.py --dataset Movies_and_TV
+
+mkdir -p /home/jingxin-wang/paper/explain_agent/code/module2/data/Movies_and_TV
+mkdir -p /home/jingxin-wang/paper/explain_agent/code/module3/data/Movies_and_TV
+mkdir -p /home/jingxin-wang/paper/explain_agent/code/module6/explain/data/Movies_and_TV
+
+cp /home/jingxin-wang/paper/explain_agent/code/preprocess/outputs/Movies_and_TV/history.csv \
+   /home/jingxin-wang/paper/explain_agent/code/module2/data/Movies_and_TV/history.csv
+
+cp /home/jingxin-wang/paper/explain_agent/code/preprocess/outputs/Movies_and_TV/meta_item.csv \
+   /home/jingxin-wang/paper/explain_agent/code/module2/data/Movies_and_TV/meta_item.csv
+
+cp /home/jingxin-wang/paper/explain_agent/code/preprocess/outputs/Movies_and_TV/all_review_no_line.csv \
+   /home/jingxin-wang/paper/explain_agent/code/module2/data/Movies_and_TV/review.csv
+
+cp /home/jingxin-wang/paper/explain_agent/code/preprocess/outputs/Movies_and_TV/meta_item.csv \
+   /home/jingxin-wang/paper/explain_agent/code/module3/data/Movies_and_TV/meta_item.csv
+
+cp /home/jingxin-wang/paper/explain_agent/code/preprocess/outputs/Movies_and_TV/all_review_no_line.csv \
+   /home/jingxin-wang/paper/explain_agent/code/module3/data/Movies_and_TV/review.csv
+
+cp /home/jingxin-wang/paper/explain_agent/code/preprocess/outputs/Movies_and_TV/history.csv \
+   /home/jingxin-wang/paper/explain_agent/code/module6/explain/data/Movies_and_TV/history.csv
+
+cp /home/jingxin-wang/paper/explain_agent/code/preprocess/outputs/Movies_and_TV/meta_item.csv \
+   /home/jingxin-wang/paper/explain_agent/code/module6/explain/data/Movies_and_TV/meta_item.csv
+
+cp /home/jingxin-wang/paper/explain_agent/code/preprocess/outputs/Movies_and_TV/all_review_no_line.csv \
+   /home/jingxin-wang/paper/explain_agent/code/module6/explain/data/Movies_and_TV/review.csv
+
+
+# 模块1：训练推荐模型并生成推荐
+
+cd /home/jingxin-wang/paper/explain_agent
+
+python code/module1/SASRec/SASRec.pytorch/preprocess/data_transfer.py \
+  --dataset Movies_and_TV
+
+cd /home/jingxin-wang/paper/explain_agent/code/module1/SASRec/SASRec.pytorch/python
+
+python main.py \
+  --dataset Movies_and_TV \
+  --train_dir lr0.0005 \
+  --num_epochs 100 \
+  --device cuda
+
+python recommend.py \
+  --dataset Movies_and_TV \
+  --device cuda \
+  --state_dict_path Movies_and_TV_lr0.0005/SASRec.epoch=100.lr=0.0005.layer=2.head=1.hidden=50.maxlen=200.pth
+
+cp /home/jingxin-wang/paper/explain_agent/code/module1/SASRec/SASRec.pytorch/python/Movies_and_TV_top10.txt \
+   /home/jingxin-wang/paper/explain_agent/code/module3/data/Movies_and_TV/Movies_and_TV_top10.txt
+
+cp /home/jingxin-wang/paper/explain_agent/code/module1/SASRec/SASRec.pytorch/python/Movies_and_TV_top10.txt \
+   /home/jingxin-wang/paper/explain_agent/code/module6/explain/data/Movies_and_TV/Movies_and_TV_top10.txt
+
+
+# 模块2：用户兴趣提取
+cd /home/jingxin-wang/paper/explain_agent/code/module2
+DATASET=Movies_and_TV
+USER_TOP_PCT=0.05
+USER_REVIEW_MAX_SAMPLES=16
+USER_REVIEW_SAMPLE_STRATEGY=spread
+SUBSET_STRATEGY=hybrid
+BASE_MODEL_PATH="Qwen/Qwen2.5-7B-Instruct"
+VISION_MODEL_PATH="Qwen/Qwen2.5-VL-7B-Instruct"
+
+# 1. review 阶段1：从单评论文本中提取个用户兴趣，生成review_base_mid_*_*.csv
+python main-small.py \
+  --dataset "$DATASET" \
+  --get_review_base_stage \
+  --user_top_pct "$USER_TOP_PCT" \
+  --subset_strategy "$SUBSET_STRATEGY" \
+  --user_review_max_samples "$USER_REVIEW_MAX_SAMPLES" \
+  --user_review_sample_strategy "$USER_REVIEW_SAMPLE_STRATEGY" \
+  --api_type local \
+  --text_infer_backend vllm \
+  --vllm_model_path "$BASE_MODEL_PATH" \
+  --vllm_gpu_memory_utilization 0.85 \
+  --vllm_max_model_len 4096 \
+  --vllm_interest_max_tokens 256 \
+  --vllm_max_num_seqs 256 \
+  --vllm_batch_size 256 \
+  --save_step 100
+  
+# 2. review 阶段2：单评论文本中有图片则提取图片相关用户兴趣，生成review_base_vision_*_*.csv
+python main-small.py \
+  --dataset "$DATASET" \
+  --get_review_vision_stage \
+  --user_top_pct "$USER_TOP_PCT" \
+  --subset_strategy "$SUBSET_STRATEGY" \
+  --user_review_max_samples "$USER_REVIEW_MAX_SAMPLES" \
+  --user_review_sample_strategy "$USER_REVIEW_SAMPLE_STRATEGY" \
+  --api_type local \
+  --vision_download_workers 64 \
+  --vision_download_timeout 30 \
+  --vision_image_cache_dir "output/$DATASET/tmp/vision_image_cache" \
+  --vllm_max_images_per_prompt 4 \
+  --vision_infer_backend vllm \
+  --vllm_vision_model_path "$VISION_MODEL_PATH" \
+  --vllm_gpu_memory_utilization 0.85 \
+  --vllm_max_model_len 4096 \
+  --vllm_interest_max_tokens 512 \
+  --vllm_max_num_seqs 256 \
+  --vllm_vision_batch_size 64
+
+# 3. review 阶段3：理解多个单用户兴趣，并总结生成多个兴趣点，生成review_interest_*_*.csv
+python main-small.py \
+  --dataset "$DATASET" \
+  --get_review_finalize_stage \
+  --user_top_pct "$USER_TOP_PCT" \
+  --subset_strategy "$SUBSET_STRATEGY" \
+  --user_review_max_samples "$USER_REVIEW_MAX_SAMPLES" \
+  --user_review_sample_strategy "$USER_REVIEW_SAMPLE_STRATEGY" \
+  --api_type local \
+  --text_infer_backend vllm \
+  --vllm_model_path "$BASE_MODEL_PATH" \
+  --vllm_gpu_memory_utilization 0.85 \
+  --vllm_max_model_len 4096 \
+  --vllm_summary_max_tokens 2048 \
+  --vllm_max_num_seqs 256 \
+  --vllm_batch_size 64 \
+  --save_step 100
+
+# 4. combine：汇总兴趣点文件，并将兴趣点分开来，生成review_user_interest_1_*.csv和review_user_interest_1_*_points.csv
+python main-small.py \
+  --dataset "$DATASET" \
+  --user_top_pct "$USER_TOP_PCT" \
+  --subset_strategy "$SUBSET_STRATEGY" \
+  --combine
+
+
+# 模块3：物品特征提取
+
+cd /home/jingxin-wang/paper/explain_agent/code/module3
+
+DATASET=Movies_and_TV
+BASE_MODEL_PATH="Qwen/Qwen2.5-7B-Instruct"
+VISION_MODEL_PATH="Qwen/Qwen2.5-VL-7B-Instruct"
+USER_TOP_PCT=0.05
+SUBSET_STRATEGY=hybrid
+RECOMMENDED_ITEM_TOPK=2
+ITEM_REVIEW_MAX_SAMPLES=16
+ITEM_REVIEW_SAMPLE_STRATEGY=spread
+
+# 1. review 阶段1：从单评论文本中提取个物品特征，生成review_base_mid_*_*.csv
+python main-small.py \
+  --dataset "$DATASET" \
+  --get_review_base_stage \
+  --user_top_pct "$USER_TOP_PCT" \
+  --subset_strategy "$SUBSET_STRATEGY" \
+  --recommended_item_topk "$RECOMMENDED_ITEM_TOPK" \
+  --item_review_max_samples "$ITEM_REVIEW_MAX_SAMPLES" \
+  --item_review_sample_strategy "$ITEM_REVIEW_SAMPLE_STRATEGY" \
+  --api_type local \
+  --text_infer_backend vllm \
+  --vllm_model_path "$BASE_MODEL_PATH" \
+  --vllm_gpu_memory_utilization 0.85 \
+  --vllm_max_model_len 4096 \
+  --vllm_feature_max_tokens 256 \
+  --vllm_max_num_seqs 256 \
+  --vllm_batch_size 256 \
+  --save_step 100
+  
+# 2. review 阶段2：单评论文本中有图片则提取图片相关物品特征，生成review_base_vision_*_*.csv
+python main-small.py \
+  --dataset "$DATASET" \
+  --get_review_vision_stage \
+  --user_top_pct "$USER_TOP_PCT" \
+  --subset_strategy "$SUBSET_STRATEGY" \
+  --recommended_item_topk "$RECOMMENDED_ITEM_TOPK" \
+  --item_review_max_samples "$ITEM_REVIEW_MAX_SAMPLES" \
+  --item_review_sample_strategy "$ITEM_REVIEW_SAMPLE_STRATEGY" \
+  --vision_download_workers 64 \
+  --vision_download_timeout 30 \
+  --vision_image_cache_dir "output/$DATASET/tmp/vision_image_cache" \
+  --vllm_max_images_per_prompt 4 \
+  --api_type local \
+  --vision_infer_backend vllm \
+  --vllm_vision_model_path "$VISION_MODEL_PATH" \
+  --vllm_gpu_memory_utilization 0.85 \
+  --vllm_max_model_len 4096 \
+  --vllm_max_num_seqs 256 \
+  --vllm_feature_max_tokens 512 \
+  --vllm_vision_batch_size 256
+
+# 3. review 阶段3：理解多个单物品特征，并总结，生成review_feature_*_*.csv
+python main-small.py \
+  --dataset "$DATASET" \
+  --get_review_finalize_stage \
+  --user_top_pct "$USER_TOP_PCT" \
+  --subset_strategy "$SUBSET_STRATEGY" \
+  --recommended_item_topk "$RECOMMENDED_ITEM_TOPK" \
+  --item_review_max_samples "$ITEM_REVIEW_MAX_SAMPLES" \
+  --item_review_sample_strategy "$ITEM_REVIEW_SAMPLE_STRATEGY" \
+  --api_type local \
+  --text_infer_backend vllm \
+  --vllm_model_path "$BASE_MODEL_PATH" \
+  --vllm_gpu_memory_utilization 0.85 \
+  --vllm_max_model_len 4096 \
+  --vllm_max_num_seqs 256 \
+  --vllm_summary_max_tokens 2048 \
+  --vllm_batch_size 256
+
+# 4. image 阶段1：理解单物品图片特征，生成image_vision_mid_*_*.csv
+python main-small.py \
+  --dataset "$DATASET" \
+  --get_image_vision_stage \
+  --user_top_pct "$USER_TOP_PCT" \
+  --subset_strategy "$SUBSET_STRATEGY" \
+  --recommended_item_topk "$RECOMMENDED_ITEM_TOPK" \
+  --vision_download_workers 64 \
+  --vision_download_timeout 30 \
+  --vision_image_cache_dir "output/$DATASET/tmp/vision_image_cache" \
+  --api_type local \
+  --vision_infer_backend vllm \
+  --vllm_vision_model_path "$VISION_MODEL_PATH" \
+  --vllm_gpu_memory_utilization 0.85 \
+  --vllm_max_model_len 4096 \
+  --vllm_max_num_seqs 256 \
+  --vllm_max_images_per_prompt 4 \
+  --vllm_feature_max_tokens 1024 \
+  --vllm_vision_batch_size 256 \
+  --save_step 100
+  
+# 5. image 阶段2：总结物品图片特征，生成image_feature_*_*.csv
+python main-small.py \
+  --dataset "$DATASET" \
+  --get_image_finalize_stage \
+  --user_top_pct "$USER_TOP_PCT" \
+  --subset_strategy "$SUBSET_STRATEGY" \
+  --recommended_item_topk "$RECOMMENDED_ITEM_TOPK" \
+  --api_type local \
+  --text_infer_backend vllm \
+  --vllm_model_path "$BASE_MODEL_PATH" \
+  --vllm_gpu_memory_utilization 0.85 \
+  --vllm_max_model_len 4096 \
+  --vllm_max_num_seqs 256 \
+  --vllm_summary_max_tokens 2048 \
+  --vllm_batch_size 256
+
+# 6. attribute：重写物品属性特征，生成text_attribute_feature.csv和num_attribute_feature.csv
+python main-small.py \
+  --dataset "$DATASET" \
+  --feature_types attribute \
+  --user_top_pct "$USER_TOP_PCT" \
+  --subset_strategy "$SUBSET_STRATEGY" \
+  --recommended_item_topk "$RECOMMENDED_ITEM_TOPK" \
+  --api_type local \
+  --text_infer_backend vllm \
+  --vllm_model_path "$BASE_MODEL_PATH" \
+  --vllm_gpu_memory_utilization 0.85 \
+  --vllm_max_model_len 4096 \
+  --vllm_max_num_seqs 256 \
+  --vllm_feature_max_tokens 2048 \
+  --vllm_batch_size 256
+
+# 7. 合并分片
+python main-small.py \
+  --dataset "$DATASET" \
+  --combine \
+  --combine_types review image attribute \
+  --user_top_pct "$USER_TOP_PCT" \
+  --subset_strategy "$SUBSET_STRATEGY" \
+  --recommended_item_topk "$RECOMMENDED_ITEM_TOPK"
+
+# 参考文本生成
+
+cd /home/jingxin-wang/paper/explain_agent/code/module6/explain
+
+HF_ENDPOINT="https://hf-mirror.com"
+HF_HUB_ENABLE_HF_TRANSFER=0
+
+DATASET=Movies_and_TV
+USER_TOP_PCT=0.05
+SUBSET_STRATEGY=hybrid
+RECOMMENDED_ITEM_TOPK=2
+VLLM_MODEL_PATH="Qwen/Qwen2.5-14B-Instruct-AWQ"
+OUTPUT_DIR="outputs/$DATASET/pseudo-gold/0.05+top2"
+OUTPUT_FILE="pseudo_gold_joint_gen.csv"
+PROMPT_OUTPUT_FILE="pseudo_gold_joint_gen_prompts.csv"
+
+python generate_pseudo_gold.py \
+  --dataset "$DATASET" \
+  --user_top_pct "$USER_TOP_PCT" \
+  --subset_strategy "$SUBSET_STRATEGY" \
+  --recommended_item_topk "$RECOMMENDED_ITEM_TOPK" \
+  --text_infer_backend vllm \
+  --vllm_model_path "$VLLM_MODEL_PATH" \
+  --vllm_batch_size 32 \
+  --vllm_gpu_memory_utilization 0.85 \
+  --vllm_max_model_len 4096 \
+  --vllm_max_num_seqs 64 \
+  --vllm_max_new_tokens 2048 \
+  --output_dir "$OUTPUT_DIR" \
+  --output_file "$OUTPUT_FILE" \
+  --prompt_output_file "$PROMPT_OUTPUT_FILE"
+
+# 微调数据生成
+
+cd /home/jingxin-wang/paper/explain_agent/code/module6/explain
+
+DATASET=Movies_and_TV
+USER_TOP_PCT=0.05
+SUBSET_STRATEGY=hybrid
+RECOMMENDED_ITEM_TOPK=2
+VLLM_MODEL_PATH="Qwen/Qwen2.5-14B-Instruct-AWQ"
+OUTPUT_DIR="/home/jingxin-wang/paper/explain_agent/code/module6/LLaMA-Factory/data/$DATASET"
+
+python build_explain_sft_data.py \
+  --dataset "$DATASET" \
+  --target_kinds joint \
+  --user_top_pct "$USER_TOP_PCT" \
+  --subset_strategy "$SUBSET_STRATEGY" \
+  --recommended_item_topk "$RECOMMENDED_ITEM_TOPK" \
+  --text_infer_backend vllm \
+  --vllm_model_path "$VLLM_MODEL_PATH" \
+  --vllm_gpu_memory_utilization 0.85 \
+  --vllm_max_model_len 4096 \
+  --vllm_max_num_seqs 128 \
+  --vllm_max_new_tokens 2048 \
+  --llm_batch_size 64 \
+  --output_dir "$OUTPUT_DIR"
+
+# 微调
+
+cd /home/jingxin-wang/paper/explain_agent/code/module6/LLaMA-Factory
+
+DATASET=Movies_and_TV
+TAG=0.05+top2
+BASE_MODEL_PATH="meta-llama/Meta-Llama-3.1-8B-Instruct"
+LORA_OUTPUT_DIR="/home/jingxin-wang/paper/explain_agent/code/module6/LLaMA-Factory/models/explain_agent/user-interest-and-item-feature/$DATASET/$TAG/lora"
+MERGED_OUTPUT_DIR="/home/jingxin-wang/paper/explain_agent/code/module6/LLaMA-Factory/models/explain_agent/user-interest-and-item-feature/$DATASET/$TAG/merged"
+TRAIN_YAML="examples/train_lora/explain_agent_movies_and_tv_0p5_top2_lora_sft.yaml"
+
+USE_TF=0 llamafactory-cli train "$TRAIN_YAML"
+
+USE_TF=0 llamafactory-cli export \
+  --model_name_or_path "$BASE_MODEL_PATH" \
+  --adapter_name_or_path "$LORA_OUTPUT_DIR" \
+  --template llama3 \
+  --trust_remote_code true \
+  --export_dir "$MERGED_OUTPUT_DIR" \
+  --export_size 5 \
+  --export_device cpu \
+  --export_legacy_format false
+
+# 生成解释，并评估
+
+## 上下文解释
+cd /home/jingxin-wang/paper/explain_agent/code/module6/explain
+
+DATASET=Movies_and_TV
+USER_TOP_PCT=0.05
+SUBSET_STRATEGY=hybrid
+RECOMMENDED_ITEM_TOPK=2
+SUBSET_TAG="${USER_TOP_PCT}+top${RECOMMENDED_ITEM_TOPK}"
+BASE_LLAMA_MODEL_PATH="meta-llama/Meta-Llama-3.1-8B-Instruct"
+OUT_DIR="/home/jingxin-wang/paper/explain_agent/code/module6/explain/outputs/${DATASET}/context/user-interest-and-item-feature/${SUBSET_TAG}"
+
+python main_user-interest-and-item-feature.py \
+  --dataset "$DATASET" \
+  --user_top_pct "$USER_TOP_PCT" \
+  --subset_strategy "$SUBSET_STRATEGY" \
+  --recommended_item_topk "$RECOMMENDED_ITEM_TOPK" \
+  --text_infer_backend vllm \
+  --vllm_model_path "$BASE_LLAMA_MODEL_PATH" \
+  --vllm_gpu_memory_utilization 0.85 \
+  --vllm_max_model_len 4096 \
+  --vllm_max_num_seqs 256 \
+  --vllm_max_new_tokens 2048 \
+  --num_generations 2 \
+  --vllm_batch_size 64 \
+  --output_dir "$OUT_DIR"
+
+## 微调解释
+cd /home/jingxin-wang/paper/explain_agent/code/module6/explain
+
+DATASET=Movies_and_TV
+USER_TOP_PCT=0.05
+SUBSET_STRATEGY=hybrid
+RECOMMENDED_ITEM_TOPK=2
+SUBSET_TAG="${USER_TOP_PCT}+top${RECOMMENDED_ITEM_TOPK}"
+OUT_ROOT="/home/jingxin-wang/paper/explain_agent/code/module6/explain/outputs/${DATASET}"
+INTEREST_AND_ITEM_MODEL_PATH="/home/jingxin-wang/paper/explain_agent/code/module6/LLaMA-Factory/models/explain_agent/user-interest-and-item-feature/${DATASET}/${SUBSET_TAG}/merged"
+
+python run_finetune_compare.py \
+  --dataset "$DATASET" \
+  --out_root "$OUT_ROOT" \
+  --subset_tag "$SUBSET_TAG" \
+  --user_top_pct "$USER_TOP_PCT" \
+  --subset_strategy "$SUBSET_STRATEGY" \
+  --recommended_item_topk "$RECOMMENDED_ITEM_TOPK" \
+  --text_infer_backend vllm \
+  --model_spec user-interest-and-item-feature="${INTEREST_AND_ITEM_MODEL_PATH}" \
+  --vllm_gpu_memory_utilization 0.85 \
+  --vllm_max_model_len 4096 \
+  --vllm_max_num_seqs 256 \
+  --vllm_max_new_tokens 2048 \
+  --num_generations 2 \
+  --vllm_batch_size 64
+
+## 微调+上下文解释
+cd /home/jingxin-wang/paper/explain_agent/code/module6/explain
+
+DATASET=Movies_and_TV
+USER_TOP_PCT=0.05
+SUBSET_STRATEGY=hybrid
+RECOMMENDED_ITEM_TOPK=2
+SUBSET_TAG="${USER_TOP_PCT}+top${RECOMMENDED_ITEM_TOPK}"
+OUT_ROOT="/home/jingxin-wang/paper/explain_agent/code/module6/explain/outputs/${DATASET}/finetune-and-context/user-interest-and-item-feature/${SUBSET_TAG}"
+INTEREST_AND_ITEM_MODEL_PATH="/home/jingxin-wang/paper/explain_agent/code/module6/LLaMA-Factory/models/explain_agent/user-interest-and-item-feature/${DATASET}/${SUBSET_TAG}/merged"
+
+python main_user-interest-and-item-feature.py \
+  --dataset "$DATASET" \
+  --user_top_pct "$USER_TOP_PCT" \
+  --subset_strategy "$SUBSET_STRATEGY" \
+  --recommended_item_topk "$RECOMMENDED_ITEM_TOPK" \
+  --text_infer_backend vllm \
+  --vllm_model_path "$INTEREST_AND_ITEM_MODEL_PATH" \
+  --vllm_gpu_memory_utilization 0.85 \
+  --vllm_max_model_len 4096 \
+  --vllm_max_num_seqs 256 \
+  --vllm_max_new_tokens 2048 \
+  --num_generations 2 \
+  --vllm_batch_size 64 \
+  --output_dir "$OUT_ROOT"
+
+## 评估
+
+cd /home/jingxin-wang/paper/explain_agent
+
+DATASET=Movies_and_TV
+SUBSET_TAG="0.05+top2"
+REF_FILE="/home/jingxin-wang/paper/explain_agent/code/module6/explain/outputs/${DATASET}/pseudo-gold/${SUBSET_TAG}/pseudo_gold_joint_gen.csv"
+BART_REPO_PATH="/home/jingxin-wang/paper/explain_agent/code/module6/explain/evaluate/BARTScore"
+LLM_EVAL_MODEL="Qwen/Qwen2.5-14B-Instruct-AWQ"
+
+OUT_ROOT="/home/jingxin-wang/paper/explain_agent/code/module6/explain/outputs/${DATASET}/context"
+EVAL_ROOT="/home/jingxin-wang/paper/explain_agent/code/module6/explain/evaluate-result/${DATASET}/context"
+
+python code/module6/explain/batch_eval_metric_group.py \
+  --dataset "$DATASET" \
+  --metric_group lexical \
+  --models user-interest-and-item-feature \
+  --reference_col auto \
+  --reference_file "$REF_FILE" \
+  --eval_root "$EVAL_ROOT" \
+  --subset_tag "$SUBSET_TAG" \
+  --out_root "$OUT_ROOT"
+
+python code/module6/explain/batch_eval_metric_group.py \
+  --dataset "$DATASET" \
+  --metric_group llm \
+  --models user-interest-and-item-feature \
+  --reference_col auto \
+  --reference_file "$REF_FILE" \
+  --eval_root "$EVAL_ROOT" \
+  --subset_tag "$SUBSET_TAG" \
+  --llm_infer_backend vllm \
+  --vllm_model_path "$LLM_EVAL_MODEL" \
+  --vllm_gpu_memory_utilization 0.85 \
+  --vllm_max_model_len 4096 \
+  --vllm_max_num_seqs 256 \
+  --vllm_max_new_tokens 64 \
+  --llm_batch_size 256 \
+  --out_root "$OUT_ROOT"
+
+python code/module6/explain/batch_eval_metric_group.py \
+  --dataset "$DATASET" \
+  --metric_group semantic_core \
+  --models user-interest-and-item-feature \
+  --reference_col auto \
+  --reference_file "$REF_FILE" \
+  --eval_root "$EVAL_ROOT" \
+  --subset_tag "$SUBSET_TAG" \
+  --enable_bertscore \
+  --enable_bartscore \
+  --device cuda:0 \
+  --batch_size_bert 64 \
+  --batch_size_bart 32 \
+  --bart_repo_path "$BART_REPO_PATH" \
+  --out_root "$OUT_ROOT"
+
+python code/module6/explain/batch_eval_metric_group.py \
+  --dataset "$DATASET" \
+  --metric_group bleurt \
+  --models user-interest-and-item-feature \
+  --reference_col auto \
+  --reference_file "$REF_FILE" \
+  --eval_root "$EVAL_ROOT" \
+  --subset_tag "$SUBSET_TAG" \
+  --enable_bleurt \
+  --bleurt_checkpoint lucadiliello/BLEURT-20-D12 \
+  --bleurt_backend pytorch \
+  --device cuda:0 \
+  --batch_size_bleurt 64 \
+  --out_root "$OUT_ROOT"
+
+python code/module6/explain/batch_eval_metric_group.py \
+  --dataset "$DATASET" \
+  --metric_group gptscore \
+  --models user-interest-and-item-feature \
+  --reference_col auto \
+  --reference_file "$REF_FILE" \
+  --eval_root "$EVAL_ROOT" \
+  --subset_tag "$SUBSET_TAG" \
+  --device cuda:0 \
+  --gptscore_batch_size 8 \
+  --out_root "$OUT_ROOT"
+
+OUT_ROOT="/home/jingxin-wang/paper/explain_agent/code/module6/explain/outputs/${DATASET}/finetune"
+EVAL_ROOT="/home/jingxin-wang/paper/explain_agent/code/module6/explain/evaluate-result/${DATASET}/finetune"
+
+python code/module6/explain/batch_eval_metric_group.py \
+  --dataset "$DATASET" \
+  --metric_group lexical \
+  --models user-interest-and-item-feature \
+  --reference_col auto \
+  --reference_file "$REF_FILE" \
+  --eval_root "$EVAL_ROOT" \
+  --subset_tag "$SUBSET_TAG" \
+  --out_root "$OUT_ROOT"
+
+python code/module6/explain/batch_eval_metric_group.py \
+  --dataset "$DATASET" \
+  --metric_group llm \
+  --models user-interest-and-item-feature \
+  --reference_col auto \
+  --reference_file "$REF_FILE" \
+  --eval_root "$EVAL_ROOT" \
+  --subset_tag "$SUBSET_TAG" \
+  --llm_infer_backend vllm \
+  --vllm_model_path "$LLM_EVAL_MODEL" \
+  --vllm_gpu_memory_utilization 0.85 \
+  --vllm_max_model_len 4096 \
+  --vllm_max_num_seqs 256 \
+  --vllm_max_new_tokens 64 \
+  --llm_batch_size 256 \
+  --out_root "$OUT_ROOT"
+
+python code/module6/explain/batch_eval_metric_group.py \
+  --dataset "$DATASET" \
+  --metric_group semantic_core \
+  --models user-interest-and-item-feature \
+  --reference_col auto \
+  --reference_file "$REF_FILE" \
+  --eval_root "$EVAL_ROOT" \
+  --subset_tag "$SUBSET_TAG" \
+  --enable_bertscore \
+  --enable_bartscore \
+  --device cuda:0 \
+  --batch_size_bert 64 \
+  --batch_size_bart 32 \
+  --bart_repo_path "$BART_REPO_PATH" \
+  --out_root "$OUT_ROOT"
+
+python code/module6/explain/batch_eval_metric_group.py \
+  --dataset "$DATASET" \
+  --metric_group bleurt \
+  --models user-interest-and-item-feature \
+  --reference_col auto \
+  --reference_file "$REF_FILE" \
+  --eval_root "$EVAL_ROOT" \
+  --subset_tag "$SUBSET_TAG" \
+  --enable_bleurt \
+  --bleurt_checkpoint lucadiliello/BLEURT-20-D12 \
+  --bleurt_backend pytorch \
+  --device cuda:0 \
+  --batch_size_bleurt 64 \
+  --out_root "$OUT_ROOT"
+
+python code/module6/explain/batch_eval_metric_group.py \
+  --dataset "$DATASET" \
+  --metric_group gptscore \
+  --models user-interest-and-item-feature \
+  --reference_col auto \
+  --reference_file "$REF_FILE" \
+  --eval_root "$EVAL_ROOT" \
+  --subset_tag "$SUBSET_TAG" \
+  --device cuda:0 \
+  --gptscore_batch_size 8 \
+  --out_root "$OUT_ROOT"
+
+OUT_ROOT="/home/jingxin-wang/paper/explain_agent/code/module6/explain/outputs/${DATASET}/finetune-and-context"
+EVAL_ROOT="/home/jingxin-wang/paper/explain_agent/code/module6/explain/evaluate-result/${DATASET}/finetune-and-context"
+
+python code/module6/explain/batch_eval_metric_group.py \
+  --dataset "$DATASET" \
+  --metric_group lexical \
+  --models user-interest-and-item-feature \
+  --reference_col auto \
+  --reference_file "$REF_FILE" \
+  --eval_root "$EVAL_ROOT" \
+  --subset_tag "$SUBSET_TAG" \
+  --out_root "$OUT_ROOT"
+
+python code/module6/explain/batch_eval_metric_group.py \
+  --dataset "$DATASET" \
+  --metric_group llm \
+  --models user-interest-and-item-feature \
+  --reference_col auto \
+  --reference_file "$REF_FILE" \
+  --eval_root "$EVAL_ROOT" \
+  --subset_tag "$SUBSET_TAG" \
+  --llm_infer_backend vllm \
+  --vllm_model_path "$LLM_EVAL_MODEL" \
+  --vllm_gpu_memory_utilization 0.85 \
+  --vllm_max_model_len 4096 \
+  --vllm_max_num_seqs 256 \
+  --vllm_max_new_tokens 64 \
+  --llm_batch_size 256 \
+  --out_root "$OUT_ROOT"
+
+python code/module6/explain/batch_eval_metric_group.py \
+  --dataset "$DATASET" \
+  --metric_group semantic_core \
+  --models user-interest-and-item-feature \
+  --reference_col auto \
+  --reference_file "$REF_FILE" \
+  --eval_root "$EVAL_ROOT" \
+  --subset_tag "$SUBSET_TAG" \
+  --enable_bertscore \
+  --enable_bartscore \
+  --device cuda:0 \
+  --batch_size_bert 64 \
+  --batch_size_bart 32 \
+  --bart_repo_path "$BART_REPO_PATH" \
+  --out_root "$OUT_ROOT"
+
+python code/module6/explain/batch_eval_metric_group.py \
+  --dataset "$DATASET" \
+  --metric_group bleurt \
+  --models user-interest-and-item-feature \
+  --reference_col auto \
+  --reference_file "$REF_FILE" \
+  --eval_root "$EVAL_ROOT" \
+  --subset_tag "$SUBSET_TAG" \
+  --enable_bleurt \
+  --bleurt_checkpoint lucadiliello/BLEURT-20-D12 \
+  --bleurt_backend pytorch \
+  --device cuda:0 \
+  --batch_size_bleurt 64 \
+  --out_root "$OUT_ROOT"
+
+python code/module6/explain/batch_eval_metric_group.py \
+  --dataset "$DATASET" \
+  --metric_group gptscore \
+  --models user-interest-and-item-feature \
+  --reference_col auto \
+  --reference_file "$REF_FILE" \
+  --eval_root "$EVAL_ROOT" \
+  --subset_tag "$SUBSET_TAG" \
+  --device cuda:0 \
+  --gptscore_batch_size 8 \
+  --out_root "$OUT_ROOT"
+
+# other评估
+
+cd /home/jingxin-wang/paper/explain_agent
+
+DATASET=Movies_and_TV
+SUBSET_TAG="0.05+top2"
+REF_FILE="/home/jingxin-wang/paper/explain_agent/code/module6/explain/outputs/${DATASET}/pseudo-gold/${SUBSET_TAG}/pseudo_gold_joint_gen.csv"
+
+OUT_ROOT="/home/jingxin-wang/paper/explain_agent/code/module6/explain/outputs/${DATASET}/context"
+EVAL_ROOT="/home/jingxin-wang/paper/explain_agent/code/module6/explain/evaluate-result/${DATASET}/context"
+
+python code/module6/explain/batch_eval_metric_group.py \
+  --dataset "$DATASET" \
+  --metric_group other \
+  --models user-interest-and-item-feature \
+  --reference_col auto \
+  --reference_file "$REF_FILE" \
+  --eval_root "$EVAL_ROOT" \
+  --subset_tag "$SUBSET_TAG" \
+  --out_root "$OUT_ROOT"
+
+OUT_ROOT="/home/jingxin-wang/paper/explain_agent/code/module6/explain/outputs/${DATASET}/finetune"
+EVAL_ROOT="/home/jingxin-wang/paper/explain_agent/code/module6/explain/evaluate-result/${DATASET}/finetune"
+
+python code/module6/explain/batch_eval_metric_group.py \
+  --dataset "$DATASET" \
+  --metric_group other \
+  --models user-interest-and-item-feature \
+  --reference_col auto \
+  --reference_file "$REF_FILE" \
+  --eval_root "$EVAL_ROOT" \
+  --subset_tag "$SUBSET_TAG" \
+  --out_root "$OUT_ROOT"
+
+OUT_ROOT="/home/jingxin-wang/paper/explain_agent/code/module6/explain/outputs/${DATASET}/finetune-and-context"
+EVAL_ROOT="/home/jingxin-wang/paper/explain_agent/code/module6/explain/evaluate-result/${DATASET}/finetune-and-context"
+
+python code/module6/explain/batch_eval_metric_group.py \
+  --dataset "$DATASET" \
+  --metric_group other \
+  --models user-interest-and-item-feature \
+  --reference_col auto \
+  --reference_file "$REF_FILE" \
+  --eval_root "$EVAL_ROOT" \
+  --subset_tag "$SUBSET_TAG" \
+  --out_root "$OUT_ROOT"
+
+
+## 对比
+
+cd /home/jingxin-wang/paper/explain_agent
+
+DATASET=Movies_and_TV
+SUBSET_TAG="0.05+top2"
+EVAL_ROOT="/home/jingxin-wang/paper/explain_agent/code/module6/explain/evaluate-result/${DATASET}"
+COMPARE_ROOT="/home/jingxin-wang/paper/explain_agent/code/module6/explain/evaluate-result/${DATASET}/compare_model_quality"
+
+python code/module6/explain/compare_model_quality.py \
+  --dataset "$DATASET" \
+  --metric_group lexical \
+  --subset_tag "$SUBSET_TAG" \
+  --eval_root "$EVAL_ROOT" \
+  --output_csv "${COMPARE_ROOT}/model_quality_comparison_lexical_${SUBSET_TAG}.csv" \
+  --output_plot_dir "${COMPARE_ROOT}/model_quality_plots_lexical_${SUBSET_TAG}"
+
+python code/module6/explain/compare_model_quality.py \
+  --dataset "$DATASET" \
+  --metric_group llm \
+  --subset_tag "$SUBSET_TAG" \
+  --eval_root "$EVAL_ROOT" \
+  --output_csv "${COMPARE_ROOT}/model_quality_comparison_llm_${SUBSET_TAG}.csv" \
+  --output_plot_dir "${COMPARE_ROOT}/model_quality_plots_llm_${SUBSET_TAG}"
+
+python code/module6/explain/compare_model_quality.py \
+  --dataset "$DATASET" \
+  --metric_group semantic \
+  --subset_tag "$SUBSET_TAG" \
+  --eval_root "$EVAL_ROOT" \
+  --output_csv "${COMPARE_ROOT}/model_quality_comparison_semantic_${SUBSET_TAG}.csv" \
+  --output_plot_dir "${COMPARE_ROOT}/model_quality_plots_semantic_${SUBSET_TAG}"
+
+## other 对比
+
+cd /home/jingxin-wang/paper/explain_agent
+
+DATASET=Movies_and_TV
+SUBSET_TAG="0.05+top2"
+EVAL_ROOT="/home/jingxin-wang/paper/explain_agent/code/module6/explain/evaluate-result/${DATASET}"
+COMPARE_ROOT="/home/jingxin-wang/paper/explain_agent/code/module6/explain/evaluate-result/${DATASET}/compare_model_quality"
+
+python code/module6/explain/compare_model_quality.py \
+  --dataset "$DATASET" \
+  --metric_group other \
+  --subset_tag "$SUBSET_TAG" \
+  --eval_root "$EVAL_ROOT" \
+  --output_csv "${COMPARE_ROOT}/model_quality_comparison_other_${SUBSET_TAG}.csv" \
+  --output_plot_dir "${COMPARE_ROOT}/model_quality_plots_other_${SUBSET_TAG}"

@@ -183,9 +183,10 @@ def _build_jobs(
     user_hist: Dict[int, List[int]],
     user_recommend_items: Dict[int, List[int]],
     meta_items: Dict[int, Dict],
-    kept_item_ids: set,
     max_history_items: int,
+    recommended_item_topk: int,
 ) -> Iterable[Dict]:
+    topk = max(1, min(10, int(recommended_item_topk)))
     for user_id in kept_users_sorted:
         items = user_hist.get(user_id, [])
         if not items:
@@ -197,11 +198,11 @@ def _build_jobs(
         user_hist_no_last_titles = [
             meta_items[x]["title"]
             for x in user_hist_no_last
-            if (x in meta_items) and (x in kept_item_ids)
+            if x in meta_items
         ]
 
-        rec_list = user_recommend_items.get(user_id, [])[:10]
-        candidates = [it for it in rec_list if (it in kept_item_ids and it in meta_items)]
+        rec_list = user_recommend_items.get(user_id, [])[:topk]
+        candidates = [it for it in rec_list if it in meta_items]
         if not candidates:
             continue
 
@@ -296,8 +297,6 @@ def get_explain(args):
 
     meta_item_df = pd.read_csv(meta_item_file)
     meta_items = meta_item_df.set_index("item_id")[["title"]].to_dict("index")
-    all_item_ids = set(meta_items.keys())
-
     user_hist: Dict[int, List[int]] = {}
     with open(history_file, "r", encoding="utf-8") as f:
         next(f)
@@ -310,24 +309,33 @@ def get_explain(args):
     user_recommend_items: Dict[int, List[int]] = {}
     with open(recommendation_file, "r", encoding="utf-8") as f:
         for line in f:
-            user_id_str, items_str = line.split("\t")
-            items = [int(x) for x in items_str.split(" ") if x]
-            user_recommend_items[int(user_id_str)] = items
+            parts = str(line).strip().split()
+            if len(parts) <= 1:
+                continue
+            try:
+                user_id = int(parts[0])
+            except Exception:
+                continue
+            items = []
+            for token in parts[1:]:
+                try:
+                    items.append(int(token))
+                except Exception:
+                    continue
+            if items:
+                user_recommend_items[user_id] = items
 
     user_activity = {user_id: len(items) for user_id, items in user_hist.items()}
-    item_activity = Counter()
-    for items in user_hist.values():
-        item_activity.update(items)
     print("[Top Filter] users:", end=" ")
     kept_user_ids = top_ids_by_pct(all_user_ids, args.user_top_pct, activity_map=user_activity, strategy=args.subset_strategy)
-    print("[Top Filter] items:", end=" ")
-    kept_item_ids = top_ids_by_pct(all_item_ids, args.item_top_pct, activity_map=item_activity, strategy=args.subset_strategy)
+    print(f"[Top Filter] items: explanation pipeline keeps all recommended items; usable_item_count={len(meta_items)}")
     kept_users_sorted = sorted(kept_user_ids)
 
     request_count = 0
+    topk = max(1, min(10, int(args.recommended_item_topk)))
     for user_id in kept_users_sorted:
-        rec_list = user_recommend_items.get(user_id, [])[:10]
-        request_count += sum(1 for it in rec_list if (it in kept_item_ids and it in meta_items))
+        rec_list = user_recommend_items.get(user_id, [])[:topk]
+        request_count += sum(1 for it in rec_list if it in meta_items)
 
     cols = ["user_id", "item_id", "item_title", "history", "explain"]
     if is_local_vllm_enabled(args.text_infer_backend):
@@ -360,8 +368,8 @@ def get_explain(args):
                 user_hist,
                 user_recommend_items,
                 meta_items,
-                kept_item_ids,
                 args.max_history_items,
+                args.recommended_item_topk,
             )
         )
 
@@ -426,7 +434,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--dataset", type=str, default=DEFAULT_DATASET)
     parser.add_argument("--user_top_pct", type=float, default=100.0)
-    parser.add_argument("--item_top_pct", type=float, default=100.0)
+    parser.add_argument("--recommended_item_topk", type=int, default=10)
     parser.add_argument("--subset_strategy", type=str, default="hybrid", choices=["range", "spread", "hybrid"])
     parser.add_argument("--batch_size", type=int, default=200)
     parser.add_argument("--num_generations", type=int, default=1)

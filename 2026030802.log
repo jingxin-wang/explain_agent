@@ -57,11 +57,14 @@ cp /home/jingxin-wang/paper/explain_agent/code/module1/SASRec/SASRec.pytorch/pyt
    /home/jingxin-wang/paper/explain_agent/code/module6/explain/data/Office_Products/Office_Products_top10.txt
 
 
-# 模块2微调数据生成
+# 模块2：用户评论兴趣提取
 cd /home/jingxin-wang/paper/explain_agent/code/module2
-DATASET=Office_Products
+DATASET=Movies_and_TV
 BASE_MODEL_PATH="Qwen/Qwen2.5-7B-Instruct"
 VISION_MODEL_PATH="Qwen/Qwen2.5-VL-7B-Instruct"
+USER_TOP_PCT=0.05
+USER_REVIEW_MAX_SAMPLES=16
+USER_REVIEW_SAMPLE_STRATEGY=spread
 
 # 1. review 阶段1：base-only，离线 vLLM
 python main-small.py \
@@ -76,8 +79,9 @@ python main-small.py \
   --vllm_max_num_seqs 256 \
   --vllm_interest_max_tokens 256 \
   --save_step 2000 \
-  --user_top_pct 10 \
-  --item_top_pct 10 \
+  --user_top_pct "$USER_TOP_PCT" \
+  --user_review_max_samples "$USER_REVIEW_MAX_SAMPLES" \
+  --user_review_sample_strategy "$USER_REVIEW_SAMPLE_STRATEGY" \
   --subset_strategy hybrid
 
 # 2. review 阶段2：vision-only，离线 vLLM
@@ -97,8 +101,9 @@ python main-small.py \
   --vision_image_cache_dir "output/$DATASET/tmp/vision_image_cache" \
   --vision_download_workers 64 \
   --vision_download_timeout 15 \
-  --user_top_pct 10 \
-  --item_top_pct 10 \
+  --user_top_pct "$USER_TOP_PCT" \
+  --user_review_max_samples "$USER_REVIEW_MAX_SAMPLES" \
+  --user_review_sample_strategy "$USER_REVIEW_SAMPLE_STRATEGY" \
   --subset_strategy hybrid
 
 # 3. review 阶段3：base-only，离线 vLLM
@@ -114,37 +119,18 @@ python main-small.py \
   --vllm_max_num_seqs 256 \
   --vllm_summary_max_tokens 1024 \
   --save_step 2000 \
-  --user_review_max_samples 32 \
-  --user_top_pct 10 \
-  --item_top_pct 10 \
+  --user_top_pct "$USER_TOP_PCT" \
+  --user_review_max_samples "$USER_REVIEW_MAX_SAMPLES" \
+  --user_review_sample_strategy "$USER_REVIEW_SAMPLE_STRATEGY" \
   --subset_strategy hybrid
 
-# 4. interact 阶段：base-only，离线 vLLM，分段提取
-python main-small.py \
-  --dataset "$DATASET" \
-  --get_interact_stage \
-  --api_type local \
-  --text_infer_backend vllm \
-  --vllm_model_path "$BASE_MODEL_PATH" \
-  --vllm_batch_size 64 \
-  --vllm_gpu_memory_utilization 0.85 \
-  --vllm_max_model_len 4096 \
-  --vllm_max_num_seqs 256 \
-  --vllm_interest_max_tokens 128 \
-  --vllm_summary_max_tokens 1024 \
-  --user_history_segment_size 32 \
-  --save_step 2000 \
-  --user_top_pct 10 \
-  --item_top_pct 10 \
-  --subset_strategy hybrid
-
-# 5. combine：汇总 review_interest、history_interest
+# 4. combine：汇总 review_interest
 python main-small.py \
   --dataset "$DATASET" \
   --combine \
-  --user_top_pct 10 \
-  --item_top_pct 10 \
+  --user_top_pct "$USER_TOP_PCT" \
   --subset_strategy hybrid
+
 
 # 模块3微调数据生成
 cd /home/jingxin-wang/paper/explain_agent/code/module3
@@ -152,6 +138,9 @@ cd /home/jingxin-wang/paper/explain_agent/code/module3
 export DATASET=Office_Products
 export BASE_MODEL_PATH="Qwen/Qwen2.5-7B-Instruct"
 export VISION_MODEL_PATH="Qwen/Qwen2.5-VL-7B-Instruct"
+
+cp /home/jingxin-wang/paper/explain_agent/code/module1/SASRec/SASRec.pytorch/python/Movies_and_TV_top10.txt \
+   /home/jingxin-wang/paper/explain_agent/code/module3/data/Movies_and_TV/Movies_and_TV_top10.txt
 
 # 1. review 阶段1：base-only，离线 vLLM：判别物品评论是否与物品相关，相关则理解各物品评论，若评论中有图片则保留原始评论及其图片
 python main-small.py \

@@ -30,6 +30,7 @@ DETAIL_FILE_PATTERNS = {
     "lexical": "lexical_detail_recommend_explain_gen*.csv",
     "llm": "llm_detail_recommend_explain_gen*.csv",
     "semantic": "semantic_detail_recommend_explain_gen*.csv",
+    "other": "other_detail_recommend_explain_gen*.csv",
 }
 
 
@@ -287,7 +288,7 @@ def main():
         "--metric_group",
         type=str,
         default="all",
-        choices=["all", "lexical", "llm", "semantic"],
+        choices=["all", "lexical", "llm", "semantic", "other"],
         help="Which metric group/detail files to aggregate and plot.",
     )
     parser.add_argument(
@@ -328,6 +329,16 @@ def main():
             "llm_plausibility": "Plausibility",
             "llm_helpfulness": "Helpfulness",
             "llm_overall": "Overall",
+            "distinct1": "Distinct-1",
+            "distinct2": "Distinct-2",
+            "usr": "USR",
+            "fmr": "FMR",
+            "fcr": "FCR",
+            "div": "DIV",
+            "fp": "FP",
+            "fr": "FR",
+            "fhr": "FHR",
+            "d_fhr": "D-FHR",
         },
         "lexical": {
             "bleu1": "BLEU-1",
@@ -354,6 +365,18 @@ def main():
             "gptscore_hypo_ref": "GPTScore-HypoRef",
             "gptscore_avg_f": "GPTScore-AvgF",
             "gptscore_harm_f": "GPTScore-HarmF",
+        },
+        "other": {
+            "distinct1": "Distinct-1",
+            "distinct2": "Distinct-2",
+            "usr": "USR",
+            "fmr": "FMR",
+            "fcr": "FCR",
+            "div": "DIV",
+            "fp": "FP",
+            "fr": "FR",
+            "fhr": "FHR",
+            "d_fhr": "D-FHR",
         },
     }
     detail_metric_map = detail_metric_maps[args.metric_group]
@@ -400,6 +423,16 @@ def main():
         "GPTScore-HypoRef",
         "GPTScore-AvgF",
         "GPTScore-HarmF",
+        "Distinct-1",
+        "Distinct-2",
+        "USR",
+        "FMR",
+        "FCR",
+        "DIV",
+        "FP",
+        "FR",
+        "FHR",
+        "D-FHR",
         "Relevance",
         "Coherence",
         "Faithfulness",
@@ -427,6 +460,7 @@ def main():
             "Overall", "Relevance", "Coherence", "Faithfulness", "Plausibility", "Helpfulness",
             "BERTScore-F1", "BERTScore-P", "BERTScore-R", "BLEURT", "BartScore",
             "ROUGE-L", "BLEU-1", "BLEU-2", "BLEU-3", "BLEU-4",
+            "Distinct-1", "Distinct-2", "USR", "FMR", "FCR", "DIV", "FP", "FR", "FHR", "D-FHR",
         ],
         "lexical": ["ROUGE-L", "BLEU-1", "BLEU-2", "BLEU-3", "BLEU-4"],
         "llm": ["Overall", "Relevance", "Coherence", "Faithfulness", "Plausibility", "Helpfulness"],
@@ -434,6 +468,7 @@ def main():
             "BERTScore-F1", "BERTScore-P", "BERTScore-R", "BLEURT", "BartScore",
             "GPTScore-RefHypo", "GPTScore-HypoRef", "GPTScore-AvgF", "GPTScore-HarmF",
         ],
+        "other": ["Distinct-1", "Distinct-2", "USR", "FMR", "FCR", "DIV", "FP", "FR", "FHR", "D-FHR"],
     }
     core_metrics = core_metrics_by_group[args.metric_group]
     core_metrics = [m for m in core_metrics if m in header]

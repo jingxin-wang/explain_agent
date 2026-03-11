@@ -57,7 +57,7 @@ def _build_common_args(cli_args, output_dir: str):
     return SimpleNamespace(
         dataset=cli_args.dataset,
         user_top_pct=cli_args.user_top_pct,
-        item_top_pct=cli_args.item_top_pct,
+        recommended_item_topk=cli_args.recommended_item_topk,
         subset_strategy=cli_args.subset_strategy,
         batch_size=cli_args.batch_size,
         num_generations=cli_args.num_generations,
@@ -152,7 +152,7 @@ def main():
         choices=list(MODE_SPECS.keys()),
     )
     parser.add_argument("--user_top_pct", type=float, default=100.0)
-    parser.add_argument("--item_top_pct", type=float, default=100.0)
+    parser.add_argument("--recommended_item_topk", type=int, default=10)
     parser.add_argument("--subset_strategy", type=str, default="hybrid", choices=["range", "spread", "hybrid"])
     parser.add_argument("--batch_size", type=int, default=200)
     parser.add_argument("--num_generations", type=int, default=1)

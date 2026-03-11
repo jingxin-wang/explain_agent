@@ -356,10 +356,133 @@ Recommended item feature evidence:
 
 _smooth = SmoothingFunction().method1
 _rouge_scorer = rouge_scorer.RougeScorer(["rougeL"], use_stemmer=True) if rouge_scorer is not None else None
+_FEATURE_STOPWORDS = {
+    "a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "has", "have", "in", "is", "it",
+    "its", "of", "on", "or", "that", "the", "their", "this", "to", "with", "your", "you", "they",
+    "them", "these", "those", "can", "will", "would", "should", "could", "may", "might", "than",
+    "then", "very", "more", "most", "much", "many", "also", "into", "about", "over", "under",
+    "through", "because", "while", "when", "where", "which", "who", "whom", "why", "how", "what",
+    "all", "any", "both", "each", "few", "other", "some", "such", "only", "own", "same", "so",
+    "too", "just", "not", "no", "nor", "but", "if", "up", "down", "out", "off", "again", "once",
+    "recommend", "recommended", "recommendation", "user", "users", "item", "items", "product",
+    "products", "feature", "features", "summary", "review", "reviews", "good", "great", "nice",
+}
 
 
 def _tokenize(text: str) -> List[str]:
     return re.findall(r"[A-Za-z0-9']+", str(text).lower())
+
+
+def _extract_distinct_ngrams(samples: List[List[str]], n: int) -> float:
+    total = 0
+    unique = set()
+    for tokens in samples:
+        if len(tokens) < n:
+            continue
+        grams = list(zip(*[tokens[i:] for i in range(n)]))
+        total += len(grams)
+        unique.update(grams)
+    if total == 0:
+        return 0.0
+    return len(unique) / total
+
+
+def _normalize_feature_token(token: str) -> str:
+    t = str(token or "").strip().lower()
+    t = re.sub(r"(^'+|'+$)", "", t)
+    if len(t) <= 2:
+        return ""
+    if t.isdigit():
+        return ""
+    if t in _FEATURE_STOPWORDS:
+        return ""
+    return t
+
+
+def _extract_feature_set(text: str) -> set:
+    return {
+        tok
+        for tok in (_normalize_feature_token(tok) for tok in _tokenize(text))
+        if tok
+    }
+
+
+def _extract_feature_vocab(text_map: Dict[int, str]) -> set:
+    vocab = set()
+    for text in text_map.values():
+        vocab.update(_extract_feature_set(text))
+    return vocab
+
+
+def _feature_matching_ratio(pred_sets: List[set], gt_sets: List[set]) -> float:
+    hits = 0
+    valid = 0
+    for pred, gt in zip(pred_sets, gt_sets):
+        if not gt:
+            continue
+        valid += 1
+        if pred.intersection(gt):
+            hits += 1
+    if valid == 0:
+        return np.nan
+    return hits / valid
+
+
+def _feature_precision_recall(pred_sets: List[set], gt_sets: List[set]) -> Tuple[float, float]:
+    p_sum = 0.0
+    r_sum = 0.0
+    valid = 0
+    for pred, gt in zip(pred_sets, gt_sets):
+        if not gt:
+            continue
+        valid += 1
+        matched = pred.intersection(gt)
+        p_sum += len(matched) / len(pred) if pred else 0.0
+        r_sum += len(matched) / len(gt) if gt else 0.0
+    if valid == 0:
+        return np.nan, np.nan
+    return p_sum / valid, r_sum / valid
+
+
+def _feature_coverage_ratio(pred_sets: List[set], feature_vocab: set) -> float:
+    if not feature_vocab:
+        return np.nan
+    covered = set()
+    for pred in pred_sets:
+        covered.update(pred)
+    return len(covered) / len(feature_vocab)
+
+
+def _feature_diversity(pred_sets: List[set]) -> float:
+    if len(pred_sets) < 2:
+        return np.nan
+    total_overlap = 0
+    pairs = 0
+    for i, left in enumerate(pred_sets):
+        for right in pred_sets[i + 1:]:
+            total_overlap += len(left.intersection(right))
+            pairs += 1
+    if pairs == 0:
+        return np.nan
+    return total_overlap / pairs
+
+
+def _feature_hallucination(pred_sets: List[set], gt_sets: List[set]) -> Tuple[float, float]:
+    token_num = 0
+    token_den = 0
+    sent_sum = 0.0
+    sent_docs = 0
+    for pred, gt in zip(pred_sets, gt_sets):
+        hallucinated = pred.difference(gt)
+        token_num += len(hallucinated)
+        token_den += len(pred)
+        sent_sum += len(hallucinated) / len(pred) if pred else 0.0
+        sent_docs += int(len(hallucinated) > 0)
+    if len(pred_sets) == 0:
+        return np.nan, np.nan
+    fhr = sent_sum / len(pred_sets)
+    d_fhr = sent_docs / len(pred_sets)
+    return fhr, d_fhr
 
 
 def compute_bleu_scores(ref: str, hyp: str) -> Dict[str, float]:
@@ -938,6 +1061,7 @@ SUMMARY_COLS = [
     "BLEU-1", "BLEU-2", "BLEU-3", "BLEU-4", "ROUGE-L",
     "BERTScore-P", "BERTScore-R", "BERTScore-F1", "BartScore", "BLEURT",
     "GPTScore-RefHypo", "GPTScore-HypoRef", "GPTScore-AvgF", "GPTScore-HarmF",
+    "Distinct-1", "Distinct-2", "USR", "FMR", "FCR", "DIV", "FP", "FR", "FHR", "D-FHR",
     "Relevance", "Coherence", "Faithfulness", "Plausibility", "Helpfulness", "Overall",
 ]
 
@@ -963,6 +1087,9 @@ SEMANTIC_DETAIL_COLS = BASE_DETAIL_COLS + [
     "bertscore_p", "bertscore_r", "bertscore_f1", "bartscore", "bleurt",
     "gptscore_ref_hypo", "gptscore_hypo_ref", "gptscore_avg_f", "gptscore_harm_f",
 ]
+OTHER_DETAIL_COLS = BASE_DETAIL_COLS + [
+    "distinct1", "distinct2", "usr", "fmr", "fcr", "div", "fp", "fr", "fhr", "d_fhr",
+]
 
 SUMMARY_GROUP_COLS = {
     "lexical": ["name", "count_total", "BLEU-1", "BLEU-2", "BLEU-3", "BLEU-4", "ROUGE-L"],
@@ -975,6 +1102,10 @@ SUMMARY_GROUP_COLS = {
         "BERTScore-P", "BERTScore-R", "BERTScore-F1", "BartScore", "BLEURT",
         "GPTScore-RefHypo", "GPTScore-HypoRef", "GPTScore-AvgF", "GPTScore-HarmF",
     ],
+    "other": [
+        "name", "count_total",
+        "Distinct-1", "Distinct-2", "USR", "FMR", "FCR", "DIV", "FP", "FR", "FHR", "D-FHR",
+    ],
 }
 GROUP_METRIC_VALUE_COLS = {
     "lexical": ["bleu1", "bleu2", "bleu3", "bleu4", "rougeL"],
@@ -983,6 +1114,7 @@ GROUP_METRIC_VALUE_COLS = {
         "bertscore_p", "bertscore_r", "bertscore_f1", "bartscore", "bleurt",
         "gptscore_ref_hypo", "gptscore_hypo_ref", "gptscore_avg_f", "gptscore_harm_f",
     ],
+    "other": ["distinct1", "distinct2", "usr", "fmr", "fcr", "div", "fp", "fr", "fhr", "d_fhr"],
 }
 GROUP_METRIC_RENAME = {
     "lexical": {
@@ -1011,6 +1143,18 @@ GROUP_METRIC_RENAME = {
         "gptscore_avg_f": "GPTScore-AvgF",
         "gptscore_harm_f": "GPTScore-HarmF",
     },
+    "other": {
+        "distinct1": "Distinct-1",
+        "distinct2": "Distinct-2",
+        "usr": "USR",
+        "fmr": "FMR",
+        "fcr": "FCR",
+        "div": "DIV",
+        "fp": "FP",
+        "fr": "FR",
+        "fhr": "FHR",
+        "d_fhr": "D-FHR",
+    },
 }
 
 
@@ -1019,7 +1163,24 @@ def _subset_existing_cols(df: pd.DataFrame, cols: List[str]) -> pd.DataFrame:
     return df[keep].copy()
 
 
-def _active_metric_groups(use_llm_score: bool, enable_bartscore: bool, enable_bertscore: bool, enable_bleurt: bool) -> List[str]:
+def _active_metric_groups(
+    use_llm_score: bool,
+    enable_bartscore: bool,
+    enable_bertscore: bool,
+    enable_bleurt: bool,
+    metric_group: str = "auto",
+) -> List[str]:
+    group = str(metric_group or "auto").strip().lower()
+    if group == "other":
+        return ["other"]
+    if group == "lexical":
+        return ["lexical"]
+    if group == "llm":
+        return ["llm"]
+    if group in {"semantic", "semantic_core", "bleurt"}:
+        return ["semantic"]
+    if group == "all":
+        return ["lexical", "llm", "semantic", "other"]
     semantic_on = enable_bartscore or enable_bertscore or enable_bleurt
     if use_llm_score and semantic_on:
         return ["lexical", "llm", "semantic"]
@@ -1056,6 +1217,12 @@ def _apply_metric_group_args(args) -> None:
         args.use_llm_score = False
         args.enable_bartscore = True
         args.enable_bertscore = True
+        args.enable_bleurt = False
+        return
+    if group == "other":
+        args.use_llm_score = False
+        args.enable_bartscore = False
+        args.enable_bertscore = False
         args.enable_bleurt = False
         return
     if group == "bleurt":
@@ -1118,6 +1285,7 @@ def _save_split_detail_csvs(df: pd.DataFrame, base_path: str, groups: List[str])
         "lexical": LEXICAL_DETAIL_COLS,
         "llm": LLM_DETAIL_COLS,
         "semantic": SEMANTIC_DETAIL_COLS,
+        "other": OTHER_DETAIL_COLS,
     }
     for prefix in groups:
         cols = split_defs[prefix]
@@ -1224,6 +1392,21 @@ def evaluate_one_file(
     if max_samples > 0:
         df = df.head(max_samples)
 
+    feature_vocab = _extract_feature_vocab(item_feature_map)
+    pred_texts = df["explain"].fillna("").astype(str).tolist()
+    pred_token_lists = [_tokenize(text) for text in pred_texts]
+    pred_feature_sets: List[set] = []
+    gt_feature_sets: List[set] = []
+    for _, row in df.iterrows():
+        gt_text = item_feature_map.get(int(row["item_id"]), "")
+        gt_set = _extract_feature_set(gt_text)
+        pred_set = _extract_feature_set(str(row["explain"]))
+        if feature_vocab:
+            gt_set = gt_set.intersection(feature_vocab)
+            pred_set = pred_set.intersection(feature_vocab)
+        gt_feature_sets.append(gt_set)
+        pred_feature_sets.append(pred_set)
+
     df["bleu1"] = np.nan
     df["bleu2"] = np.nan
     df["bleu3"] = np.nan
@@ -1240,6 +1423,19 @@ def evaluate_one_file(
     df["gptscore_hypo_ref"] = np.nan
     df["gptscore_avg_f"] = np.nan
     df["gptscore_harm_f"] = np.nan
+
+    other_summary = {
+        "distinct1": _extract_distinct_ngrams(pred_token_lists, 1),
+        "distinct2": _extract_distinct_ngrams(pred_token_lists, 2),
+        "usr": len(set(pred_texts)) / len(pred_texts) if pred_texts else np.nan,
+        "fmr": _feature_matching_ratio(pred_feature_sets, gt_feature_sets),
+        "fcr": _feature_coverage_ratio(pred_feature_sets, feature_vocab),
+        "div": _feature_diversity(pred_feature_sets),
+    }
+    other_summary["fp"], other_summary["fr"] = _feature_precision_recall(pred_feature_sets, gt_feature_sets)
+    other_summary["fhr"], other_summary["d_fhr"] = _feature_hallucination(pred_feature_sets, gt_feature_sets)
+    for col, value in other_summary.items():
+        df[col] = value
 
     df["llm_relevance"] = np.nan
     df["llm_coherence"] = np.nan
@@ -1428,7 +1624,7 @@ def evaluate_one_file(
     base = os.path.splitext(os.path.basename(explain_file))[0]
     detail_path = os.path.join(save_dir, f"detail_{base}.csv")
 
-    groups = active_groups or ["lexical", "llm", "semantic"]
+    groups = active_groups or ["lexical", "llm", "semantic", "other"]
     if save_combined:
         round_float_cols_inplace(df, 4)
         df.to_csv(detail_path, index=False, encoding="utf-8", float_format="%.4f")
@@ -1461,6 +1657,17 @@ def evaluate_one_file(
     summary["GPTScore-HypoRef"] = _nanmean(df.loc[has_ref_mask, "gptscore_hypo_ref"]) if has_ref_mask.any() else np.nan
     summary["GPTScore-AvgF"] = _nanmean(df.loc[has_ref_mask, "gptscore_avg_f"]) if has_ref_mask.any() else np.nan
     summary["GPTScore-HarmF"] = _nanmean(df.loc[has_ref_mask, "gptscore_harm_f"]) if has_ref_mask.any() else np.nan
+
+    summary["Distinct-1"] = _nanmean(df["distinct1"])
+    summary["Distinct-2"] = _nanmean(df["distinct2"])
+    summary["USR"] = _nanmean(df["usr"])
+    summary["FMR"] = _nanmean(df["fmr"])
+    summary["FCR"] = _nanmean(df["fcr"])
+    summary["DIV"] = _nanmean(df["div"])
+    summary["FP"] = _nanmean(df["fp"])
+    summary["FR"] = _nanmean(df["fr"])
+    summary["FHR"] = _nanmean(df["fhr"])
+    summary["D-FHR"] = _nanmean(df["d_fhr"])
 
     summary["Relevance"] = _nanmean(df["llm_relevance"])
     summary["Coherence"] = _nanmean(df["llm_coherence"])
@@ -1525,7 +1732,7 @@ def main():
         "--metric_group",
         type=str,
         default="auto",
-        choices=["auto", "lexical", "llm", "semantic", "semantic_core", "bleurt", "all"],
+        choices=["auto", "lexical", "llm", "semantic", "semantic_core", "bleurt", "other", "all"],
         help="Convenience switch for metric sets. Overrides individual metric flags when not 'auto'.",
     )
 
@@ -1582,6 +1789,7 @@ def main():
         enable_bartscore=args.enable_bartscore,
         enable_bertscore=args.enable_bertscore,
         enable_bleurt=args.enable_bleurt,
+        metric_group=args.metric_group,
     )
     save_combined = len(active_groups) > 1
 

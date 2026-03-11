@@ -25,6 +25,7 @@ from summary_utils import format_item_feature_summary, format_user_preference_su
 DEFAULT_DATASET = "Video_Games"
 _PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
 _RANGE_RE = re.compile(r".*_(\d+)_(\d+)\.[^.]+$")
+_POINTS_RANGE_RE = re.compile(r".*_(\d+)_(\d+)_points\.[^.]+$")
 _TARGET_KIND_ALIASES = {
     "user": "user_interest",
     "user_interest": "user_interest",
@@ -206,6 +207,8 @@ def _clean_user_profile_text(text: str) -> str:
         "",
         text,
     ).strip()
+    text = re.sub(r"(?im)^\s*interest[_ -]*\d+\s*:\s*", "", text).strip()
+    text = re.sub(r"(?i)\binterest[_ -]*(\d+)\s*:\s*", r"\1. ", text)
     return re.sub(r"\s+", " ", text).strip()
 
 
@@ -257,7 +260,7 @@ def _is_usable_explain_text(text: str) -> bool:
 
 
 def _clean_item_feature_text(text: str, max_chars: int = 0) -> str:
-    text = format_item_feature_summary(text)
+    text = format_item_feature_summary(text, max_chars_per_source=0)
     if not text:
         return ""
     return _clip_text(text, max_chars) if max_chars and max_chars > 0 else text
@@ -608,6 +611,26 @@ def _prompt_to_sft_fields(prompt: str) -> Dict[str, str]:
     }
 
 
+def _convert_jobs_to_prompt_dump(jobs: List[Dict]) -> List[Dict]:
+    out = []
+    for job in jobs:
+        row = {
+            "item_title": job.get("item_title", ""),
+            "history_str": job.get("history_str", ""),
+            "prompt": job.get("prompt", ""),
+        }
+        if "user_interest" in job:
+            row["user_interest"] = job.get("user_interest", "")
+        if "item_feature" in job:
+            row["item_feature"] = job.get("item_feature", "")
+        if "user_interest_sources" in job:
+            row["user_interest_sources"] = job.get("user_interest_sources", {})
+        if "item_feature_sources" in job:
+            row["item_feature_sources"] = job.get("item_feature_sources", {})
+        out.append(row)
+    return out
+
+
 def _generate_outputs_with_llm(examples: List[Dict], api_port: int, api_model_name: str, infer_backend: str, batch_size: int, desc: str):
     if not examples:
         return []
@@ -721,7 +744,7 @@ def _format_interest_entries(entries: List[str], max_chars: int) -> str:
         cleaned.append(norm)
     if not cleaned:
         return ""
-    text = "\n".join(f"interest_{idx}: {entry}" for idx, entry in enumerate(cleaned, start=1))
+    text = "\n".join(f"{idx}. {entry}" for idx, entry in enumerate(cleaned, start=1))
     return _clip_text(text, max_chars)
 
 
@@ -773,6 +796,46 @@ def _locate_combined_output(prefix: str, suffix: str, start_idx_plus_1: int = 1)
     return ""
 
 
+def _locate_points_output(prefix: str, suffix: str, start_idx_plus_1: int = 1) -> str:
+    pattern = f"{prefix}_*_*_points." + suffix
+    chunks = []
+    for fp in glob.glob(pattern):
+        m = _POINTS_RANGE_RE.match(fp)
+        if not m:
+            continue
+        chunks.append((int(m.group(1)), int(m.group(2)), fp))
+    chunks.sort(key=lambda x: (x[0], x[1]))
+    by_start = {s: (e, fp) for s, e, fp in chunks}
+    chain = []
+    cur_start = start_idx_plus_1
+    while cur_start in by_start:
+        e, fp = by_start[cur_start]
+        chain.append((cur_start, e, fp))
+        cur_start = e + 1
+    if chain:
+        candidate = f"{prefix}_{start_idx_plus_1}_{chain[-1][1]}_points.{suffix}"
+        if os.path.exists(candidate):
+            return candidate
+        return chain[-1][2]
+    single = f"{prefix}_points.{suffix}"
+    if os.path.exists(single):
+        return single
+    return ""
+
+
+def _prefer_points_interest_path(path: str) -> str:
+    p = str(path or "").strip()
+    if not p:
+        return p
+    if p.endswith("_points.csv"):
+        return p
+    if p.endswith(".csv"):
+        candidate = p[:-4] + "_points.csv"
+        if os.path.exists(candidate):
+            return candidate
+    return p
+
+
 def _spread_select(sorted_ids, keep_n):
     if keep_n <= 0:
         return []
@@ -814,18 +877,57 @@ def _select_ids(all_ids, keep_n, activity_map, strategy):
     return kept
 
 
-def _compute_top_ids(user_hist, item_ids, user_top_pct: float, item_top_pct: float, strategy: str):
+def _compute_top_user_ids(user_hist, user_top_pct: float, strategy: str):
     user_ids = sorted(user_hist.keys())
-    item_ids = sorted(item_ids)
     keep_users = len(user_ids) if user_top_pct >= 100 else math.ceil(len(user_ids) * max(0.0, user_top_pct) / 100.0)
-    keep_items = len(item_ids) if item_top_pct >= 100 else math.ceil(len(item_ids) * max(0.0, item_top_pct) / 100.0)
     user_activity = {user_id: len(items) for user_id, items in user_hist.items()}
-    item_activity = Counter()
-    for items in user_hist.values():
-        item_activity.update(items)
-    return (
-        _select_ids(user_ids, keep_users, user_activity, strategy),
-        _select_ids(item_ids, keep_items, item_activity, strategy),
+    return _select_ids(user_ids, keep_users, user_activity, strategy)
+
+
+def _log_user_range(user_hist, kept_users, user_top_pct: float, strategy: str):
+    total = len(user_hist)
+    values = [len(user_hist.get(user_id, [])) for user_id in kept_users]
+    avg_activity = (sum(values) / len(values)) if values else 0.0
+    min_activity = min(values) if values else 0
+    max_activity = max(values) if values else 0
+    print(
+        "[Range Check] Users: total={}, keep_pct={}%, keep_count={}, strategy={}, activity(avg/min/max)={:.2f}/{}/{}".format(
+            total,
+            user_top_pct,
+            len(kept_users),
+            strategy,
+            avg_activity,
+            min_activity,
+            max_activity,
+        )
+    )
+
+
+def _build_recommended_item_ids(user_recommend_items: Dict[int, List[int]], kept_users: set, meta_items: Dict[int, Dict], recommended_item_topk: int) -> List[int]:
+    topk = min(10, max(1, int(recommended_item_topk)))
+    counter = Counter()
+    first_seen = {}
+    order = 0
+    for user_id in sorted(int(x) for x in kept_users):
+        for item_id in user_recommend_items.get(user_id, [])[:topk]:
+            if item_id not in meta_items:
+                continue
+            counter[item_id] += 1
+            if item_id not in first_seen:
+                first_seen[item_id] = order
+                order += 1
+    return sorted(counter.keys(), key=lambda item_id: (-counter[item_id], first_seen[item_id], item_id))
+
+
+def _log_recommended_item_range(kept_users: set, recommended_item_topk: int, recommended_item_ids: List[int]):
+    topk = min(10, max(1, int(recommended_item_topk)))
+    print(
+        "[Range Check] Recommended Items: users={}, topk_per_user={}, max_candidate_mentions={}, unique_items_after_merge={}".format(
+            len(kept_users),
+            topk,
+            len(kept_users) * topk,
+            len(recommended_item_ids),
+        )
     )
 
 
@@ -843,6 +945,25 @@ def _load_user_interest_map(path: str, max_chars: int) -> Dict[int, str]:
     ]
     if not value_cols and ("review_interest" not in df.columns and "history_interest" not in df.columns):
         return {}
+    is_points_file = ("interest" in df.columns) and ("user_interest" not in df.columns) and ("review_interest" not in df.columns) and ("history_interest" not in df.columns)
+    if is_points_file:
+        grouped: Dict[int, List[str]] = {}
+        for _, row in df.iterrows():
+            try:
+                user_id = int(row["user_id"])
+            except Exception:
+                continue
+            point = _format_user_profile_text(row.get("interest", ""), max_chars=0)
+            if not point:
+                continue
+            grouped.setdefault(user_id, [])
+            if point not in grouped[user_id]:
+                grouped[user_id].append(point)
+        out: Dict[int, str] = {}
+        for user_id, points in grouped.items():
+            merged_points = "\n".join(f"{idx}. {point}" for idx, point in enumerate(points, start=1))
+            out[user_id] = _clip_text(merged_points, max_chars) if max_chars and max_chars > 0 else merged_points
+        return out
     out = {}
     for _, row in df.iterrows():
         try:
@@ -889,7 +1010,7 @@ def _load_user_interest_source_maps(paths: List[str], max_chars: int) -> Dict[in
     merged: Dict[int, Dict[str, str]] = {}
     for path in paths:
         source = _interest_source_name(path)
-        single = _load_user_interest_map(path, max_chars)
+        single = _load_user_interest_map(path, 0)
         for user_id, text in single.items():
             if not text:
                 continue
@@ -1082,7 +1203,7 @@ def _load_single_item_feature_map(path: str, max_chars: int) -> Dict[int, str]:
         for col in value_cols:
             val = str(row.get(col, "")).strip()
             if val and val.lower() != "nan":
-                cleaned = _clean_item_feature_text(val, max_chars)
+                cleaned = _clean_item_feature_text(val, 0)
                 if cleaned:
                     out[item_id] = cleaned
                     break
@@ -1106,7 +1227,7 @@ def _load_item_feature_source_maps(paths: List[str], max_chars: int) -> Dict[int
         source = _feature_source_name(path)
         if source == "num_attribute":
             continue
-        single = _load_single_item_feature_map(path, max_chars)
+        single = _load_single_item_feature_map(path, 0)
         for item_id, text in single.items():
             if not text:
                 continue
@@ -1119,10 +1240,10 @@ def _merge_item_feature_maps(paths: List[str], max_chars: int) -> Dict[int, str]
     merged: Dict[int, List[str]] = {}
     for path in paths:
         source = _feature_source_name(path)
-        single = _load_single_item_feature_map(path, max_chars)
+        single = _load_single_item_feature_map(path, 0)
         for item_id, text in single.items():
             merged.setdefault(item_id, [])
-            merged[item_id].append(f"{source} feature: {format_item_feature_summary(text)}")
+            merged[item_id].append(f"{source} feature: {format_item_feature_summary(text, max_chars_per_source=0)}")
     out = {}
     for item_id, parts in merged.items():
         cleaned_parts = []
@@ -1136,7 +1257,7 @@ def _merge_item_feature_maps(paths: List[str], max_chars: int) -> Dict[int, str]
             seen.add(key)
             cleaned_parts.append(part)
         if cleaned_parts:
-            out[item_id] = _clip_text("\n".join(cleaned_parts), max_chars)
+            out[item_id] = "\n".join(cleaned_parts)
     return out
 
 
@@ -1184,22 +1305,36 @@ def build_datasets(args):
     user_recommend_items: Dict[int, List[int]] = {}
     with open(args.recommendation_file, "r", encoding="utf-8") as f:
         for line in f:
-            user_id_str, items_str = line.split("\t")
-            user_recommend_items[int(user_id_str)] = [int(x) for x in items_str.split(" ") if x]
+            parts = line.strip().split()
+            if len(parts) <= 1:
+                continue
+            user_id_str = parts[0]
+            user_recommend_items[int(user_id_str)] = [int(x) for x in parts[1:] if x]
+    print(f"[Recommendation] file={args.recommendation_file}")
 
-    kept_users, kept_items = _compute_top_ids(
+    kept_users = _compute_top_user_ids(
         user_hist,
-        meta_items.keys(),
         args.user_top_pct,
-        args.item_top_pct,
         args.subset_strategy,
     )
+    _log_user_range(user_hist, kept_users, args.user_top_pct, args.subset_strategy)
+    recommended_item_ids = _build_recommended_item_ids(
+        user_recommend_items,
+        kept_users,
+        meta_items,
+        args.recommended_item_topk,
+    )
+    _log_recommended_item_range(kept_users, args.recommended_item_topk, recommended_item_ids)
+    allowed_history_items = set(meta_items.keys())
+    recommended_item_id_set = set(recommended_item_ids)
 
-    user_interest_paths = list(args.user_interest_files or [])
+    user_interest_paths = [_prefer_points_interest_path(path) for path in list(args.user_interest_files or [])]
     if args.user_interest_file:
-        user_interest_paths.append(args.user_interest_file)
+        user_interest_paths.append(_prefer_points_interest_path(args.user_interest_file))
     if not user_interest_paths:
-        auto_path = _locate_combined_output(args.review_interest_prefix, args.user_interest_suffix, start_idx_plus_1=1)
+        auto_path = _locate_points_output(args.review_interest_prefix, args.user_interest_suffix, start_idx_plus_1=1)
+        if not auto_path:
+            auto_path = _locate_combined_output(args.review_interest_prefix, args.user_interest_suffix, start_idx_plus_1=1)
         if auto_path:
             user_interest_paths.append(auto_path)
     user_interest_paths = [path for path in user_interest_paths if path]
@@ -1220,10 +1355,10 @@ def build_datasets(args):
             if auto_path:
                 item_feature_paths.append(auto_path)
 
-    user_interest_map = _merge_user_interest_maps(user_interest_paths, args.max_user_interest_chars)
-    user_interest_source_map = _load_user_interest_source_maps(user_interest_paths, args.max_user_interest_chars)
-    item_feature_map = _merge_item_feature_maps(item_feature_paths, args.max_item_feature_chars)
-    item_feature_source_map = _load_item_feature_source_maps(item_feature_paths, args.max_item_feature_chars)
+    user_interest_map = _merge_user_interest_maps(user_interest_paths, 0)
+    user_interest_source_map = _load_user_interest_source_maps(user_interest_paths, 0)
+    item_feature_map = _merge_item_feature_maps(item_feature_paths, 0)
+    item_feature_source_map = _load_item_feature_source_maps(item_feature_paths, 0)
     print(f"[Loaded] user_interest_map={len(user_interest_map)} from {len(user_interest_paths)} file(s)")
     print(f"[Loaded] item_feature_map={len(item_feature_map)} from {len(item_feature_paths)} file(s)")
 
@@ -1245,8 +1380,8 @@ def build_datasets(args):
         items = user_hist.get(user_id, [])
         if not items:
             continue
-        rec_list = user_recommend_items.get(user_id, [])[:10]
-        candidates = [item_id for item_id in rec_list if item_id in kept_items and item_id in meta_items]
+        rec_list = user_recommend_items.get(user_id, [])[: max(1, min(10, int(args.recommended_item_topk)))]
+        candidates = [item_id for item_id in rec_list if item_id in recommended_item_id_set and item_id in meta_items]
         if not candidates:
             continue
         for item_id in candidates:
@@ -1254,7 +1389,7 @@ def build_datasets(args):
             if not item_title:
                 continue
             history_str = _build_history_titles(
-                user_hist, user_id, item_id, meta_items, kept_items, args.max_history_items
+                user_hist, user_id, item_id, meta_items, allowed_history_items, args.max_history_items
             )
             user_interest = user_interest_map.get(user_id, "")
             item_feature = item_feature_map.get(item_id, "")
@@ -1355,17 +1490,28 @@ def build_datasets(args):
         "item_feature": os.path.join(args.output_dir, f"explain_item_feature_{slug}.json"),
         "joint": os.path.join(args.output_dir, f"explain_user_interest_and_item_feature_{slug}.json"),
     }
+    prompt_paths = {
+        "user_interest": os.path.join(args.output_dir, f"explain_user_interest_{slug}_prompts.json"),
+        "item_feature": os.path.join(args.output_dir, f"explain_item_feature_{slug}_prompts.json"),
+        "joint": os.path.join(args.output_dir, f"explain_user_interest_and_item_feature_{slug}_prompts.json"),
+    }
     if "user_interest" in target_kinds:
         with open(paths["user_interest"], "w", encoding="utf-8") as f:
             json.dump(user_interest_examples, f, ensure_ascii=False, indent=2)
+        with open(prompt_paths["user_interest"], "w", encoding="utf-8") as f:
+            json.dump(_convert_jobs_to_prompt_dump(user_interest_jobs), f, ensure_ascii=False, indent=2)
         print(f"[Saved] user_interest={len(user_interest_examples)} -> {paths['user_interest']}")
     if "item_feature" in target_kinds:
         with open(paths["item_feature"], "w", encoding="utf-8") as f:
             json.dump(item_feature_examples, f, ensure_ascii=False, indent=2)
+        with open(prompt_paths["item_feature"], "w", encoding="utf-8") as f:
+            json.dump(_convert_jobs_to_prompt_dump(item_feature_jobs), f, ensure_ascii=False, indent=2)
         print(f"[Saved] item_feature={len(item_feature_examples)} -> {paths['item_feature']}")
     if "joint" in target_kinds:
         with open(paths["joint"], "w", encoding="utf-8") as f:
             json.dump(joint_examples, f, ensure_ascii=False, indent=2)
+        with open(prompt_paths["joint"], "w", encoding="utf-8") as f:
+            json.dump(_convert_jobs_to_prompt_dump(joint_jobs), f, ensure_ascii=False, indent=2)
         print(f"[Saved] joint={len(joint_examples)} -> {paths['joint']}")
 
 
@@ -1379,7 +1525,7 @@ if __name__ == "__main__":
         help="Choose which SFT data to generate: user_interest, item_feature, joint",
     )
     parser.add_argument("--user_top_pct", type=float, default=100.0)
-    parser.add_argument("--item_top_pct", type=float, default=100.0)
+    parser.add_argument("--recommended_item_topk", type=int, default=10)
     parser.add_argument("--subset_strategy", type=str, default="hybrid", choices=["range", "spread", "hybrid"])
     parser.add_argument("--review_file", type=str, default="data/review.csv")
     parser.add_argument("--meta_item_file", type=str, default="data/meta_item.csv")
@@ -1480,8 +1626,6 @@ if __name__ == "__main__":
         default="/home/jingxin-wang/paper/explain_agent/code/module6/LLaMA-Factory/data",
     )
     parser.add_argument("--max_history_items", type=int, default=16)
-    parser.add_argument("--max_user_interest_chars", type=int, default=1024)
-    parser.add_argument("--max_item_feature_chars", type=int, default=1024)
     args = parser.parse_args()
     _apply_dataset_paths(args)
     configure_local_vllm(

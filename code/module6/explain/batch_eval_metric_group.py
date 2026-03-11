@@ -49,6 +49,8 @@ def _save_base_for_model(eval_root: str, model_name: str, subset_tag: str) -> st
 def _metric_save_dir(save_base: str, metric_group: str) -> str:
     if metric_group in {"semantic_core", "bleurt", "gptscore"}:
         return os.path.join(save_base, "semantic" if metric_group != "gptscore" else "gptscore")
+    if metric_group == "other":
+        return os.path.join(save_base, "other")
     return os.path.join(save_base, metric_group)
 
 
@@ -88,6 +90,7 @@ def _evaluate_metric_group(args, models: List[str]) -> None:
         enable_bartscore=metric_args.enable_bartscore,
         enable_bertscore=metric_args.enable_bertscore,
         enable_bleurt=metric_args.enable_bleurt,
+        metric_group=metric_args.metric_group,
     )
 
     configure_local_vllm(
@@ -192,7 +195,7 @@ def main() -> None:
     parser.add_argument("--subset_tag", required=True, help="Example: 1+1 or 10+10")
     parser.add_argument("--reference_file", required=True)
     parser.add_argument("--reference_col", default="auto")
-    parser.add_argument("--metric_group", required=True, choices=["lexical", "llm", "semantic_core", "bleurt", "gptscore"])
+    parser.add_argument("--metric_group", required=True, choices=["lexical", "llm", "semantic_core", "bleurt", "gptscore", "other"])
     parser.add_argument("--models", default=",".join(DEFAULT_MODELS), help="Comma-separated model directory names.")
     parser.add_argument("--max_samples", type=int, default=0)
 

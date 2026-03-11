@@ -68,9 +68,9 @@ def _split_sentences(text: str):
     return out
 
 
-def _clip_sentence(text: str, max_chars: int = 160) -> str:
+def _clip_sentence(text: str, max_chars: int = 0) -> str:
     text = _normalize_text(text)
-    if len(text) <= max_chars:
+    if max_chars <= 0 or len(text) <= max_chars:
         return text
     clipped = text[:max_chars].rstrip()
     last_space = clipped.rfind(" ")
@@ -100,7 +100,7 @@ def _canonical_summary_key(raw_key: str) -> str:
     return mapping.get(key, "")
 
 
-def _clean_summary_value(text: str, max_chars: int = 160) -> str:
+def _clean_summary_value(text: str, max_chars: int = 0) -> str:
     text = _normalize_text(text)
     if not text:
         return ""
@@ -546,7 +546,7 @@ def build_image_relevance_prompt(item_title, review_text):
 def _clean_interest_line(text: str) -> str:
     candidate = _strip_reasoning_preface(text)
     candidate = _trim_incomplete_tail(candidate)
-    candidate = _clip_sentence(candidate, max_chars=180)
+    candidate = _clip_sentence(candidate, max_chars=0)
     if not _is_usable_summary_value(candidate, min_chars=8, min_words=2):
         return ""
     if candidate[-1] not in ".!?":
@@ -640,10 +640,10 @@ def postprocess_interest_pair(cot: str, answer: str, interest_type: str):
 
 
 def clean_interest_snippet(text: str) -> str:
-    cleaned = _clean_summary_value(text, max_chars=180)
+    cleaned = _clean_summary_value(text, max_chars=0)
     cleaned = _strip_reasoning_preface(cleaned)
     cleaned = _trim_incomplete_tail(cleaned)
-    cleaned = _clip_sentence(cleaned, max_chars=180)
+    cleaned = _clip_sentence(cleaned, max_chars=0)
     if not _is_usable_summary_value(cleaned, min_chars=8, min_words=2):
         return ""
     if cleaned[-1] not in ".!?":

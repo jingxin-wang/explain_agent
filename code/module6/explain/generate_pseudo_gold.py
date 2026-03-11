@@ -91,6 +91,10 @@ def _pick_latest_csv(pattern: str) -> str:
     return matches[-1]
 
 
+def _pick_latest_points_csv(pattern: str) -> str:
+    return _pick_latest_csv(pattern)
+
+
 def _auto_fill_user_interest_files(args) -> None:
     if args.user_interest_file or args.user_interest_files:
         return
@@ -99,6 +103,7 @@ def _auto_fill_user_interest_files(args) -> None:
         os.path.join(os.path.dirname(__file__), "..", "..", "module2", "output", args.dataset)
     )
     candidates = [
+        _pick_latest_points_csv(os.path.join(base_dir, "review_interest_*_points.csv")),
         _pick_latest_csv(os.path.join(base_dir, "review_interest_*.csv")),
     ]
     args.user_interest_files = [path for path in candidates if path]
@@ -247,9 +252,57 @@ def top_ids_by_pct(all_ids, pct, activity_map=None, strategy="hybrid"):
         )
         for cur_id in ranked_remaining[: keep_n - len(kept)]:
             kept.add(cur_id)
-    avg_activity = (sum(activity_map.get(cur_id, 0) for cur_id in kept) / len(kept)) if kept else 0.0
-    print(f"[Top Filter] total={n}, keep_pct={pct}%, keep_count={keep_n}, strategy={strategy}, avg_activity={avg_activity:.2f}")
     return kept
+
+
+def log_user_range(all_user_ids, kept_user_ids, user_top_pct, activity_map, strategy):
+    total = len(all_user_ids)
+    keep_count = len(kept_user_ids)
+    values = [int(activity_map.get(cur_id, 0)) for cur_id in kept_user_ids]
+    avg_activity = (sum(values) / len(values)) if values else 0.0
+    min_activity = min(values) if values else 0
+    max_activity = max(values) if values else 0
+    print(
+        "[Range Check] Users: total={}, keep_pct={}%, keep_count={}, strategy={}, activity(avg/min/max)={:.2f}/{}/{}".format(
+            total,
+            user_top_pct,
+            keep_count,
+            strategy,
+            avg_activity,
+            min_activity,
+            max_activity,
+        )
+    )
+
+
+def build_recommended_item_ids(user_recommend_items: Dict[int, List[int]], kept_user_ids: set, meta_items: Dict[int, Dict], recommended_item_topk: int) -> List[int]:
+    topk = min(10, max(1, int(recommended_item_topk)))
+    counter = Counter()
+    first_seen = {}
+    order = 0
+    for user_id in sorted(int(x) for x in kept_user_ids):
+        for item_id in user_recommend_items.get(user_id, [])[:topk]:
+            if item_id not in meta_items:
+                continue
+            counter[item_id] += 1
+            if item_id not in first_seen:
+                first_seen[item_id] = order
+                order += 1
+    return sorted(counter.keys(), key=lambda item_id: (-counter[item_id], first_seen[item_id], item_id))
+
+
+def log_recommended_item_range(user_recommend_items: Dict[int, List[int]], kept_user_ids: set, recommended_item_topk: int, recommended_item_ids: List[int]) -> None:
+    topk = min(10, max(1, int(recommended_item_topk)))
+    user_count = len(kept_user_ids)
+    max_candidate_mentions = user_count * topk
+    print(
+        "[Range Check] Recommended Items: users={}, topk_per_user={}, max_candidate_mentions={}, unique_items_after_merge={}".format(
+            user_count,
+            topk,
+            max_candidate_mentions,
+            len(recommended_item_ids),
+        )
+    )
 
 
 def _clip_text(text: str, max_chars: int) -> str:
@@ -259,11 +312,25 @@ def _clip_text(text: str, max_chars: int) -> str:
     return s
 
 
+def _prefer_points_interest_path(path: str) -> str:
+    p = str(path or "").strip()
+    if not p:
+        return p
+    if p.endswith("_points.csv"):
+        return p
+    if p.endswith(".csv"):
+        candidate = p[:-4] + "_points.csv"
+        if os.path.exists(candidate):
+            return candidate
+    return p
+
+
 def _clean_user_profile_text(text: str) -> str:
     text = str(text or "").replace("\\n", "\n").strip()
     if not text:
         return ""
     text = re.sub(r"(?im)^\s*(user_interest|review_interest|history_interest|answer|user_cot|cot|explain)\s*:\s*", "", text).strip()
+    text = re.sub(r"(?im)^\s*interest[_ -]*\d+\s*:\s*", "", text).strip()
     return re.sub(r"\s+", " ", text).strip()
 
 
@@ -271,7 +338,7 @@ def _format_user_profile_text(text: str, max_chars: int) -> str:
     cleaned = _clean_user_profile_text(text)
     if not cleaned:
         return ""
-    return _clip_text(cleaned, max_chars)
+    return cleaned
 
 
 def _load_user_interest_map(path: str, max_chars: int) -> Dict[int, str]:
@@ -291,6 +358,25 @@ def _load_user_interest_map(path: str, max_chars: int) -> Dict[int, str]:
     if not value_cols and ("review_interest" not in df.columns and "history_interest" not in df.columns):
         print(f"[WARN] user_interest_file has no usable text column, skip: {path}")
         return {}
+    is_points_file = any(col in df.columns for col in ["interest"]) and ("user_interest" not in df.columns) and ("review_interest" not in df.columns) and ("history_interest" not in df.columns)
+    if is_points_file:
+        grouped: Dict[int, List[str]] = {}
+        for _, row in df.iterrows():
+            try:
+                uid = int(row["user_id"])
+            except Exception:
+                continue
+            point = _format_user_profile_text(row.get("interest", ""), max_chars=0)
+            if not point:
+                continue
+            grouped.setdefault(uid, [])
+            if point not in grouped[uid]:
+                grouped[uid].append(point)
+        out = {}
+        for uid, points in grouped.items():
+            merged_points = "\n".join(f"{idx}. {point}" for idx, point in enumerate(points, start=1))
+            out[uid] = merged_points
+        return out
     out = {}
     for _, row in df.iterrows():
         try:
@@ -311,7 +397,7 @@ def _load_user_interest_map(path: str, max_chars: int) -> Dict[int, str]:
                     f"history_interest: {history_interest}" if history_interest else "",
                 ]
             ).strip()
-            out[uid] = _clip_text(merged, max_chars)
+            out[uid] = merged
             continue
         for col in value_cols:
             formatted = _format_user_profile_text(row.get(col, ""), max_chars)
@@ -339,8 +425,7 @@ def _load_user_interest_maps(paths: List[str], max_chars: int) -> Dict[int, str]
             ):
                 merged[uid] = text
                 continue
-            if len(text) > len(prev):
-                merged[uid] = text
+            merged[uid] = text
     return merged
 
 
@@ -367,7 +452,8 @@ def _load_item_feature_map(path: str, max_chars: int) -> Dict[int, str]:
             continue
         text = str(row.get(value_col, "")).strip()
         if text and text.lower() != "nan":
-            out[iid] = _clip_text(format_item_feature_summary(text), max_chars)
+            formatted = format_item_feature_summary(text, max_chars_per_source=0)
+            out[iid] = formatted
     return out
 
 
@@ -375,11 +461,23 @@ def _merge_item_feature_maps(paths: List[str], max_chars: int) -> Dict[int, str]
     merged = {}
     for path in paths:
         source = os.path.basename(path).split("_feature")[0]
-        single_map = _load_item_feature_map(path, max_chars)
+        single_map = _load_item_feature_map(path, 0)
         for item_id, text in single_map.items():
             merged.setdefault(item_id, [])
-            merged[item_id].append(f"{source} feature: {format_item_feature_summary(text)}")
-    return {item_id: _clip_text("\n".join(parts), max_chars) for item_id, parts in merged.items()}
+            merged[item_id].append(f"{source} feature: {format_item_feature_summary(text, max_chars_per_source=0)}")
+    out = {}
+    for item_id, parts in merged.items():
+        cleaned_parts = []
+        seen = set()
+        for part in parts:
+            key = re.sub(r"\s+", " ", str(part or "")).strip().lower()
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            cleaned_parts.append(part)
+        if cleaned_parts:
+            out[item_id] = "\n".join(cleaned_parts)
+    return out
 
 
 def _append_rows_to_csv(csv_path: str, rows: List[Dict], header_cols: List[str]):
@@ -390,17 +488,24 @@ def _append_rows_to_csv(csv_path: str, rows: List[Dict], header_cols: List[str])
     df.to_csv(csv_path, index=False, mode="a", header=need_header, encoding="utf-8")
 
 
+def _default_prompt_output_file(output_file: str) -> str:
+    root, ext = os.path.splitext(output_file)
+    ext = ext or ".csv"
+    return f"{root}_prompts{ext}"
+
+
 def _build_jobs(
     kept_users_sorted: List[int],
     user_hist: Dict[int, List[int]],
     user_recommend_items: Dict[int, List[int]],
     meta_items: Dict[int, Dict],
-    kept_item_ids: set,
     user_interest_map: Dict[int, str],
     item_feature_map: Dict[int, str],
     max_history_items: int,
     prompt_template: str,
+    recommended_item_topk: int,
 ) -> Iterable[Dict]:
+    topk = min(10, max(1, int(recommended_item_topk)))
     for user_id in kept_users_sorted:
         items = user_hist.get(user_id, [])
         if not items:
@@ -408,10 +513,10 @@ def _build_jobs(
         user_hist_no_last = items[:-1]
         last_item_id = items[-1] if items else None
         user_hist_no_last_titles = [
-            meta_items[x]["title"] for x in user_hist_no_last if (x in meta_items) and (x in kept_item_ids)
+            meta_items[x]["title"] for x in user_hist_no_last if x in meta_items
         ]
-        rec_list = user_recommend_items.get(user_id, [])[:10]
-        candidates = [it for it in rec_list if (it in kept_item_ids and it in meta_items)]
+        rec_list = user_recommend_items.get(user_id, [])[:topk]
+        candidates = [it for it in rec_list if it in meta_items]
         if not candidates:
             continue
         history_titles = user_hist_no_last_titles[-max_history_items:] if max_history_items > 0 else user_hist_no_last_titles
@@ -437,8 +542,9 @@ def _build_jobs(
             }
 
 
-def _run_jobs_vllm(jobs: List[Dict], args, out_file: str, cols: List[str]):
+def _run_jobs_vllm(jobs: List[Dict], args, out_file: str, cols: List[str], prompt_out_file: str, prompt_cols: List[str]):
     rows_buffer: List[Dict] = []
+    prompt_rows_buffer: List[Dict] = []
     pbar = tqdm(total=len(jobs), desc="Pseudo-Gold")
     try:
         for start in range(0, len(jobs), max(1, args.vllm_batch_size)):
@@ -460,9 +566,20 @@ def _run_jobs_vllm(jobs: List[Dict], args, out_file: str, cols: List[str]):
                         "item_title": job["item_title"],
                     }
                 )
+                prompt_rows_buffer.append(
+                    {
+                        "user_id": job["user_id"],
+                        "item_id": job["item_id"],
+                        "item_title": job["item_title"],
+                        "history": job["history"],
+                        "prompt": job["prompt"],
+                    }
+                )
             if len(rows_buffer) >= args.batch_size:
                 _append_rows_to_csv(out_file, rows_buffer, cols)
+                _append_rows_to_csv(prompt_out_file, prompt_rows_buffer, prompt_cols)
                 rows_buffer = []
+                prompt_rows_buffer = []
             pbar.update(len(batch_jobs))
             stats = get_local_vllm_last_stats()
             if stats:
@@ -476,6 +593,8 @@ def _run_jobs_vllm(jobs: List[Dict], args, out_file: str, cols: List[str]):
         pbar.close()
     if rows_buffer:
         _append_rows_to_csv(out_file, rows_buffer, cols)
+    if prompt_rows_buffer:
+        _append_rows_to_csv(prompt_out_file, prompt_rows_buffer, prompt_cols)
 
 
 def generate_pseudo_gold(args):
@@ -495,34 +614,45 @@ def generate_pseudo_gold(args):
     user_recommend_items: Dict[int, List[int]] = {}
     with open(args.recommendation_file, "r", encoding="utf-8") as f:
         for line in f:
-            user_id_str, items_str = line.split("\t")
-            user_recommend_items[int(user_id_str)] = [int(x) for x in items_str.split(" ") if x]
+            parts = line.strip().split()
+            if len(parts) <= 1:
+                continue
+            user_id_str = parts[0]
+            user_recommend_items[int(user_id_str)] = [int(x) for x in parts[1:] if x]
+    print(f"[Recommendation] file={args.recommendation_file}")
 
-    interest_paths = list(args.user_interest_files or [])
+    interest_paths = [_prefer_points_interest_path(path) for path in list(args.user_interest_files or [])]
     if args.user_interest_file:
-        interest_paths.append(args.user_interest_file)
+        interest_paths.append(_prefer_points_interest_path(args.user_interest_file))
     interest_paths = [path for path in interest_paths if path]
     feature_paths = list(args.item_feature_files or [])
     if args.item_feature_file:
         feature_paths.append(args.item_feature_file)
     feature_paths = [path for path in feature_paths if path]
 
-    user_interest_map = _load_user_interest_maps(interest_paths, args.max_user_interest_chars) if interest_paths else {}
-    item_feature_map = _merge_item_feature_maps(feature_paths, args.max_item_feature_chars) if feature_paths else {}
+    user_interest_map = _load_user_interest_maps(interest_paths, 0) if interest_paths else {}
+    item_feature_map = _merge_item_feature_maps(feature_paths, 0) if feature_paths else {}
     print(
-        f"[Extra Input] user_interest_users={len(user_interest_map)}, user_interest_files={len(interest_paths)}, "
-        f"item_feature_items={len(item_feature_map)}, item_feature_files={len(feature_paths)}"
+        f"[Extra Input] user_interest_files={len(interest_paths)}, user_interest_users={len(user_interest_map)}, "
+        f"item_feature_files={len(feature_paths)}, item_feature_items={len(item_feature_map)}"
     )
 
     user_activity = {user_id: len(items) for user_id, items in user_hist.items()}
-    item_activity = Counter()
-    for items in user_hist.values():
-        item_activity.update(items)
-    print("[Top Filter] users:", end=" ")
     kept_user_ids = top_ids_by_pct(all_user_ids, args.user_top_pct, activity_map=user_activity, strategy=args.subset_strategy)
-    print("[Top Filter] items:", end=" ")
-    kept_item_ids = top_ids_by_pct(all_item_ids, args.item_top_pct, activity_map=item_activity, strategy=args.subset_strategy)
+    log_user_range(all_user_ids, kept_user_ids, args.user_top_pct, user_activity, args.subset_strategy)
     kept_users_sorted = sorted(kept_user_ids)
+    recommended_item_ids = build_recommended_item_ids(
+        user_recommend_items,
+        kept_user_ids,
+        meta_items,
+        args.recommended_item_topk,
+    )
+    log_recommended_item_range(
+        user_recommend_items,
+        kept_user_ids,
+        args.recommended_item_topk,
+        recommended_item_ids,
+    )
 
     prompt_template = _get_prompt_template()
     jobs = list(
@@ -531,32 +661,38 @@ def generate_pseudo_gold(args):
             user_hist,
             user_recommend_items,
             meta_items,
-            kept_item_ids,
             user_interest_map,
             item_feature_map,
             args.max_history_items,
             prompt_template,
+            args.recommended_item_topk,
         )
     )
     print(f"[vLLM] model_path={args.vllm_model_path}, batch_size={args.vllm_batch_size}, requests={len(jobs)}")
 
     out_file = os.path.join(args.output_dir, args.output_file)
+    prompt_out_file = os.path.join(args.output_dir, args.prompt_output_file or _default_prompt_output_file(args.output_file))
     if os.path.exists(out_file):
         os.remove(out_file)
+    if os.path.exists(prompt_out_file):
+        os.remove(prompt_out_file)
     cols = ["user_id", "item_id", "item_title", "history", "pseudo_gold"]
-    _run_jobs_vllm(jobs, args, out_file, cols)
+    prompt_cols = ["user_id", "item_id", "item_title", "history", "prompt"]
+    _run_jobs_vllm(jobs, args, out_file, cols, prompt_out_file, prompt_cols)
     print(f"[Output File] {out_file}")
+    print(f"[Prompt File] {prompt_out_file}")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--dataset", type=str, default=DEFAULT_DATASET)
     parser.add_argument("--user_top_pct", type=float, default=100.0)
-    parser.add_argument("--item_top_pct", type=float, default=100.0)
+    parser.add_argument("--recommended_item_topk", type=int, default=10)
     parser.add_argument("--subset_strategy", type=str, default="hybrid", choices=["range", "spread", "hybrid"])
     parser.add_argument("--batch_size", type=int, default=200)
     parser.add_argument("--output_dir", type=str, default="outputs")
     parser.add_argument("--output_file", type=str, default="pseudo_gold_joint_gen1.csv")
+    parser.add_argument("--prompt_output_file", type=str, default="")
     parser.add_argument("--api_port", type=int, default=6013)
     parser.add_argument("--api_model_name", type=str, default="pseudo_gold_teacher")
     parser.add_argument("--text_infer_backend", type=str, default="vllm", choices=["api", "vllm"])
@@ -573,8 +709,6 @@ if __name__ == "__main__":
     parser.add_argument("--item_feature_file", type=str, default="")
     parser.add_argument("--item_feature_files", type=str, nargs="*", default=[])
     parser.add_argument("--max_history_items", type=int, default=16)
-    parser.add_argument("--max_user_interest_chars", type=int, default=1024)
-    parser.add_argument("--max_item_feature_chars", type=int, default=1024)
     parser.add_argument("--meta_item_file", type=str, default="data/meta_item.csv")
     parser.add_argument("--history_file", type=str, default="data/history.csv")
     parser.add_argument("--recommendation_file", type=str, default="data/amazon_industrial_and_scientific_top10.txt")

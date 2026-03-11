@@ -252,6 +252,7 @@ def _clean_user_profile_text(text: str) -> str:
         "",
         text,
     ).strip()
+    text = re.sub(r"(?im)^\s*interest[_ -]*\d+\s*:\s*", "", text).strip()
     return re.sub(r"\s+", " ", text).strip()
 
 
@@ -294,7 +295,7 @@ def _format_interest_entries(entries: List[str], max_chars: int) -> str:
         cleaned.append(norm)
     if not cleaned:
         return ""
-    text = "\n".join(f"interest_{idx}: {entry}" for idx, entry in enumerate(cleaned, start=1))
+    text = "\n".join(cleaned)
     return _clip_text(text, max_chars)
 
 
@@ -380,11 +381,32 @@ def _load_user_interest_maps(paths: List[str], max_chars: int) -> Dict[int, str]
             prev_entries = _extract_interest_entries(prev)
             cur_entries = _extract_interest_entries(text)
             if prev_entries or cur_entries:
-                merged[uid] = _format_interest_entries(prev_entries + cur_entries, max_chars) or prev or text
+                merged[uid] = text or prev
                 continue
-            if len(text) > len(prev):
-                merged[uid] = text
+            merged[uid] = text
     return merged
+
+
+def _load_recommendation_map(path: str) -> Dict[int, List[int]]:
+    out: Dict[int, List[int]] = {}
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            parts = str(line).strip().split()
+            if len(parts) <= 1:
+                continue
+            try:
+                user_id = int(parts[0])
+            except Exception:
+                continue
+            items: List[int] = []
+            for token in parts[1:]:
+                try:
+                    items.append(int(token))
+                except Exception:
+                    continue
+            if items:
+                out[user_id] = items
+    return out
 
 
 def _append_rows_to_csv(csv_path: str, rows: List[Dict], header_cols: List[str]):
@@ -400,10 +422,11 @@ def _build_jobs(
     user_hist: Dict[int, List[int]],
     user_recommend_items: Dict[int, List[int]],
     meta_items: Dict[int, Dict],
-    kept_item_ids: set,
     user_interest_map: Dict[int, str],
     max_history_items: int,
+    recommended_item_topk: int,
 ) -> Iterable[Dict]:
+    topk = max(1, min(10, int(recommended_item_topk)))
     for user_id in kept_users_sorted:
         items = user_hist.get(user_id, [])
         if not items:
@@ -415,11 +438,11 @@ def _build_jobs(
         user_hist_no_last_titles = [
             meta_items[x]["title"]
             for x in user_hist_no_last
-            if (x in meta_items) and (x in kept_item_ids)
+            if x in meta_items
         ]
 
-        rec_list = user_recommend_items.get(user_id, [])[:10]
-        candidates = [it for it in rec_list if (it in kept_item_ids and it in meta_items)]
+        rec_list = user_recommend_items.get(user_id, [])[:topk]
+        candidates = [it for it in rec_list if it in meta_items]
         if not candidates:
             continue
 
@@ -516,8 +539,6 @@ def get_explain(args):
 
     meta_item_df = pd.read_csv(meta_item_file)
     meta_items = meta_item_df.set_index("item_id")[["title"]].to_dict("index")
-    all_item_ids = set(meta_items.keys())
-
     user_hist: Dict[int, List[int]] = {}
     with open(history_file, "r", encoding="utf-8") as f:
         next(f)
@@ -527,12 +548,7 @@ def get_explain(args):
             user_hist[int(user_id_str)] = items
     all_user_ids = set(user_hist.keys())
 
-    user_recommend_items: Dict[int, List[int]] = {}
-    with open(recommendation_file, "r", encoding="utf-8") as f:
-        for line in f:
-            user_id_str, items_str = line.split("\t")
-            items = [int(x) for x in items_str.split(" ") if x]
-            user_recommend_items[int(user_id_str)] = items
+    user_recommend_items = _load_recommendation_map(recommendation_file)
 
     interest_paths = list(args.user_interest_files or [])
     if args.user_interest_file:
@@ -545,19 +561,16 @@ def get_explain(args):
     print(f"[Extra Input] user_interest_users={len(user_interest_map)}, user_interest_files={len(interest_paths)}")
 
     user_activity = {user_id: len(items) for user_id, items in user_hist.items()}
-    item_activity = Counter()
-    for items in user_hist.values():
-        item_activity.update(items)
     print("[Top Filter] users:", end=" ")
     kept_user_ids = top_ids_by_pct(all_user_ids, args.user_top_pct, activity_map=user_activity, strategy=args.subset_strategy)
-    print("[Top Filter] items:", end=" ")
-    kept_item_ids = top_ids_by_pct(all_item_ids, args.item_top_pct, activity_map=item_activity, strategy=args.subset_strategy)
+    print(f"[Top Filter] items: explanation pipeline keeps all recommended items; usable_item_count={len(meta_items)}")
     kept_users_sorted = sorted(kept_user_ids)
 
     request_count = 0
+    topk = max(1, min(10, int(args.recommended_item_topk)))
     for user_id in kept_users_sorted:
-        rec_list = user_recommend_items.get(user_id, [])[:10]
-        request_count += sum(1 for it in rec_list if (it in kept_item_ids and it in meta_items))
+        rec_list = user_recommend_items.get(user_id, [])[:topk]
+        request_count += sum(1 for it in rec_list if it in meta_items)
 
     cols = ["user_id", "item_id", "item_title", "history", "explain"]
     if is_local_vllm_enabled(args.text_infer_backend):
@@ -590,9 +603,9 @@ def get_explain(args):
                 user_hist,
                 user_recommend_items,
                 meta_items,
-                kept_item_ids,
                 user_interest_map,
                 args.max_history_items,
+                args.recommended_item_topk,
             )
         )
 
@@ -657,7 +670,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--dataset", type=str, default=DEFAULT_DATASET)
     parser.add_argument("--user_top_pct", type=float, default=100.0)
-    parser.add_argument("--item_top_pct", type=float, default=100.0)
+    parser.add_argument("--recommended_item_topk", type=int, default=10)
     parser.add_argument("--subset_strategy", type=str, default="hybrid", choices=["range", "spread", "hybrid"])
     parser.add_argument("--batch_size", type=int, default=200)
     parser.add_argument("--num_generations", type=int, default=1)
@@ -693,7 +706,8 @@ if __name__ == "__main__":
     parser.add_argument("--max_user_cot_chars", type=int, default=None, help=argparse.SUPPRESS)
     parser.add_argument("--meta_item_file", type=str, default="data/meta_item.csv")
     parser.add_argument("--history_file", type=str, default="data/history.csv")
-    parser.add_argument("--recommendation_file", type=str, default="data/amazon_industrial_and_scientific_top10.txt")
+    parser.add_argument("--recommendation_file", type=str, default="data/amazon_industrial_and_scientific_top10.txt",
+                        help="每行一个用户及其推荐物品列表，兼容 tab 或空格分隔")
     args = parser.parse_args()
     if (not args.user_interest_file) and args.user_cot_file:
         args.user_interest_file = args.user_cot_file
