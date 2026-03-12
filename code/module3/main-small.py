@@ -17,7 +17,6 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from attribute_feature import extract_attribute_feature
 from review_feature import extract_review_feature
 from image_feature import extract_image_feature
-from combine_item_feature import get_finetune_data
 
 DEFAULT_DATASET = "amazon_industrial_and_scientific"
 _ATTRIBUTE_STOPWORDS = {
@@ -28,7 +27,19 @@ _ATTRIBUTE_STOPWORDS = {
 }
 
 
-def _with_dataset_subdir(path: str, dataset: str) -> str:
+def _format_experiment_tag(user_top_pct, recommended_item_topk) -> str:
+    try:
+        pct_tag = str(user_top_pct).strip()
+    except Exception:
+        pct_tag = "100.0"
+    try:
+        topk_tag = str(int(recommended_item_topk))
+    except Exception:
+        topk_tag = "10"
+    return f"{pct_tag}+{topk_tag}"
+
+
+def _with_dataset_subdir(path: str, dataset: str, user_top_pct=None, recommended_item_topk=None) -> str:
     p = str(path or "").strip()
     if (not p) or os.path.isabs(p):
         return p
@@ -36,10 +47,32 @@ def _with_dataset_subdir(path: str, dataset: str) -> str:
     for root in ("data/", "output/"):
         if norm.startswith(root):
             tail = norm[len(root):]
-            if tail == dataset or tail.startswith(dataset + "/"):
+            if root == "data/":
+                if tail == dataset or tail.startswith(dataset + "/"):
+                    return p
+                candidate = f"{root}{dataset}/{tail}"
+                if os.path.exists(p) and (not os.path.exists(candidate)):
+                    return p
+                return candidate
+
+            exp_tag = _format_experiment_tag(user_top_pct, recommended_item_topk)
+            if (
+                tail == dataset
+                or tail.startswith(dataset + "/")
+                and (
+                    tail == f"{dataset}/{exp_tag}"
+                    or tail.startswith(f"{dataset}/{exp_tag}/")
+                )
+            ):
                 return p
-            candidate = f"{root}{dataset}/{tail}"
-            if (root == "data/") and os.path.exists(p) and (not os.path.exists(candidate)):
+            if tail == dataset or tail.startswith(dataset + "/"):
+                after_dataset = tail[len(dataset):].lstrip("/")
+                candidate = f"{root}{dataset}/{exp_tag}"
+                if after_dataset:
+                    candidate += f"/{after_dataset}"
+            else:
+                candidate = f"{root}{dataset}/{exp_tag}/{tail}"
+            if os.path.exists(p) and (not os.path.exists(candidate)):
                 return p
             return candidate
     return p
@@ -57,12 +90,20 @@ def _apply_dataset_paths(args):
         "review_base_mid_save_path_prefix",
         "review_vision_mid_save_path_prefix",
         "image_vision_mid_save_path_prefix",
-        "item_feature_finetune_data_save_path",
         "vision_image_cache_dir",
     ]
     for key in keys:
         if hasattr(args, key):
-            setattr(args, key, _with_dataset_subdir(getattr(args, key), args.dataset))
+            setattr(
+                args,
+                key,
+                _with_dataset_subdir(
+                    getattr(args, key),
+                    args.dataset,
+                    args.user_top_pct,
+                    args.recommended_item_topk,
+                ),
+            )
 
 
 def _resolve_recommendation_file(path: str, dataset: str) -> str:
@@ -313,41 +354,9 @@ def compute_top_user_ids(review_df, user_top_pct, strategy='hybrid'):
 
 def _build_attribute_refine_prompt(meta_item, raw_text_feature):
     title = str(meta_item.get('title', '') or '').strip()
-    raw_text_feature = str(raw_text_feature or '').strip()
-    return (
-        "You are rewriting structured product metadata into a natural item feature summary.\n"
-        "Task:\n"
-        "1. Keep only information grounded in the provided metadata.\n"
-        "2. Rewrite it into one concise, fluent English paragraph.\n"
-        "3. Remove template wording like 'this item' or 'it includes' when possible.\n"
-        "4. Do not invent details, ratings, opinions, or user preferences.\n"
-        "5. Focus on brand, notable features, and description details that help understand the item.\n"
-        "6. Output only the rewritten paragraph.\n\n"
-        f"Item title: {title}\n"
-        f"Metadata summary:\n{raw_text_feature if raw_text_feature else '(empty)'}"
-    )
-
-
-def _attribute_terms(text):
-    return [tok for tok in re.findall(r"[A-Za-z0-9]+", str(text or "").lower()) if tok and tok not in _ATTRIBUTE_STOPWORDS]
-
-
-def _attribute_should_fallback(meta_item, raw_text_feature, rewritten_text):
-    rewritten_terms = set(_attribute_terms(rewritten_text))
-    if not rewritten_terms:
-        return True
-
-    title = str(meta_item.get('title', '') or '').strip()
-    title_terms = set(_attribute_terms(title))
-    if title_terms and rewritten_terms.isdisjoint(title_terms):
-        return True
-
-    raw_terms = set(_attribute_terms(raw_text_feature))
-    if not raw_terms:
-        return False
-
-    overlap_ratio = len(rewritten_terms & raw_terms) / max(1, len(raw_terms))
-    return overlap_ratio < 0.12
+    raw_text_feature = str(raw_text_feature or '').strip() or '(empty)'
+    template = random.choice(en_prompt_template['attribute_refine'])
+    return template.format(title=title, raw_text_feature=raw_text_feature)
 
 
 def get_feature_directly(meta_items):
@@ -359,62 +368,94 @@ def get_feature_directly(meta_items):
     return num_features, text_features
 
 
-def rewrite_attribute_features(meta_items, text_features, args):
+def rewrite_attribute_features(meta_items, text_features, args, ordered_item_ids=None, save_path=None):
     if not text_features:
         return text_features
 
-    item_ids = []
-    prompts = []
     rewritten = {}
-    for item_id, raw_feature in sorted(text_features.items()):
-        raw_feature = str(raw_feature or '').strip()
-        if not raw_feature:
-            rewritten[item_id] = ''
-            continue
-        item_ids.append(item_id)
-        prompts.append(_build_attribute_refine_prompt(meta_items.get(item_id, {}), raw_feature))
+    if not ordered_item_ids:
+        ordered_item_ids = sorted(text_features.keys())
 
-    if not prompts:
-        return rewritten
+    step = max(1, int(args.save_step or len(ordered_item_ids) or 1))
+    path_prefix = _attribute_feature_path_prefix(save_path, args.feature_save_path_suffix) if save_path else None
+    llm = _get_offline_text_llm(args) if args.text_infer_backend == 'vllm' else None
 
-    if args.text_infer_backend == 'vllm':
-        llm = _get_offline_text_llm(args)
-        outputs = llm.generate_texts(
-            prompts,
-            max_new_tokens=args.vllm_feature_max_tokens,
-            batch_size=args.vllm_batch_size,
-            desc="[ATTRIBUTE][vLLM] rewrite",
-        )
-    else:
-        outputs = []
-        for prompt in tqdm(prompts, desc='[ATTRIBUTE][API] rewrite'):
-            outputs.append(call_base_llm(args.api_type, prompt))
+    for start in range(0, len(ordered_item_ids), step):
+        end = min(start + step, len(ordered_item_ids))
+        chunk_ids = ordered_item_ids[start:end]
+        prompts = []
+        prompt_item_ids = []
+        for item_id in chunk_ids:
+            raw_feature = str(text_features.get(item_id, '') or '').strip()
+            if not raw_feature:
+                rewritten[item_id] = ''
+                continue
+            prompt_item_ids.append(item_id)
+            prompts.append(_build_attribute_refine_prompt(meta_items.get(item_id, {}), raw_feature))
 
-    fallback_count = 0
-    for item_id, output in zip(item_ids, outputs):
-        text = str(output or '').strip()
-        raw_text = text_features[item_id]
-        if (not text) or _attribute_should_fallback(meta_items.get(item_id, {}), raw_text, text):
-            rewritten[item_id] = raw_text
-            fallback_count += 1
-        else:
-            rewritten[item_id] = text
-    if fallback_count:
-        print(f"[ATTRIBUTE] rewrite_fallback={fallback_count}/{len(item_ids)}")
+        if prompts:
+            if args.text_infer_backend == 'vllm':
+                outputs = llm.generate_texts(
+                    prompts,
+                    max_new_tokens=args.vllm_feature_max_tokens,
+                    batch_size=args.vllm_batch_size,
+                    desc=f"[ATTRIBUTE][vLLM] rewrite {start+1}-{end}",
+                )
+            else:
+                outputs = []
+                for prompt in tqdm(prompts, desc=f'[ATTRIBUTE][API] rewrite {start+1}-{end}'):
+                    outputs.append(call_base_llm(args.api_type, prompt))
+
+            for item_id, output in zip(prompt_item_ids, outputs):
+                rewritten[item_id] = str(output or '').strip()
+
+        if path_prefix:
+            chunk_df = pd.DataFrame(
+                [(item_id, str(rewritten.get(item_id, '') or '').replace('\n', r'\n')) for item_id in chunk_ids],
+                columns=['item_id', 'feature']
+            )
+            chunk_path = f'{path_prefix}_{start+1}_{end}.{args.feature_save_path_suffix}'
+            os.makedirs(os.path.dirname(chunk_path), exist_ok=True)
+            chunk_df.to_csv(chunk_path, index=False)
+            print(f'item text attribute feature have saved to {chunk_path}')
+
     return rewritten
 
-def save_attribute_feature(save_path, features, type):
+def _attribute_feature_path_prefix(save_path, suffix):
+    dot_suffix = f'.{suffix}'
+    if save_path.endswith(dot_suffix):
+        return save_path[:-len(dot_suffix)]
+    return save_path
+
+
+def save_attribute_feature(save_path, features, type, ordered_item_ids=None, save_step=None, save_path_suffix='csv'):
     assert type in ['num', 'text'], f"Item attribute feature type must be in ['num', 'text'], got '{type}'."
     try:
         os.makedirs(os.path.dirname(save_path), exist_ok=True)
         if type == 'num':
             sorted_features = dict(sorted(features.items()))
             df = pd.DataFrame.from_dict(sorted_features, orient='index').reset_index(names=['item_id'])
+            path_prefix = _attribute_feature_path_prefix(save_path, save_path_suffix)
+            end_idx = len(ordered_item_ids) if ordered_item_ids else len(df)
+            final_path = f'{path_prefix}_1_{end_idx}.{save_path_suffix}'
+            df.to_csv(final_path, index=False)
+            print(f'item {type} attribute feature have saved to {final_path}')
         else:  # text
-            df = pd.DataFrame(sorted(features.items()), columns=['item_id', 'feature'])
-            df['feature'] = df['feature'].str.replace('\n', r'\n')
-        df.to_csv(save_path, index=False)
-        print(f'item {type} attribute feature have saved to {save_path}')
+            if not ordered_item_ids:
+                ordered_item_ids = sorted(features.keys())
+            step = max(1, int(save_step or len(ordered_item_ids) or 1))
+            path_prefix = _attribute_feature_path_prefix(save_path, save_path_suffix)
+            total = len(ordered_item_ids)
+            for start in range(0, total, step):
+                end = min(start + step, total)
+                chunk_ids = ordered_item_ids[start:end]
+                df = pd.DataFrame(
+                    [(item_id, str(features.get(item_id, '') or '').replace('\n', r'\n')) for item_id in chunk_ids],
+                    columns=['item_id', 'feature']
+                )
+                chunk_path = f'{path_prefix}_{start+1}_{end}.{save_path_suffix}'
+                df.to_csv(chunk_path, index=False)
+                print(f'item {type} attribute feature have saved to {chunk_path}')
     except Exception as e:
         raise RuntimeError(f'there is a problem when write item {type} attribute feature: {e}') from e
 
@@ -561,6 +602,161 @@ def _json_loads(v, default):
         except Exception:
             return default
     return default
+
+
+def _clean_feature_snippet(text: str) -> str:
+    text = '' if text is None else str(text)
+    text = text.replace('\\n', '\n').replace('\r', '\n').strip()
+    if not text:
+        return ''
+    text = re.sub(r'\s+', ' ', text).strip()
+    lower = text.lower()
+    if lower in {'n/a', 'na', 'none', 'null'}:
+        return ''
+    if re.search(r'[\u4e00-\u9fff]', text):
+        return ''
+
+    # Drop obvious meta/output-format leakage.
+    meta_markers = (
+        'stable feature:',
+        'the item is ',
+        'the product is ',
+        'the review mentions',
+        'the review indicates',
+        'the movie is ',
+        'this movie',
+        'this film',
+        'this dvd',
+        'this vhs',
+    )
+    for marker in meta_markers:
+        if lower.startswith(marker):
+            return ''
+
+    # Filter generic evaluation-only text and review/purchase chatter.
+    weak_patterns = (
+        r'\bgood quality\b',
+        r'\bgreat quality\b',
+        r'\baverage quality\b',
+        r'\bworth buying\b',
+        r'\bworth watching\b',
+        r'\bgood product\b',
+        r'\bgreat product\b',
+        r'\bnice little movie\b',
+        r'\bmust-see film\b',
+        r'\bdecent replayability\b',
+        r'\bno issues with playback\b',
+        r'\bworks well\b',
+        r'\bfast shipping\b',
+        r'\bdelivery\b',
+        r'\bseller\b',
+    )
+    if any(re.search(pattern, lower) for pattern in weak_patterns):
+        return ''
+
+    words = text.split()
+    if len(words) < 2 or len(text) < 8:
+        return ''
+
+    # Drop ultra-generic tag-like fragments.
+    generic_fragments = {
+        'ending', 'episode', 'format', 'photography', 'functionality',
+        'writing quality', 'film quality', 'video quality',
+        'historical content', 'digital download', 'epic story',
+        'level of detail', '3d format', '3d images',
+    }
+    if lower in generic_fragments:
+        return ''
+
+    # Long outputs are typically review/story summaries rather than features.
+    if len(words) > 60:
+        return ''
+
+    # Prefer sentence-like snippets; remove leading bullets.
+    text = re.sub(r'^[\-\*\u2022#\s]+', '', text).strip(" \"'")
+    if not text:
+        return ''
+    return text
+
+
+def _clean_review_feature_summary(text: str) -> str:
+    text = '' if text is None else str(text)
+    text = text.replace('\\n', '\n').replace('\r', '\n').strip()
+    if not text:
+        return ''
+    text = re.sub(r'\s+', ' ', text).strip()
+    lower = text.lower()
+    if lower in {'n/a', 'na', 'none', 'null'}:
+        return ''
+    if re.search(r'[\u4e00-\u9fff]', text):
+        return ''
+
+    meta_markers = (
+        'summary:',
+        'review summary:',
+        'based on the review features',
+        'based on review features',
+        'the review features show',
+        'the extracted features indicate',
+    )
+    for marker in meta_markers:
+        if lower.startswith(marker):
+            text = text[len(marker):].lstrip(" :,-")
+            lower = text.lower()
+
+    weak_patterns = (
+        r'\bgood quality\b',
+        r'\bgreat quality\b',
+        r'\bexcellent movie\b',
+        r'\bworth buying\b',
+        r'\bworth watching\b',
+        r'\bmust-see\b',
+        r'\bworks well\b',
+        r'\bgripping\b',
+        r'\bengaging\b',
+        r'\bthought-provoking\b',
+        r'\bdo not disappoint\b',
+        r'\bgreat production values\b',
+        r'\bspectacular performance\b',
+        r'\bexcellent acting\b',
+        r'\bgood acting\b',
+        r'\bwell-written\b',
+        r'\bbeautiful cinematography\b',
+        r'\bhighly recommended\b',
+        r'\boscar-worthy\b',
+    )
+
+    sentences = [s.strip() for s in re.split(r'(?<=[.!?])\s+', text) if s.strip()]
+    if not sentences:
+        sentences = [text]
+
+    kept = []
+    seen = set()
+    for sentence in sentences:
+        sentence_lower = sentence.lower()
+        if any(re.search(pattern, sentence_lower) for pattern in weak_patterns):
+            continue
+        sentence_key = re.sub(r'\W+', ' ', sentence_lower).strip()
+        if not sentence_key or sentence_key in seen:
+            continue
+        seen.add(sentence_key)
+        kept.append(sentence)
+        if len(kept) >= 2:
+            break
+
+    if not kept:
+        return ''
+
+    text = ' '.join(kept).strip()
+    words = text.split()
+    if len(words) > 90:
+        text = ' '.join(words[:90]).rstrip(' ,;:')
+        if text and text[-1] not in '.!?':
+            text += '.'
+
+    if len(text.split()) < 5:
+        return ''
+    return text
 
 def _safe_item_image_urls(image_urls_raw):
     if (image_urls_raw is None) or (image_urls_raw == ''):
@@ -840,8 +1036,9 @@ def _build_review_base_rows_vllm(items_slice, review_df, args):
     )
 
     for row, output in zip(feature_meta, feature_outputs):
-        if isinstance(output, str) and output.strip():
-            row['base_features'].append(output.strip())
+        cleaned = _clean_feature_snippet(output)
+        if cleaned:
+            row['base_features'].append(cleaned)
 
     return [
         {
@@ -864,7 +1061,11 @@ def _build_review_finalize_results_vllm(records, args):
         item_id = int(row['item_id'])
         base_features = _json_loads(row['base_features'], [])
         vision_features = _json_loads(row['vision_features'], [])
-        all_features = [x for x in (base_features + vision_features) if isinstance(x, str) and x.strip()]
+        all_features = []
+        for x in (base_features + vision_features):
+            cleaned = _clean_feature_snippet(x)
+            if cleaned:
+                all_features.append(cleaned)
         if not all_features:
             empty_item_ids.append(item_id)
             continue
@@ -880,7 +1081,8 @@ def _build_review_finalize_results_vllm(records, args):
         desc="[REVIEW-FINAL][vLLM] review_summary",
     )
 
-    results = list(zip(item_ids, outputs))
+    cleaned_outputs = [(_clean_review_feature_summary(output) or None) for output in outputs]
+    results = list(zip(item_ids, cleaned_outputs))
     results.extend((item_id, None) for item_id in empty_item_ids)
     return results
 
@@ -966,8 +1168,9 @@ def _build_review_vision_rows_vllm(records, args, local_image_map):
     )
 
     for meta, output in zip(feature_meta, feature_outputs):
-        if isinstance(output, str) and output.strip():
-            meta['row']['vision_features'].append(output.strip())
+        cleaned = _clean_feature_snippet(output)
+        if cleaned:
+            meta['row']['vision_features'].append(cleaned)
 
     return [
         {
@@ -1074,7 +1277,9 @@ def get_and_save_review_base_stage(top_items, review_df, args):
                         prompt = random.choice(en_prompt_template['single_review_no_image']).format(
                             item_title=item_title, single_item_review=review_text
                         )
-                        base_features.append(call_base_llm(args.api_type, prompt))
+                        cleaned = _clean_feature_snippet(call_base_llm(args.api_type, prompt))
+                        if cleaned:
+                            base_features.append(cleaned)
 
                 return {
                     'item_id': item_id,
@@ -1146,9 +1351,11 @@ def get_and_save_review_vision_stage(args):
                     prompt = random.choice(en_prompt_template['single_review_with_image']).format(
                         item_title=item_title, single_item_review=review_text
                     )
-                    feature = call_vision_llm(args.api_type, prompt, image_urls[:args.review_image_max_num])
-                    if feature:
-                        vision_features.append(feature)
+                    cleaned = _clean_feature_snippet(
+                        call_vision_llm(args.api_type, prompt, image_urls[:args.review_image_max_num])
+                    )
+                    if cleaned:
+                        vision_features.append(cleaned)
 
                 return {
                     'item_id': item_id,
@@ -1200,11 +1407,16 @@ def get_and_save_review_finalize_stage(args):
                 item_id = int(row['item_id'])
                 base_features = _json_loads(row['base_features'], [])
                 vision_features = _json_loads(row['vision_features'], [])
-                all_features = [x for x in (base_features + vision_features) if isinstance(x, str) and x.strip()]
+                all_features = []
+                for x in (base_features + vision_features):
+                    cleaned = _clean_feature_snippet(x)
+                    if cleaned:
+                        all_features.append(cleaned)
                 if all_features:
                     review_feature_str = ''.join([f'{idx+1}. {f}\n' for idx, f in enumerate(all_features)])
                     summary_prompt = random.choice(en_prompt_template['review_summary']).format(review_features=review_feature_str)
-                    return item_id, call_base_llm(args.api_type, summary_prompt)
+                    summary = call_base_llm(args.api_type, summary_prompt)
+                    return item_id, (_clean_review_feature_summary(summary) or None)
                 return item_id, None
 
             results = _run_in_workers(
@@ -1470,7 +1682,8 @@ def combine_feature_file(args, type):
     print(f"[COMBINE] cleaned {type}: kept_rows={len(df_all)}/{before_len}")
 
     # 归档原分片
-    tmp_path = f'output/{args.dataset}/tmp/'
+    tmp_path = _with_dataset_subdir('output/tmp', args.dataset, args.user_top_pct, args.recommended_item_topk)
+    tmp_path = os.path.join(tmp_path, '')
     os.makedirs(tmp_path, exist_ok=True)
     for _, _, file_path in chain:
         dest_path = f'{tmp_path}{os.path.basename(file_path)}'
@@ -1506,10 +1719,17 @@ def combine_feature_file(args, type):
 def combine_attribute_feature_file(args, type, expected_total=None):
     assert type in ['text', 'num'], f"Combined attribute feature type must be in ['text', 'num'], got '{type}'."
     src_path = args.text_attribute_feature_save_path if type == 'text' else args.num_attribute_feature_save_path
-    if not os.path.exists(src_path):
+    src_files = []
+    if os.path.exists(src_path):
+        src_files = [src_path]
+    else:
+        src_prefix = _attribute_feature_path_prefix(src_path, args.feature_save_path_suffix)
+        chunks = _discover_chunks(src_prefix, args.feature_save_path_suffix)
+        src_files = [fp for _, _, fp in chunks]
+    if not src_files:
         raise FileNotFoundError(f"attribute feature source not found: {src_path}")
 
-    df = pd.read_csv(src_path)
+    df = pd.concat([pd.read_csv(fp) for fp in src_files], ignore_index=True)
     if 'item_id' not in df.columns:
         raise ValueError(f"attribute feature file missing item_id column: {src_path}")
 
@@ -1533,189 +1753,33 @@ def combine_attribute_feature_file(args, type, expected_total=None):
         df['item_id'] = pd.to_numeric(df['item_id'], errors='coerce')
         df = df[df['item_id'].notna()]
         df['item_id'] = df['item_id'].astype(int)
-        value_cols = [c for c in df.columns if c != 'item_id']
-        if value_cols:
-            keep_mask = pd.Series(False, index=df.index)
-            for col in value_cols:
-                col_values = df[col].fillna('').astype(str).str.strip().str.lower()
-                keep_mask = keep_mask | (~col_values.isin({'', 'nan', 'none', 'null'}))
-            df = df[keep_mask]
+        if 'price' in df.columns:
+            price_values = df['price'].fillna('').astype(str).str.strip().str.lower()
+            df = df[~price_values.isin({'', 'nan', 'none', 'null'})]
+        else:
+            value_cols = [c for c in df.columns if c != 'item_id']
+            if value_cols:
+                keep_mask = pd.Series(False, index=df.index)
+                for col in value_cols:
+                    col_values = df[col].fillna('').astype(str).str.strip().str.lower()
+                    keep_mask = keep_mask | (~col_values.isin({'', 'nan', 'none', 'null'}))
+                df = df[keep_mask]
         df = df.drop_duplicates(subset=['item_id'], keep='first').sort_values(by='item_id').reset_index(drop=True)
         end_idx = max(0, int(expected_total)) if expected_total is not None else len(df)
         save_path = os.path.join(
             os.path.dirname(os.path.dirname(src_path)) if os.path.basename(os.path.dirname(src_path)) == 'tmp' else os.path.dirname(src_path),
             f'num_attribute_feature_1_{end_idx}.{args.feature_save_path_suffix}'
         )
-        df.to_csv(save_path, index=False)
 
-    tmp_path = f'output/{args.dataset}/tmp/'
+    tmp_path = _with_dataset_subdir('output/tmp', args.dataset, args.user_top_pct, args.recommended_item_topk)
+    tmp_path = os.path.join(tmp_path, '')
     os.makedirs(tmp_path, exist_ok=True)
-    dest_path = os.path.join(tmp_path, os.path.basename(src_path))
-    if os.path.abspath(src_path) != os.path.abspath(dest_path):
-        shutil.move(src_path, dest_path)
+    for file_path in src_files:
+        dest_path = os.path.join(tmp_path, os.path.basename(file_path))
+        if os.path.abspath(file_path) != os.path.abspath(dest_path):
+            shutil.move(file_path, dest_path)
+    df.to_csv(save_path, index=False)
     print(f"The {type} attribute feature has been saved to {save_path}, and the source file is archived to {tmp_path}")
-
-# ===================== 微调数据生成 =====================
-
-def _locate_combined_path_or_raise(prefix, suffix, start_idx):
-    """
-    基于连续链条推算应当生成的合并目标路径 prefix_{start}_{max_end}.suffix，
-    若实际不存在则报错提示先执行 combine。
-    """
-    start_idx_plus_1 = start_idx + 1
-    all_chunks = _discover_chunks(prefix, suffix)
-    by_start = {s: (e, fp) for s, e, fp in all_chunks}
-    chain = []
-    cur_start = start_idx_plus_1
-    while cur_start in by_start:
-        e, fp = by_start[cur_start]
-        chain.append((cur_start, e, fp))
-        cur_start = e + 1
-    if not chain:
-        raise FileNotFoundError(
-            f"未找到以 start={start_idx_plus_1} 开头的分片，请先执行 --combine。"
-        )
-    max_end = chain[-1][1]
-    candidate = f'{prefix}_{start_idx_plus_1}_{max_end}.{suffix}'
-    if not os.path.exists(candidate):
-        raise FileNotFoundError(
-            f"合并结果不存在：{candidate}。请先执行 --combine 生成。"
-        )
-    return candidate
-
-def generate_finetune_data(meta_items, args):
-    types = ['text_attribute', 'review', 'image']
-    type_configs = {
-        'text_attribute': {
-            'feature_path': args.text_attribute_feature_save_path,
-            'attribute_start_idx': args.finetune_attribute_start_idx,  # 1-based 起点
-            'attribute_num': args.finetune_attribute_num
-        },
-        'review': {
-            'feature_path_prefix': args.review_feature_save_path_prefix,
-            'start_idx': args.item_review_start_idx,
-        },
-        'image': {
-            'feature_path_prefix': args.image_feature_save_path_prefix,
-            'start_idx': args.item_image_start_idx,
-        }
-    }
-    path_suffix = args.feature_save_path_suffix
-
-    finetune_jsons = []
-    for t in types:
-        cfg = type_configs[t]
-        if t == 'text_attribute':
-            feature_path = cfg['feature_path']
-        else:
-            # 自动定位该类型的合并成果
-            feature_path = _locate_combined_path_or_raise(
-                cfg['feature_path_prefix'], path_suffix, cfg['start_idx']
-            )
-
-        assert os.path.exists(feature_path), f"{feature_path} doesn't exist"
-        try:
-            if t == 'text_attribute':
-                attr_start_1, attr_num = resolve_attribute_slice(
-                    feature_path=feature_path,
-                    item_top_pct=args.item_top_pct,
-                    start_idx_1=args.finetune_attribute_start_idx,
-                    num=args.finetune_attribute_num
-                )
-                # 1-based 的起点与数量，交给 get_finetune_data 内部理解或你自行维持
-                single = get_finetune_data(
-                    feature_path, meta_items, type=t,
-                    attribute_start_idx=attr_start_1,
-                    attribute_num=attr_num
-                )
-            else:
-                single = get_finetune_data(feature_path, meta_items, type=t)
-            finetune_jsons.extend(single)
-        except Exception as e:
-            raise Exception(f'there is a problem when write finetune data: {e}') from e
-
-    random.shuffle(finetune_jsons)
-    save_path = args.item_feature_finetune_data_save_path
-    with open(save_path, 'w') as f:
-        json.dump(finetune_jsons, f, indent=4)
-    print(f'{len(finetune_jsons)} records have saved to {save_path}')
-
-    # 生成适配的 text_attribute 和 num_attribute 文件（1-based 文件名）
-    save_adapted_attribute(args, type='text')
-    save_adapted_attribute(args, type='num')
-
-def save_adapted_attribute(args, type):
-    """
-    以 1-based 区间命名与切片：
-    - --finetune_attribute_start_idx 为起始“序号”（从 1 开始）
-    - --finetune_attribute_num 为“数量”
-    输出文件名形如 *_<start_1>_<end_1>.csv，例如 1 与 54 -> *_1_54.csv
-    """
-    assert type in ['text', 'num'], f"adaptable item attribute feature must be in ['text', 'num'], got '{type}'."
-    path = args.text_attribute_feature_save_path if type == 'text' else args.num_attribute_feature_save_path
-    if not os.path.exists(path):
-        print(f"[WARN] {type} attribute source file not found: {path}, skip adapted output.")
-        return
-
-    start_1, num = resolve_attribute_slice(
-        feature_path=path,
-        item_top_pct=args.item_top_pct,
-        start_idx_1=args.finetune_attribute_start_idx,
-        num=args.finetune_attribute_num
-    )
-
-    df = pd.read_csv(path)
-    total = len(df)
-    if total == 0:
-        print(f"[WARN] adapted {type} attribute: empty source file, skip.")
-        return
-
-    # 1-based -> 0-based 切片
-    start_0 = max(0, start_1 - 1)
-    # 有效数量（防止越界）
-    effective_num = max(0, min(num, total - start_0))
-    if effective_num == 0:
-        print(f"[WARN] adapted {type} attribute: start_1={start_1} beyond total={total}, skip.")
-        return
-    end_0_excl = start_0 + effective_num
-    end_1 = start_1 + effective_num - 1  # 用于文件名，1-based（闭区间）
-
-    df_slice = df.iloc[start_0:end_0_excl]
-
-    path_dir = os.path.dirname(path)
-    file_name = os.path.basename(path)
-    prefix, ext = os.path.splitext(file_name)
-    if os.path.basename(path_dir) == 'tmp':
-        adapted_dir = os.path.dirname(path_dir)
-    else:
-        adapted_dir = path_dir
-    adapted_save_path = os.path.join(adapted_dir, f'{prefix}_{start_1}_{end_1}{ext}')
-    df_slice.to_csv(adapted_save_path, index=False)
-    print(f"adapted {type} attribute have saved to {adapted_save_path}, the length of it is {len(df_slice)}")
-
-def resolve_attribute_slice(feature_path, item_top_pct, start_idx_1=None, num=None):
-    """
-    解析 attribute 的 1-based 起点与数量：
-    - start_idx_1: 未指定时默认 1
-    - num: 未指定或<=0 时，按 item_top_pct 自动计算数量（向上取整）
-    """
-    df = pd.read_csv(feature_path)
-    total = len(df)
-    if total == 0:
-        return 1, 0
-
-    start_1 = 1 if start_idx_1 is None else max(1, int(start_idx_1))
-    start_0 = start_1 - 1
-    if start_0 >= total:
-        return start_1, 0
-
-    remain = total - start_0
-    if (num is None) or (int(num) <= 0):
-        auto_num = total if item_top_pct >= 100 else math.ceil(total * max(0.0, item_top_pct) / 100.0)
-        use_num = max(0, min(auto_num, remain))
-    else:
-        use_num = max(0, min(int(num), remain))
-    return start_1, use_num
 
 # ===================== 入口 =====================
 
@@ -1786,8 +1850,8 @@ if __name__ == '__main__':
                         help='物品评论固定采样策略：spread=稳定均匀抽样；head=保留最早若干条；tail=保留最近若干条')
 
     # 特征数据保存
-    parser.add_argument('--text_attribute_feature_save_path', type=str, default='output/tmp/text_attribute_feature.csv')
-    parser.add_argument('--num_attribute_feature_save_path', type=str, default='output/tmp/num_attribute_feature.csv')
+    parser.add_argument('--text_attribute_feature_save_path', type=str, default='output/text_attribute_feature.csv')
+    parser.add_argument('--num_attribute_feature_save_path', type=str, default='output/num_attribute_feature.csv')
     parser.add_argument('--review_feature_save_path_prefix', type=str, default='output/review_feature')  # 分片前缀
     parser.add_argument('--image_feature_save_path_prefix', type=str, default='output/image_feature')    # 分片前缀
     # 串行流水中间结果前缀
@@ -1802,14 +1866,6 @@ if __name__ == '__main__':
     # 特征数据汇总
     parser.add_argument('--combine', action='store_true', default=False)
     parser.add_argument('--combine_types', nargs='*', default=['review', 'image'], choices=['review', 'image', 'attribute'])
-
-    # 微调数据生成
-    parser.add_argument('--generate_finetune_data', action='store_true', default=False)
-    parser.add_argument('--finetune_attribute_start_idx', type=int, default=None,
-                        help='1-based 起点；默认自动用 1')
-    parser.add_argument('--finetune_attribute_num', type=int, default=None,
-                        help='attribute 数量；默认按 item_top_pct 自动计算')
-    parser.add_argument('--item_feature_finetune_data_save_path', type=str, default='output/item_feature.json')
 
     args = parser.parse_args()
     _apply_dataset_paths(args)
@@ -1869,11 +1925,23 @@ if __name__ == '__main__':
         feature_types = args.feature_types
         if 'attribute' in feature_types:
             selected_meta_items = {item_id: meta_item for item_id, meta_item in top_items}
+            selected_item_ids = [item_id for item_id, _ in top_items]
             print(f"[ATTRIBUTE] selected_items={len(selected_meta_items)}")
             num_features, text_features = get_feature_directly(selected_meta_items)
-            text_features = rewrite_attribute_features(selected_meta_items, text_features, args)
-            save_attribute_feature(args.num_attribute_feature_save_path, num_features, type='num')
-            save_attribute_feature(args.text_attribute_feature_save_path, text_features, type='text')
+            text_features = rewrite_attribute_features(
+                selected_meta_items,
+                text_features,
+                args,
+                ordered_item_ids=selected_item_ids,
+                save_path=args.text_attribute_feature_save_path,
+            )
+            save_attribute_feature(
+                args.num_attribute_feature_save_path,
+                num_features,
+                type='num',
+                ordered_item_ids=selected_item_ids,
+                save_path_suffix=args.feature_save_path_suffix,
+            )
 
         if 'review' in feature_types:
             get_and_save_feature_with_llm(top_review_items, args, type='review', review_df=review_df)
@@ -1905,8 +1973,5 @@ if __name__ == '__main__':
             if 'image' in combine_types:
                 combine_feature_file(args, type='image')
 
-        # 生成微调数据
-        if args.generate_finetune_data:
-            generate_finetune_data(meta_items, args)
     finally:
         _close_offline_llms()

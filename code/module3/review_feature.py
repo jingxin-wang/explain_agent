@@ -1,7 +1,7 @@
 import pandas as pd
 import random
 import ast
-from item_feature_prompt_template import cn_prompt_template, en_prompt_template
+from item_feature_prompt_template import en_prompt_template
 from api_module3 import call_base_llm, call_vision_llm
 
 min_text_num = 0  # 评论文本最小长度

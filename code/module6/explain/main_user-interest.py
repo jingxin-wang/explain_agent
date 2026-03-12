@@ -19,6 +19,7 @@ from call_llm_local import (
     is_local_vllm_enabled,
     warmup_local_vllm,
 )
+from prompt_templates import render_explain_prompt
 from summary_utils import format_user_preference_summary, polish_explanation_for_lexical
 
 DEFAULT_DATASET = "amazon_industrial_and_scientific"
@@ -133,32 +134,6 @@ def _apply_dataset_paths(args):
             _resolve_external_output_path(path, args.dataset)
             for path in args.user_interest_files
         ]
-
-en_template = {
-    "explain": """You are writing a recommendation explanation.
-Use only the evidence below. Do not invent details.
-Ignore empty, missing, or uninformative fields.
-
-Write a detailed English explanation of why this item matches the user.
-Refer to the user directly as "the user".
-User preference evidence is the most important evidence in this explanation.
-The explanation must explicitly connect the recommendation to the provided user preference evidence whenever that evidence is informative.
-Do not rely mainly on generic history patterns when clear user preference evidence is available.
-If the user-side evidence is weak or mismatched, keep the explanation conservative instead of forcing a connection.
-Integrate the matching analysis naturally into the explanation.
-You may use more than one paragraph when it makes the explanation clearer.
-Use concrete wording, reuse supported evidence terms, and avoid boilerplate, unsupported analogies, unsupported traits, and repetition.
-
-Recommended item: "{item_title}"
-User history:
-{history}
-User preference evidence:
-{user_interest}
-
-Return only:
-answer: <explanation>"""
-}
-
 
 def extract_answer(text: str) -> str:
     if text is None:
@@ -451,7 +426,13 @@ def _build_jobs(
         user_interest = user_interest_map.get(user_id, "N/A")
         for item_id in candidates:
             item_title = meta_items[item_id]["title"]
-            prompt = en_template["explain"].format(item_title=item_title, history=history_str, user_interest=user_interest)
+            prompt = render_explain_prompt(
+                "user-interest",
+                args.prompt_type,
+                item_title=item_title,
+                history=history_str,
+                user_interest=user_interest,
+            )
             yield {
                 "user_id": user_id,
                 "item_id": item_id,
@@ -687,6 +668,7 @@ if __name__ == "__main__":
     parser.add_argument("--vllm_max_new_tokens", type=int, default=128)
     parser.add_argument("--vllm_batch_size", type=int, default=64)
     parser.add_argument("--num_workers", type=int, default=32)
+    parser.add_argument("--prompt_type", type=str, default="specialized", choices=["specialized", "controlled"])
     parser.add_argument(
         "--user_interest_file",
         type=str,

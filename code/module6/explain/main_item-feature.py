@@ -19,6 +19,7 @@ from call_llm_local import (
     is_local_vllm_enabled,
     warmup_local_vllm,
 )
+from prompt_templates import render_explain_prompt
 from summary_utils import format_item_feature_summary, polish_explanation_for_lexical
 
 DEFAULT_DATASET = "amazon_industrial_and_scientific"
@@ -122,30 +123,6 @@ def _apply_dataset_paths(args):
             _resolve_external_output_path(path, args.dataset)
             for path in args.item_feature_files
         ]
-
-en_template = {
-    "explain": """You are writing a recommendation explanation.
-Use only the evidence below. Do not invent details.
-Ignore empty, missing, or uninformative fields.
-
-Write a detailed English explanation of why this item matches the user.
-Refer to the user directly as "the user".
-Use the item-side evidence as the primary anchor.
-When the item feature evidence contains different kinds of item traits, you may describe them in separate paragraphs or sections.
-Integrate the matching analysis naturally into the explanation.
-You may use more than one paragraph when it makes the explanation clearer.
-Use concrete wording, reuse supported evidence terms, and avoid boilerplate, unsupported analogies, unsupported traits, and repetition.
-
-Recommended item: "{item_title}"
-User history:
-{history}
-Item feature evidence:
-{item_feature}
-
-Return only:
-answer: <explanation>"""
-}
-
 
 def extract_answer(text: str) -> str:
     if text is None:
@@ -382,7 +359,13 @@ def _build_jobs(
         for item_id in candidates:
             item_title = meta_items[item_id]["title"]
             item_feature = item_feature_map.get(item_id, "N/A")
-            prompt = en_template["explain"].format(item_title=item_title, history=history_str, item_feature=item_feature)
+            prompt = render_explain_prompt(
+                "item-feature",
+                args.prompt_type,
+                item_title=item_title,
+                history=history_str,
+                item_feature=item_feature,
+            )
             yield {
                 "user_id": user_id,
                 "item_id": item_id,
@@ -619,6 +602,7 @@ if __name__ == "__main__":
     parser.add_argument("--vllm_max_new_tokens", type=int, default=128)
     parser.add_argument("--vllm_batch_size", type=int, default=64)
     parser.add_argument("--num_workers", type=int, default=32)
+    parser.add_argument("--prompt_type", type=str, default="specialized", choices=["specialized", "controlled"])
     parser.add_argument("--item_feature_file", type=str, default="")
     parser.add_argument("--item_feature_files", type=str, nargs="*", default=[])
     parser.add_argument("--max_history_items", type=int, default=16)

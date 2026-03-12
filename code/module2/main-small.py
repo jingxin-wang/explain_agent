@@ -2,10 +2,6 @@ import argparse
 import pandas as pd
 from tqdm import tqdm
 from user_interest import (
-    judge_review_with_base_llm,
-    str2bool_good_review,
-    build_good_review_prompt,
-    build_review_interest_prompt,
     build_review_interest_from_signals_prompt,
     build_single_review_interest_prompt,
     build_single_review_interest_with_image_prompt,
@@ -16,7 +12,6 @@ from api_module2 import (
     configure_local_vllm,
     close_local_vllm,
     call_base_llm,
-    call_base_llm_batch,
     call_vision_llm,
     is_local_vllm_enabled,
     warmup_local_vllm,
@@ -30,15 +25,20 @@ import glob
 import re
 import ast
 import hashlib
-from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from user_interest_prompt_template import en_prompt_template
 from vllm_offline import OfflineTextLLM, OfflineVisionLLM, VLLMConfig
 
 DEFAULT_DATASET = "amazon_industrial_and_scientific"
 
 
-def _with_dataset_subdir(path: str, dataset: str) -> str:
+def _format_user_top_pct_tag(user_top_pct) -> str:
+    try:
+        return str(user_top_pct).strip()
+    except Exception:
+        return "100.0"
+
+
+def _with_dataset_subdir(path: str, dataset: str, user_top_pct=None) -> str:
     p = str(path or "").strip()
     if (not p) or os.path.isabs(p):
         return p
@@ -46,10 +46,32 @@ def _with_dataset_subdir(path: str, dataset: str) -> str:
     for root in ("data/", "output/"):
         if norm.startswith(root):
             tail = norm[len(root):]
-            if tail == dataset or tail.startswith(dataset + "/"):
+            if root == "data/":
+                if tail == dataset or tail.startswith(dataset + "/"):
+                    return p
+                candidate = f"{root}{dataset}/{tail}"
+                if os.path.exists(p) and (not os.path.exists(candidate)):
+                    return p
+                return candidate
+
+            pct_tag = _format_user_top_pct_tag(user_top_pct)
+            if (
+                tail == dataset
+                or tail.startswith(dataset + "/")
+                and (
+                    tail == f"{dataset}/{pct_tag}"
+                    or tail.startswith(f"{dataset}/{pct_tag}/")
+                )
+            ):
                 return p
-            candidate = f"{root}{dataset}/{tail}"
-            if (root == "data/") and os.path.exists(p) and (not os.path.exists(candidate)):
+            if tail == dataset or tail.startswith(dataset + "/"):
+                after_dataset = tail[len(dataset):].lstrip("/")
+                candidate = f"{root}{dataset}/{pct_tag}"
+                if after_dataset:
+                    candidate += f"/{after_dataset}"
+            else:
+                candidate = f"{root}{dataset}/{pct_tag}/{tail}"
+            if os.path.exists(p) and (not os.path.exists(candidate)):
                 return p
             return candidate
     return p
@@ -64,48 +86,12 @@ def _apply_dataset_paths(args):
         "review_base_mid_save_path_prefix",
         "review_vision_mid_save_path_prefix",
         "review_interest_save_path_prefix",
-        "interact_interest_save_path_prefix",
         "user_interest_save_path_prefix",
-        "user_interest_finetune_data_save_path",
         "vision_image_cache_dir",
     ]
     for key in keys:
         if hasattr(args, key):
-            setattr(args, key, _with_dataset_subdir(getattr(args, key), args.dataset))
-
-finetune_cn_template = {
-    "instruction": [
-        "给定用户评论及历史交互，推理用户决策过程。",
-        "基于提供的用户评论和历史交互记录，逐步分析并阐释用户的决策逻辑与动机。",
-        "请根据用户的当前评论与其历史行为数据，推断其做出特定选择或评价背后的原因和思考路径。",
-        "解构用户行为：结合即时反馈（评论）和长期模式（历史交互），还原用户的决策推导过程。",
-        "扮演用户决策分析师。这份用户评论和历史交互数据揭示了用户哪些深层的需求、偏好和决策驱动因素？请详细推理。",
-    ],
-    "system": [
-        "用户决策推理任务，用一段清晰流畅的用中文回答我，要求准确自然。",
-        "请用中文直接回答下述决策问题。推理过程应清晰、准确，语言表达力求自然流畅，避免冗余。",
-        "请用流畅的中文为我提供决策推理。我希望你的思考是准确的，但表达方式是自然、易于理解和执行的。",
-        "用中文处理这个决策任务。你的回答应言简意赅、切中要害，同时保证推理的准确性和语言的自然度。",
-        "你是一个决策助手。请根据提供的数据和指令，用中文进行严谨的推理，最终给出一个流畅、准确且易于理解的回答。",
-    ],
-}
-
-finetune_en_template = {
-    "instruction": [
-        "Summarize the user's interests from review evidence.",
-        "Based on the provided review evidence, infer the user's stable interests.",
-        "Please extract review-based interests from the user's behavior data.",
-        "Deconstruct user preference signals from review evidence.",
-        "Act as a user preference analyst. What review-based interests does this user exhibit?"
-    ],
-    "system": [
-        "Please respond in clear and fluent English. Output only review_interest lines. Each line must contain a natural and coherent English description of one stable interest, not a list of keywords or short phrases. Start directly with the interest content, without lead-ins like 'Based on the reviews' or 'We can infer'.",
-        "Summarize the user's interests in English. Keep the answer natural and formatted as review_interest or interest_k lines, and make each line a coherent English description rather than a few words. Do not add any introductory wording before the content.",
-        "You are a user preference assistant. Output only review_interest content lines. Each line should be a fluent and coherent English description, and should not begin with boilerplate such as 'From the provided data'.",
-        "Handle this user-interest summarization task in English. Be accurate and avoid extra explanation, but do not reduce the answer to keywords; each line must be a natural, coherent description that starts directly with the interest itself.",
-        "Use the evidence to infer stable user interests. Return only review_interest content in natural English, without introductory phrases or meta-commentary."
-    ],
-}
+            setattr(args, key, _with_dataset_subdir(getattr(args, key), args.dataset, args.user_top_pct))
 
 # ===================== 基础读取 =====================
 
@@ -270,15 +256,6 @@ def _limit_history_titles(hist_items, max_items):
     return list(hist_items[-max_items:])
 
 
-def _format_review_samples(review_samples):
-    lines = []
-    for idx, sample in enumerate(review_samples, start=1):
-        item_title = sample['item_title']
-        review_text = str(sample['review']).replace("\n", " ").strip()
-        lines.append(f"{idx}. item: {item_title}; review: {review_text}")
-    return "\n".join(lines)
-
-
 def _merge_user_payload(target, ctx):
     sample = {
         'item_id': ctx['item_id'],
@@ -311,106 +288,6 @@ def _build_user_payloads_from_review_arr(review_arr, user_inters, item_titles):
     return [payloads[user_id] for user_id in sorted(payloads.keys())]
 
 
-def _build_user_payloads_from_good_review(chain, user_inters, item_titles):
-    payloads = {}
-    total_good_input_rows = 0
-    for _, _, fp in chain:
-        good_df = pd.read_csv(fp)
-        for _, row in good_df.iterrows():
-            if not (_is_true_like(row.get('is_eligible', False)) and _is_true_like(row.get('is_good_review', False))):
-                continue
-            ctx = _build_user_interest_context(row['user_id'], row['item_id'], row['review'], user_inters, item_titles)
-            if ctx is None:
-                continue
-            total_good_input_rows += 1
-            user_id = ctx['user_id']
-            payload = payloads.setdefault(
-                user_id,
-                {
-                    'user_id': user_id,
-                    'review_samples': [],
-                    'hist_items': list(ctx['hist_items']),
-                    'history_titles': list(ctx['hist_items']),
-                },
-            )
-            _merge_user_payload(payload, ctx)
-    payload_list = [payloads[user_id] for user_id in sorted(payloads.keys())]
-    return payload_list, total_good_input_rows
-
-
-def _sample_user_payload(payload, args):
-    review_samples = list(payload['review_samples'])
-    hist_items = list(payload['hist_items'])
-    if args.user_review_max_samples > 0:
-        review_samples = _pick_review_samples(
-            review_samples,
-            args.user_review_max_samples,
-            args.user_review_sample_strategy,
-        )
-    hist_items = _limit_history_titles(hist_items, args.user_history_max_items)
-    return {
-        'user_id': payload['user_id'],
-        'review_samples': review_samples,
-        'hist_items': hist_items,
-        'history_titles': hist_items,
-    }
-
-
-def _parse_interest_outputs(outputs, interest_type):
-    parsed = []
-    for answer in outputs:
-        parsed.append(postprocess_interest_pair("", answer, interest_type))
-    return parsed
-
-
-def _generate_user_interest_rows(user_payloads, args, desc_prefix):
-    rows = []
-    if not user_payloads:
-        return rows
-
-    if is_local_vllm_enabled(args.api_type):
-        review_prompts = [
-            build_review_interest_prompt(payload['review_samples'], 1.0)
-            for payload in user_payloads
-        ]
-        review_outputs = _parse_interest_outputs(
-            _get_offline_text_llm(args).generate_texts(
-                review_prompts,
-                max_new_tokens=args.vllm_summary_max_tokens,
-                batch_size=args.vllm_batch_size,
-                desc=desc_prefix,
-                show_progress=True,
-            ),
-            'review_interest',
-        )
-        for payload, review_out in zip(user_payloads, review_outputs):
-            _, review_interest = review_out
-            if not review_interest:
-                continue
-            rows.append({
-                'user_id': payload['user_id'],
-                'review_samples': _format_review_samples(payload['review_samples']),
-                'history_titles': str(payload['history_titles']),
-                'review_interest': review_interest,
-            })
-        return rows
-
-    iterator = tqdm(user_payloads, desc=desc_prefix)
-    for payload in iterator:
-        review_answer = call_base_llm(args.api_type, build_review_interest_prompt(payload['review_samples'], 1.0))
-        _, review_interest = postprocess_interest_pair("", review_answer, 'review_interest')
-        if not review_interest:
-            continue
-        rows.append({
-            'user_id': payload['user_id'],
-            'review_samples': _format_review_samples(payload['review_samples']),
-            'history_titles': str(payload['history_titles']),
-            'review_interest': review_interest,
-        })
-    return rows
-
-# ===================== 两阶段流水（阶段1：good_review） =====================
-
 def _build_user_interest_context(user_id, item_id, review_text, user_inters, item_titles):
     user_id = int(user_id)
     item_id = int(item_id)
@@ -426,103 +303,6 @@ def _build_user_interest_context(user_id, item_id, review_text, user_inters, ite
         "item_title": item_title,
         "hist_items": hist_items,
     }
-
-
-def get_and_save_good_review(user_inters, item_titles, review_arr, args):
-    """
-    阶段1：仅调用 base API 判断评论质量。
-    输出字段：sample_idx, user_id, item_id, review, is_eligible, is_good_review
-    """
-    start_idx = getattr(args, 'user_interest_start_idx')
-    end_idx = len(review_arr)
-    save_step = args.good_review_save_step
-
-    if start_idx >= end_idx:
-        print(f"[Warning] 有效样本数为 {len(review_arr)}，start_idx={start_idx} 已超出可用范围，跳过 good_review。")
-        return
-
-    total_to_run = end_idx - start_idx
-    total_chunks = math.ceil(total_to_run / save_step)
-    print(f"[GOOD] run plan: total_samples={total_to_run}, save_step={save_step}, total_chunks={total_chunks}, range=[{start_idx+1},{end_idx}]")
-
-    for current_start_idx in range(start_idx, end_idx, save_step):
-        current_end_idx = min(current_start_idx + save_step, end_idx)
-        rows = []
-
-        samples = []
-        for offset, (user_id, item_id, review_text) in enumerate(review_arr[current_start_idx:current_end_idx]):
-            sample_idx = current_start_idx + offset
-            ctx = _build_user_interest_context(user_id, item_id, review_text, user_inters, item_titles)
-            if ctx is None:
-                rows.append({
-                    'sample_idx': sample_idx,
-                    'user_id': int(user_id),
-                    'item_id': int(item_id),
-                    'review': review_text,
-                    'is_eligible': False,
-                    'is_good_review': False,
-                })
-                continue
-            samples.append((sample_idx, ctx['user_id'], ctx['item_id'], ctx['review']))
-
-        if is_local_vllm_enabled(args.api_type) and samples:
-            rows.extend(_run_good_review_batch_vllm(samples, args))
-        elif args.num_workers > 1 and len(samples) > 1:
-            with ThreadPoolExecutor(max_workers=args.num_workers) as executor:
-                future_map = {
-                    executor.submit(judge_review_with_base_llm, review_text, args.api_type): (sample_idx, user_id, item_id, review_text)
-                    for sample_idx, user_id, item_id, review_text in samples
-                }
-                for future in tqdm(as_completed(future_map), total=len(future_map), desc=f"[GOOD] {current_start_idx+1}-{current_end_idx}"):
-                    sample_idx, user_id, item_id, review_text = future_map[future]
-                    try:
-                        is_eligible, is_good_review = future.result()
-                    except Exception as exc:
-                        print(f"[GOOD][WARN] sample_idx={sample_idx} failed: {exc}")
-                        is_eligible, is_good_review = True, False
-                    rows.append({
-                        'sample_idx': sample_idx,
-                        'user_id': user_id,
-                        'item_id': item_id,
-                        'review': review_text,
-                        'is_eligible': bool(is_eligible),
-                        'is_good_review': bool(is_good_review),
-                    })
-        else:
-            for sample_idx, user_id, item_id, review_text in tqdm(samples, desc=f"[GOOD] {current_start_idx+1}-{current_end_idx}"):
-                is_eligible, is_good_review = judge_review_with_base_llm(review_text, args.api_type)
-                rows.append({
-                    'sample_idx': sample_idx,
-                    'user_id': user_id,
-                    'item_id': item_id,
-                    'review': review_text,
-                    'is_eligible': bool(is_eligible),
-                    'is_good_review': bool(is_good_review),
-                })
-
-        good_df = pd.DataFrame(rows, columns=['sample_idx', 'user_id', 'item_id', 'review', 'is_eligible', 'is_good_review'])
-        if not good_df.empty:
-            good_df = good_df.sort_values(by='sample_idx').reset_index(drop=True)
-            good_df['review'] = good_df['review'].astype(str).str.replace('\n', r'\n')
-
-        save_path = f'{args.good_review_save_path_prefix}_{current_start_idx+1}_{current_end_idx}.{args.good_review_save_path_suffix}'
-        os.makedirs(os.path.dirname(save_path), exist_ok=True)
-        good_df.to_csv(save_path, index=False)
-        print(f'[GOOD] saved: {save_path} | rows={len(good_df)}')
-
-# ===================== 两阶段流水（阶段2：user interest） =====================
-
-def _is_true_like(value):
-    if isinstance(value, bool):
-        return value
-    if pd.isna(value):
-        return False
-    if isinstance(value, (int, float)):
-        return value != 0
-    if isinstance(value, str):
-        return value.strip().lower() in {'1', 'true', 'yes', 'y'}
-    return False
-
 
 def _batched(seq, batch_size):
     batch_size = max(1, int(batch_size))
@@ -833,125 +613,6 @@ def _apply_review_sampling_to_payloads(user_payloads, args):
     return sampled_payloads
 
 
-def _run_good_review_batch_vllm(samples, args):
-    rows = []
-    pending = {}
-    for sample_idx, user_id, item_id, review_text in samples:
-        pending[sample_idx] = {
-            'sample_idx': sample_idx,
-            'user_id': user_id,
-            'item_id': item_id,
-            'review': review_text,
-            'is_eligible': True,
-            'is_good_review': False,
-        }
-
-    progress = tqdm(total=len(samples), desc="[GOOD][vLLM]", leave=True)
-    try:
-        ordered_ids = list(pending.keys())
-        next_pending = {}
-        progress.set_postfix_str(f"pending={len(ordered_ids)}")
-        for batch_ids in _batched(ordered_ids, args.vllm_batch_size):
-            prompts = [
-                build_good_review_prompt(pending[sample_idx]['review'], 1.0)
-                for sample_idx in batch_ids
-            ]
-            try:
-                outputs = _get_offline_text_llm(args).generate_texts(
-                    prompts,
-                    max_new_tokens=8,
-                    temperature=0.0,
-                    batch_size=args.vllm_batch_size,
-                    desc="[GOOD][vLLM] judge",
-                    show_progress=True,
-                )
-            except Exception as exc:
-                tqdm.write(f"[GOOD][WARN] batch failed: {exc}")
-                for sample_idx in batch_ids:
-                    next_pending[sample_idx] = pending[sample_idx]
-                continue
-            finalized_now = 0
-            for sample_idx, output in zip(batch_ids, outputs):
-                parsed = str2bool_good_review(output)
-                if parsed is None:
-                    next_pending[sample_idx] = pending[sample_idx]
-                    continue
-                row = pending[sample_idx]
-                row['is_good_review'] = bool(parsed)
-                rows.append(row)
-                finalized_now += 1
-            if finalized_now:
-                progress.update(finalized_now)
-            progress.refresh()
-        pending = next_pending
-    finally:
-        unresolved = len(pending)
-        if unresolved:
-            progress.update(unresolved)
-        progress.close()
-
-    rows.extend(pending.values())
-    rows.sort(key=lambda x: x['sample_idx'])
-    return rows
-
-
-def get_and_save_user_interest_from_good_review(user_inters, item_titles, args):
-    """
-    阶段2：读取阶段1结果，按用户聚合并抽取用户兴趣。
-    """
-    start_idx_plus_1 = args.user_interest_start_idx + 1
-    good_chunks = _discover_chunks(args.good_review_save_path_prefix, args.good_review_save_path_suffix)
-    by_start = {s: (e, fp) for s, e, fp in good_chunks}
-
-    chain = []
-    cur_start = start_idx_plus_1
-    while cur_start in by_start:
-        e, fp = by_start[cur_start]
-        chain.append((cur_start, e, fp))
-        cur_start = e + 1
-
-    print(f"[USER-INTEREST] discovered good_review chunks total={len(good_chunks)}; chained from start={start_idx_plus_1}: {len(chain)}")
-    if not chain:
-        raise FileNotFoundError(
-            f"未找到以 start={start_idx_plus_1} 开头的连续 good_review 分片。"
-            f"请先运行 --get_good_review 生成 {args.good_review_save_path_prefix}_{start_idx_plus_1}_XXXX.{args.good_review_save_path_suffix}"
-        )
-
-    user_payloads, total_good_input_rows = _build_user_payloads_from_good_review(chain, user_inters, item_titles)
-    user_payloads = _filter_user_payloads_for_save(user_payloads, getattr(args, 'kept_user_ids', None))
-    print(f"[USER-INTEREST] run plan: good_rows={total_good_input_rows}, eligible_users={len(user_payloads)}, save_step={args.save_step}")
-
-    start_idx = args.user_interest_start_idx
-    end_idx = len(user_payloads)
-    if start_idx >= end_idx:
-        print(f"[Warning] eligible user count={end_idx}, user_interest_start_idx={start_idx} out of range, skip.")
-        return
-
-    for current_start_idx in range(start_idx, end_idx, args.save_step):
-        current_end_idx = min(current_start_idx + args.save_step, end_idx)
-        chunk_payloads = [
-            _sample_user_payload(payload, args)
-            for payload in user_payloads[current_start_idx:current_end_idx]
-        ]
-        rows = _generate_user_interest_rows(chunk_payloads, args, f"[USER-INTEREST] {current_start_idx+1}-{current_end_idx}")
-        interest_df = pd.DataFrame(rows, columns=['user_id', 'review_samples', 'history_titles', 'review_interest'])
-        save_path = f'{args.user_interest_save_path_prefix}_{current_start_idx+1}_{current_end_idx}.{args.user_interest_save_path_suffix}'
-        os.makedirs(os.path.dirname(save_path), exist_ok=True)
-        interest_df.to_csv(save_path, index=False)
-        print(f'[USER-INTEREST] saved: {save_path} | rows={len(interest_df)} | user_input_rows={len(chunk_payloads)}')
-
-# ===================== 兼容旧流程：单阶段立即跑完 =====================
-
-def get_and_save_user_interest(user_inters, item_titles, review_arr, args):
-    get_and_save_good_review(user_inters, item_titles, review_arr, args)
-    get_and_save_user_interest_from_good_review(user_inters, item_titles, args)
-
-
-def _extract_bool(text: str) -> bool:
-    parsed = str2bool_good_review(text)
-    return parsed is True
-
-
 def _generate_interest_with_retries(prompts, args, interest_type, desc, show_progress=True):
     if not prompts:
         return []
@@ -1197,7 +858,7 @@ def get_and_save_review_vision_stage(args):
         print(f"[REVIEW-VISION] saved: {save_path} | rows={len(out_df)}")
 
 
-def get_and_save_review_finalize_stage(review_df, user_inters, item_titles, args):
+def get_and_save_review_finalize_stage(args):
     start_idx_plus_1 = args.review_start_idx + 1
     vision_chunks = _discover_chunks(args.review_vision_mid_save_path_prefix, args.review_mid_save_path_suffix)
     by_start = {s: (e, fp) for s, e, fp in vision_chunks}
@@ -1254,17 +915,6 @@ def get_and_save_review_finalize_stage(review_df, user_inters, item_titles, args
         os.makedirs(os.path.dirname(save_path), exist_ok=True)
         out_df.to_csv(save_path, index=False)
         print(f"[REVIEW-FINAL] saved: {save_path} | rows={len(out_df)}")
-
-
-def _segment_hist_items(hist_items, segment_size):
-    segment_size = max(1, int(segment_size))
-    hist_items = list(hist_items)
-    return [hist_items[start:start + segment_size] for start in range(0, len(hist_items), segment_size)]
-
-
-def get_and_save_interact_stage(review_df, user_inters, item_titles, args):
-    raise RuntimeError("history_interest / interact stage has been removed from module2.")
-
 # ===================== 分片发现与合并（连续链条） =====================
 
 _RANGE_RE = re.compile(r'.*_(\d+)_(\d+)\.[^.]+$')
@@ -1335,6 +985,7 @@ def combine_user_interest_file(args):
         review_df = review_df[['user_id', 'review_interest']].copy()
         review_df['review_interest'] = review_df['review_interest'].fillna('').astype(str).str.strip()
         review_df = review_df.rename(columns={'review_interest': 'interest'})
+        review_df = review_df[review_df['interest'] != ''].copy()
         review_df = review_df.sort_values(by=['user_id']).drop_duplicates(subset=['user_id'], keep='last')
         review_max_end = review_chain[-1][1]
         review_save_path = f'{args.review_interest_save_path_prefix}_{start_idx_plus_1}_{review_max_end}.{args.user_interest_save_path_suffix}'
@@ -1354,7 +1005,8 @@ def combine_user_interest_file(args):
         exploded_df.to_csv(review_points_save_path, index=False)
         print(f"[COMBINE] saved review_interest points: {review_points_save_path} | rows={len(exploded_df)}")
 
-    tmp_path = f'output/{args.dataset}/tmp/'
+    tmp_path = _with_dataset_subdir('output/tmp', args.dataset, args.user_top_pct)
+    tmp_path = os.path.join(tmp_path, '')
     os.makedirs(tmp_path, exist_ok=True)
     for _, _, file_path in review_chain:
         dest_path = f'{tmp_path}{os.path.basename(file_path)}'
@@ -1387,48 +1039,6 @@ def _locate_combined_file(save_path_prefix, save_path_suffix, start_idx_plus_1):
     candidate = f'{save_path_prefix}_{start_idx_plus_1}_{max_end}.{save_path_suffix}'
     return candidate if os.path.exists(candidate) else candidate
 
-def generate_finetune_data(user_inters, item_titles, args):
-    start_idx_plus_1 = args.user_interest_start_idx + 1
-    user_interest_path = _locate_combined_file(args.user_interest_save_path_prefix, args.user_interest_save_path_suffix, start_idx_plus_1)
-    if (user_interest_path is None) or (not os.path.exists(user_interest_path)):
-        raise FileNotFoundError(
-            "未找到合并后的用户兴趣文件。请先运行 --combine（或确认合并文件已生成）：\n"
-            f"  期望路径：{args.user_interest_save_path_prefix}_{start_idx_plus_1}_END.{args.user_interest_save_path_suffix}"
-        )
-
-    df = pd.read_csv(user_interest_path)
-    finetune_jsons = []
-
-    for _, row in df.iterrows():
-        user_id = int(row['user_id'])
-        user_interest = "" if pd.isna(row.get('user_interest', '')) else str(row.get('user_interest', '')).strip()
-
-        if not user_interest:
-            continue
-
-        if user_id not in user_inters:
-            continue
-
-        hist_items = [item_titles[cur_item_id]['title'] for cur_item_id in user_inters[user_id] if cur_item_id in item_titles]
-        history_titles = str(_limit_history_titles(hist_items, args.user_history_max_items))
-
-        input_text = f'user historical interactions: {history_titles}'
-        output_text = f"user_interest: {user_interest}"
-
-        finetune_jsons.append({
-            'instruction': random.choice(finetune_en_template['instruction']),
-            'input': input_text,
-            'output': output_text,
-            'system': random.choice(finetune_en_template['system'])
-        })
-
-    print(f'user interest finetune data len: {len(finetune_jsons)}')
-    random.shuffle(finetune_jsons)
-    save_path = args.user_interest_finetune_data_save_path
-    with open(save_path, 'w') as f:
-        json.dump(finetune_jsons, f, indent=4)
-    print(f'{len(finetune_jsons)} user interest records have saved to {save_path}')
-
 # ===================== 入口 =====================
 
 if __name__ == '__main__':
@@ -1436,16 +1046,9 @@ if __name__ == '__main__':
     parser.add_argument('--dataset', type=str, default=DEFAULT_DATASET,
                         help='数据集名称，用于自动补全 data/<dataset>/ 与 output/<dataset>/ 路径')
     # 数据读取
-    parser.add_argument('--get', action='store_true', default=False,
-                        help='兼容入口：先筛高质量评论，再抽取用户兴趣')
-    parser.add_argument('--get_good_review', action='store_true', default=False,
-                        help='阶段1：仅调用base API，判断是否good review并落盘')
-    parser.add_argument('--get_user_interest_from_good_review', action='store_true', default=False,
-                        help='阶段2：读取good_review中间结果，聚合成用户兴趣')
     parser.add_argument('--get_review_base_stage', action='store_true', default=False)
     parser.add_argument('--get_review_vision_stage', action='store_true', default=False)
     parser.add_argument('--get_review_finalize_stage', action='store_true', default=False)
-    parser.add_argument('--get_interact_stage', action='store_true', default=False, help=argparse.SUPPRESS)
 
     parser.add_argument('--review_path', type=str, default='data/review.csv')
     parser.add_argument('--meta_item_path', type=str, default='data/meta_item.csv')
@@ -1489,24 +1092,16 @@ if __name__ == '__main__':
     parser.add_argument('--user_review_sample_strategy', type=str, default='spread', choices=['spread', 'head', 'tail'],
                         help='用户评论固定采样策略：spread=稳定均匀抽样；head=保留最早若干条；tail=保留最近若干条')
     parser.add_argument('--user_history_max_items', type=int, default=30, help=argparse.SUPPRESS)
-    parser.add_argument('--user_history_segment_size', type=int, default=20, help=argparse.SUPPRESS)
     parser.add_argument('--review_image_max_num', type=int, default=4)
     parser.add_argument('--vision_image_cache_dir', type=str, default='output/tmp/vision_image_cache')
     parser.add_argument('--vision_download_workers', type=int, default=16)
     parser.add_argument('--vision_download_timeout', type=int, default=15)
     parser.add_argument('--vision_download_log_examples', type=int, default=5)
 
-    # good_review 阶段落盘
-    parser.add_argument('--good_review_save_path_prefix', type=str, default='output/good_review')
-    parser.add_argument('--good_review_save_path_suffix', type=str, default='csv')
-    parser.add_argument('--good_review_save_step', type=int, default=1000,
-                        help='good_review 阶段分片步长（默认1000）')
-
     # review/interact 分阶段落盘
     parser.add_argument('--review_base_mid_save_path_prefix', type=str, default='output/tmp/review_base_mid')
     parser.add_argument('--review_vision_mid_save_path_prefix', type=str, default='output/tmp/review_vision_mid')
     parser.add_argument('--review_interest_save_path_prefix', type=str, default='output/review_interest')
-    parser.add_argument('--interact_interest_save_path_prefix', type=str, default='output/interact_interest', help=argparse.SUPPRESS)
     parser.add_argument('--review_mid_save_path_suffix', type=str, default='csv')
     parser.add_argument('--review_start_idx', type=int, default=0)
 
@@ -1519,10 +1114,6 @@ if __name__ == '__main__':
     # 用户兴趣数据汇总（基于 user_interest 分片）
     parser.add_argument('--combine', action='store_true', default=False)
 
-    # 微调数据生成
-    parser.add_argument('--generate_finetune_data', action='store_true', default=False)
-    parser.add_argument('--user_interest_finetune_data_save_path', type=str, default='output/user_interest.json')
-
     # 仅统计
     parser.add_argument('--stat', action='store_true', default=False,
                         help='仅统计符合条件的样本数量与原因分布；若未指定其它动作则统计后退出')
@@ -1532,8 +1123,6 @@ if __name__ == '__main__':
 
     if args.num_workers < 1:
         raise ValueError('--num_workers must be >= 1')
-    if args.good_review_save_step < 1:
-        raise ValueError('--good_review_save_step must be >= 1')
     if args.save_step < 1:
         raise ValueError('--save_step must be >= 1')
     if args.vllm_batch_size < 1:
@@ -1556,8 +1145,6 @@ if __name__ == '__main__':
     )
 
     try:
-        if args.get_good_review or args.get_user_interest_from_good_review or args.get:
-            warmup_local_vllm(args.api_type, 'base')
         if args.api_type == 'local' and args.text_infer_backend == 'vllm' and (
             args.get_review_base_stage
             or args.get_review_finalize_stage
@@ -1596,20 +1183,8 @@ if __name__ == '__main__':
             print(f"  not_in_user_history  = {stats['not_in_user_history']}")
             print("[STAT] Range summary:")
             print(f"  users_kept / total = {keep_users} / {total_users}")
-            if not (args.get or args.get_good_review or args.get_user_interest_from_good_review or args.combine or args.generate_finetune_data):
+            if not (args.get_review_base_stage or args.get_review_vision_stage or args.get_review_finalize_stage or args.combine):
                 raise SystemExit(0)
-
-        # 单阶段（旧）
-        if args.get:
-            get_and_save_user_interest(user_inters, item_titles, review_arr, args)
-
-        # 两阶段：第一阶段
-        if args.get_good_review:
-            get_and_save_good_review(user_inters, item_titles, review_arr, args)
-
-        # 两阶段：第二阶段
-        if args.get_user_interest_from_good_review:
-            get_and_save_user_interest_from_good_review(user_inters, item_titles, args)
 
         if args.get_review_base_stage:
             get_and_save_review_base_stage(review_df, user_inters, item_titles, args)
@@ -1618,18 +1193,12 @@ if __name__ == '__main__':
             get_and_save_review_vision_stage(args)
 
         if args.get_review_finalize_stage:
-            get_and_save_review_finalize_stage(review_df, user_inters, item_titles, args)
-
-        if args.get_interact_stage:
-            get_and_save_interact_stage(review_df, user_inters, item_titles, args)
+            get_and_save_review_finalize_stage(args)
 
         # 合并（连续链条）
         if args.combine:
             combine_user_interest_file(args)
 
-        # 生成微调数据（基于合并成果）
-        if args.generate_finetune_data:
-            generate_finetune_data(user_inters, item_titles, args)
     finally:
         close_local_vllm()
         _close_stage_llms()

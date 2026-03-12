@@ -19,6 +19,7 @@ from call_llm_local import (
     is_local_vllm_enabled,
     warmup_local_vllm,
 )
+from prompt_templates import render_explain_prompt
 from summary_utils import (
     format_item_feature_summary,
     format_user_preference_summary,
@@ -159,39 +160,6 @@ def _apply_dataset_paths(args):
             _resolve_external_output_path(path, args.dataset)
             for path in args.item_feature_files
         ]
-
-en_template = {
-    "explain": """You are writing a recommendation explanation.
-Use only the evidence below. Do not invent details.
-Ignore empty, missing, or uninformative fields.
-User preference evidence and item feature evidence are the most important evidence. You should prioritize them over generic wording.
-
-Write a detailed English explanation of why this item matches the user.
-Refer to the user directly as "the user".
-The explanation should explicitly ground itself in both user-side evidence and item-side evidence whenever both are informative.
-Do not let the explanation collapse into an item-only description when meaningful user preference evidence is available.
-When both evidence sources are informative, mention at least one concrete user-side cue and at least one concrete item-side cue, and explain how they connect.
-If the user-side evidence is weak or mismatched, do not force a connection; state that the user-side support is limited and rely on the supported item-side evidence instead.
-If the user-side evidence is unavailable or not informative, make that limitation explicit instead of pretending that both sides support the recommendation equally.
-Do not merely rewrite the item feature evidence as a generic product description.
-Do not use vague user claims such as the user values quality, reliability, convenience, or versatility unless those claims are directly supported by the provided user preference evidence.
-When the item feature evidence contains different kinds of item traits, you may describe them in separate paragraphs or sections.
-Integrate the matching analysis naturally into the explanation.
-You may use more than one paragraph when it makes the explanation clearer.
-Use concrete wording, reuse supported evidence terms, and avoid boilerplate, unsupported analogies, unsupported traits, and repetition.
-
-Recommended item: "{item_title}"
-User history:
-{history}
-User preference evidence:
-{user_interest}
-Item feature evidence:
-{item_feature}
-
-Return only:
-answer: <explanation>"""
-}
-
 
 def extract_answer(text: str) -> str:
     if text is None:
@@ -577,7 +545,9 @@ def _build_jobs(
             item_title = meta_items[item_id]["title"]
             user_interest = user_interest_map.get(user_id, "N/A")
             item_feature = item_feature_map.get(item_id, "N/A")
-            prompt = en_template["explain"].format(
+            prompt = render_explain_prompt(
+                "user-interest-and-item-feature",
+                args.prompt_type,
                 item_title=item_title,
                 history=history_str,
                 user_interest=user_interest,
@@ -881,6 +851,7 @@ if __name__ == "__main__":
         default=[],
         help="可选：多个用户兴趣文件路径，会按顺序合并；适合同时传 review_interest 和 interact/history_interest 文件。",
     )
+    parser.add_argument("--prompt_type", type=str, default="specialized", choices=["specialized", "controlled"])
     parser.add_argument("--user_cot_file", type=str, default="", help=argparse.SUPPRESS)
     parser.add_argument(
         "--item_feature_file",

@@ -10,7 +10,6 @@ import random
 from attribute_feature import extract_attribute_feature
 from review_feature import extract_review_feature
 from image_feature import extract_image_feature
-from combine_item_feature import get_finetune_data
 
 DEFAULT_DATASET = "amazon_industrial_and_scientific"
 
@@ -40,7 +39,6 @@ def _apply_dataset_paths(args):
         "num_attribute_feature_save_path",
         "review_feature_save_path_prefix",
         "image_feature_save_path_prefix",
-        "item_feature_finetune_data_save_path",
     ]
     for key in keys:
         if hasattr(args, key):
@@ -169,69 +167,6 @@ def combine_feature_file(args, type):
         shutil.move(file_path, dest_path)
     print(f"The {type} feature has been saved to {save_path}, and the temporary files involved are also saved to {tmp_path}")
 
-def generate_finetune_data(meta_items, args):
-    types = ['text_attribute', 'review', 'image']
-    type_configs = {
-        'text_attribute': {
-            'feature_path': args.text_attribute_feature_save_path,
-            'attribute_start_idx': args.finetune_attribute_start_idx,
-            'attribute_num': args.finetune_attribute_num
-        },
-        'review': {
-            'feature_path_prefix': args.review_feature_save_path_prefix,
-            'start_idx': args.item_review_start_idx,
-            'end_idx': args.item_review_start_idx + args.item_review_num,
-        },
-        'image': {
-            'feature_path_prefix': args.image_feature_save_path_prefix,
-            'start_idx': args.item_image_start_idx,
-            'end_idx': args.item_image_start_idx + args.item_image_num
-        }
-    }
-    path_suffix = args.feature_save_path_suffix
-
-    finetune_jsons = []
-    for type in types:
-        config = type_configs[type]
-        if type == 'text_attribute':
-            feature_path = config['feature_path']
-        else:
-            feature_path = f"{config['feature_path_prefix']}_{config['start_idx']+1}_{config['end_idx']}.{path_suffix}"
-        assert os.path.exists(feature_path) , f"{feature_path} doesn't exist"
-        try:
-            if type == 'text_attribute':
-                single_finetune_jsons = get_finetune_data(feature_path, meta_items, type=type, 
-                                                          attribute_start_idx=config['attribute_start_idx'], attribute_num=config['attribute_num'])
-            else:
-                single_finetune_jsons = get_finetune_data(feature_path, meta_items, type=type)
-            finetune_jsons.extend(single_finetune_jsons)
-        except Exception as e:
-            raise Exception(f'there is a problem when write finetune data: {e}') from e
-    random.shuffle(finetune_jsons)
-
-    save_path = args.item_feature_finetune_data_save_path
-    with open(save_path, 'w') as f:
-        json.dump(finetune_jsons, f, indent=4)  # 正式场景中可以去掉 indent=4 以减少 文件大小
-    print(f'{len(finetune_jsons)} records have saved to {save_path}')
-
-    # 生成适配的 text_attribute 和 num_attribute 文件
-    save_adapted_attribute(args, type='text')
-    save_adapted_attribute(args, type='num')
-
-def save_adapted_attribute(args, type):
-    assert type in ['text', 'num'], f"adaptable item attribute feature must be in the ['review', 'image']. Your '{type}' is invalid."
-    if type == 'text':
-        path = args.text_attribute_feature_save_path
-    elif type == 'num':
-        path = args.num_attribute_feature_save_path
-    start_idx = args.finetune_attribute_start_idx
-    end_idx = start_idx + args.finetune_attribute_num
-    prefix, suffix = path.split('.')
-    adapted_save_path = f'{prefix}_{start_idx}_{end_idx}.{suffix}'
-    adapted_df = pd.read_csv(path).iloc[start_idx:end_idx]
-    adapted_df.to_csv(adapted_save_path, index=False)
-    print(f"adapted {type} attribute feature have saved to {adapted_save_path}, the length of it is {len(adapted_df)}")
-
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--dataset', type=str, default=DEFAULT_DATASET,
@@ -258,11 +193,6 @@ if __name__ == '__main__':
     # 特征数据汇总
     parser.add_argument('--combine', action='store_true', default=False)
     parser.add_argument('--combine_types', nargs='*', default=['review', 'image'])
-    # 微调数据生成
-    parser.add_argument('--generate_finetune_data', action='store_true', default=False)
-    parser.add_argument('--finetune_attribute_start_idx', type=int, default=0)
-    parser.add_argument('--finetune_attribute_num', type=int, default=100)
-    parser.add_argument('--item_feature_finetune_data_save_path', type=str, default='output/item_feature.json')
     args = parser.parse_args()
     _apply_dataset_paths(args)
     
@@ -286,6 +216,3 @@ if __name__ == '__main__':
             combine_feature_file(args, type='review')
         if 'image' in combine_types:
             combine_feature_file(args, type='image')
-    # 生成微调数据
-    if args.generate_finetune_data:
-        generate_finetune_data(meta_items, args)

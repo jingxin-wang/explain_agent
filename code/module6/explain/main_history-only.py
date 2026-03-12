@@ -18,6 +18,7 @@ from call_llm_local import (
     is_local_vllm_enabled,
     warmup_local_vllm,
 )
+from prompt_templates import render_explain_prompt
 from summary_utils import polish_explanation_for_lexical
 
 DEFAULT_DATASET = "amazon_industrial_and_scientific"
@@ -71,25 +72,6 @@ def _apply_dataset_paths(args):
             setattr(args, key, _with_dataset_subdir(getattr(args, key), args.dataset))
     if hasattr(args, "recommendation_file"):
         args.recommendation_file = _resolve_recommendation_file(args.recommendation_file, args.dataset)
-
-en_template = {
-    "explain": """You are writing a recommendation explanation.
-Use only the evidence below. Do not invent details.
-Ignore empty, missing, or uninformative fields.
-
-Write a detailed English explanation of why this item matches the user.
-Refer to the user directly as "the user".
-Integrate the matching analysis naturally into the explanation.
-You may use more than one paragraph when it makes the explanation clearer.
-Use concrete wording, reuse supported evidence terms, and avoid boilerplate, unsupported analogies, unsupported traits, and repetition.
-
-Recommended item: "{item_title}"
-User history: "{history}"
-
-Return only:
-answer: <explanation>"""
-}
-
 
 def extract_answer(text: str) -> str:
     if text is None:
@@ -210,7 +192,12 @@ def _build_jobs(
         history_str = str(history_titles)
         for item_id in candidates:
             item_title = meta_items[item_id]["title"]
-            prompt = en_template["explain"].format(item_title=item_title, history=history_str)
+            prompt = render_explain_prompt(
+                "history-only",
+                args.prompt_type,
+                item_title=item_title,
+                history=history_str,
+            )
             yield {
                 "user_id": user_id,
                 "item_id": item_id,
@@ -451,6 +438,7 @@ if __name__ == "__main__":
     parser.add_argument("--vllm_max_new_tokens", type=int, default=128)
     parser.add_argument("--vllm_batch_size", type=int, default=64)
     parser.add_argument("--num_workers", type=int, default=32)
+    parser.add_argument("--prompt_type", type=str, default="specialized", choices=["specialized", "controlled"])
     parser.add_argument("--max_history_items", type=int, default=30)
     parser.add_argument("--meta_item_file", type=str, default="data/meta_item.csv")
     parser.add_argument("--history_file", type=str, default="data/history.csv")

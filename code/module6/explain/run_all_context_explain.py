@@ -74,6 +74,7 @@ def _build_common_args(cli_args, output_dir: str):
         vllm_max_new_tokens=cli_args.vllm_max_new_tokens,
         vllm_batch_size=cli_args.vllm_batch_size,
         num_workers=cli_args.num_workers,
+        prompt_type=cli_args.prompt_type,
         user_interest_file=cli_args.user_interest_file,
         user_interest_files=list(cli_args.user_interest_files or []),
         user_cot_file="",
@@ -168,6 +169,7 @@ def main():
     parser.add_argument("--vllm_max_new_tokens", type=int, default=1024)
     parser.add_argument("--vllm_batch_size", type=int, default=64)
     parser.add_argument("--num_workers", type=int, default=32)
+    parser.add_argument("--prompt_type", type=str, default="specialized", choices=["specialized", "controlled"])
     parser.add_argument("--user_interest_file", type=str, default="")
     parser.add_argument("--user_interest_files", nargs="*", default=[])
     parser.add_argument("--item_feature_file", type=str, default="")

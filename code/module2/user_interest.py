@@ -1,45 +1,11 @@
 from user_interest_prompt_template import en_prompt_template
 from api_module2 import call_base_llm
 import random
-import pandas as pd
 import ast
-from openai import BadRequestError
 import re
 
 min_text_num = 0  # 评论文本最小长度
 max_text_num = float('inf') # 评论文本最大长度
-
-def good_review_judge(review_text):
-    # 高质量评论需满足条件（初步筛选）
-    # 1. 非空
-    # 2. 评论数据范围 eg. len(review_text) >= min_text_num and len(review_text) <= max_text_num  (太小的信息量不够，太大的冗余内容多，LLM上下文长导致处理困难)
-    if pd.isna(review_text):
-        return False
-    if not (len(review_text) >= min_text_num and len(review_text) <= max_text_num):
-        return False
-    return True
-
-def str2bool_good_review(is_good_review_str):
-    if isinstance(is_good_review_str, bool):
-        return is_good_review_str
-    if isinstance(is_good_review_str, str):
-        text = is_good_review_str.strip()
-        lower = text.lower()
-        if lower in {"true", "yes", "1"}:
-            return True
-        if lower in {"false", "no", "0"}:
-            return False
-        if lower.startswith("true"):
-            return True
-        if lower.startswith("false"):
-            return False
-        try:
-            is_good_review = ast.literal_eval(text.capitalize())
-            if isinstance(is_good_review, bool):
-                return is_good_review
-        except (SyntaxError, ValueError):
-            pass
-    return None
 
 def _is_context_too_long_error(exc: Exception) -> bool:
     msg = str(exc)
@@ -504,25 +470,6 @@ def format_user_preference_summary(text: str) -> str:
     return summary if _is_valid_structured_summary(summary) else ""
 
 
-def build_good_review_prompt(review_text, keep_ratio=1.0):
-    review_for_prompt = _truncate_text(review_text, keep_ratio)
-    template = random.choice(en_prompt_template['good_review_judge'])
-    return template.format(review=review_for_prompt)
-
-
-def build_review_interest_prompt(review_examples, keep_ratio=1.0):
-    reviews_for_prompt = review_examples
-    if isinstance(review_examples, list):
-        keep_n = max(1, int(len(review_examples) * keep_ratio))
-        reviews_for_prompt = review_examples[:keep_n]
-        reviews_for_prompt = "\n".join(
-            f"{idx + 1}. item: {item_title}; review: {review_text}"
-            for idx, (item_title, review_text) in enumerate(reviews_for_prompt)
-        )
-    template = random.choice(en_prompt_template['review_interest'])
-    return template.format(reviews=reviews_for_prompt)
-
-
 def build_review_interest_from_signals_prompt(review_signals_text: str):
     template = random.choice(en_prompt_template['review_interest_from_signals'])
     return template.format(reviews=_normalize_text(review_signals_text))
@@ -535,11 +482,6 @@ def build_single_review_interest_prompt(item_title, review_text):
 
 def build_single_review_interest_with_image_prompt(item_title, review_text):
     template = random.choice(en_prompt_template['single_review_interest_with_image'])
-    return template.format(item_title=item_title, review=_normalize_text(review_text))
-
-
-def build_image_relevance_prompt(item_title, review_text):
-    template = random.choice(en_prompt_template['image_relevance'])
     return template.format(item_title=item_title, review=_normalize_text(review_text))
 
 
@@ -649,21 +591,3 @@ def clean_interest_snippet(text: str) -> str:
     if cleaned[-1] not in ".!?":
         cleaned = cleaned.rstrip(" ,;:-") + "."
     return cleaned
-
-def judge_review_with_base_llm(review_text, api_type):
-    """
-    阶段1：仅做评论质量判断。
-    返回 (is_eligible, is_good_review)。
-    """
-    if not good_review_judge(review_text):
-        return False, False
-
-    try:
-        good_review_prompt = build_good_review_prompt(review_text, 1.0)
-        is_good_review_str = call_base_llm(api_type, good_review_prompt)
-        is_good_review = str2bool_good_review(is_good_review_str)
-        return True, (is_good_review is True)
-    except BadRequestError as exc:
-        if _is_context_too_long_error(exc):
-            return True, False
-        raise

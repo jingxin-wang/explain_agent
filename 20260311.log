@@ -124,7 +124,7 @@ python main-small.py \
   --vllm_max_model_len 4096 \
   --vllm_summary_max_tokens 2048 \
   --vllm_max_num_seqs 256 \
-  --vllm_batch_size 64 \
+  --vllm_batch_size 256 \
   --save_step 100
 
 # 4. combine：汇总兴趣点文件，并将兴趣点分开来，生成review_user_interest_1_*.csv和review_user_interest_1_*_points.csv
@@ -142,10 +142,10 @@ cd /home/jingxin-wang/paper/explain_agent/code/module3
 DATASET=Movies_and_TV
 BASE_MODEL_PATH="Qwen/Qwen2.5-7B-Instruct"
 VISION_MODEL_PATH="Qwen/Qwen2.5-VL-7B-Instruct"
-USER_TOP_PCT=0.05
+USER_TOP_PCT=0.1
 SUBSET_STRATEGY=hybrid
 RECOMMENDED_ITEM_TOPK=2
-ITEM_REVIEW_MAX_SAMPLES=16
+ITEM_REVIEW_MAX_SAMPLES=32
 ITEM_REVIEW_SAMPLE_STRATEGY=spread
 
 # 1. review 阶段1：从单评论文本中提取个物品特征，生成review_base_mid_*_*.csv

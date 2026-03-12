@@ -63,6 +63,7 @@ python code/module6/explain/main_item-feature.py \
   --output_dir "code/module6/explain/outputs/item-feature/10+10" \
   --api_port 6011 --api_model_name explain_item_feature \
   --num_workers 256 \
+  --prompt_type specialized \
   --item_feature_file "code/module3/output/${DATASET}/review_feature_1_534.csv"
 
 # user-interest（同时注入 review_interest + history_interest）
@@ -73,6 +74,7 @@ python code/module6/explain/main_user-interest.py \
   --output_dir "code/module6/explain/outputs/user-interest/10+10" \
   --api_port 6012 --api_model_name explain_user_interest \
   --num_workers 256 \
+  --prompt_type specialized \
   --user_interest_file "code/module2/output/${DATASET}/review_interest_1_12501.csv"
 
 # user-interest-and-item-feature
@@ -83,6 +85,19 @@ python code/module6/explain/main_user-interest-and-item-feature.py \
   --output_dir "code/module6/explain/outputs/user-interest-and-item-feature/10+10" \
   --api_port 6013 --api_model_name explain_agent \
   --num_workers 256 \
+  --prompt_type specialized \
+  --user_interest_file "code/module2/output/${DATASET}/review_interest_1_12501.csv" \
+  --item_feature_file "code/module3/output/${DATASET}/review_feature_1_534.csv"
+
+# controlled comparison（统一主干 prompt，只改变注入的证据块）
+python code/module6/explain/main_user-interest-and-item-feature.py \
+  --dataset "$DATASET" \
+  --user_top_pct 10 --item_top_pct 10 \
+  --num_generations 5 \
+  --output_dir "code/module6/explain/outputs/user-interest-and-item-feature-controlled/10+10" \
+  --api_port 6013 --api_model_name explain_agent \
+  --num_workers 256 \
+  --prompt_type controlled \
   --user_interest_file "code/module2/output/${DATASET}/review_interest_1_12501.csv" \
   --item_feature_file "code/module3/output/${DATASET}/review_feature_1_534.csv"
 
