@@ -489,6 +489,8 @@ def _clean_interest_line(text: str) -> str:
     candidate = _strip_reasoning_preface(text)
     candidate = _trim_incomplete_tail(candidate)
     candidate = _clip_sentence(candidate, max_chars=0)
+    if "..." in candidate:
+        return ""
     if not _is_usable_summary_value(candidate, min_chars=8, min_words=2):
         return ""
     if candidate[-1] not in ".!?":

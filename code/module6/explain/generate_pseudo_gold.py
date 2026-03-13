@@ -523,13 +523,14 @@ def _build_jobs(
     max_history_items: int,
     prompt_template: str,
     recommended_item_topk: int,
+    keep_full_history: bool,
 ) -> Iterable[Dict]:
     topk = min(10, max(1, int(recommended_item_topk)))
     for user_id in kept_users_sorted:
         items = user_hist.get(user_id, [])
         if not items:
             continue
-        user_hist_no_last = items[:-1]
+        user_hist_no_last = items if keep_full_history else items[:-1]
         last_item_id = items[-1] if items else None
         user_hist_no_last_titles = [
             meta_items[x]["title"] for x in user_hist_no_last if x in meta_items
@@ -686,6 +687,7 @@ def generate_pseudo_gold(args):
             args.max_history_items,
             prompt_template,
             args.recommended_item_topk,
+            args.keep_full_history,
         )
     )
     print(f"[vLLM] model_path={args.vllm_model_path}, batch_size={args.vllm_batch_size}, requests={len(jobs)}")
@@ -729,6 +731,7 @@ if __name__ == "__main__":
     parser.add_argument("--item_feature_file", type=str, default="")
     parser.add_argument("--item_feature_files", type=str, nargs="*", default=[])
     parser.add_argument("--max_history_items", type=int, default=16)
+    parser.add_argument("--keep_full_history", action="store_true", default=False)
     parser.add_argument("--meta_item_file", type=str, default="data/meta_item.csv")
     parser.add_argument("--history_file", type=str, default="data/history.csv")
     parser.add_argument("--recommendation_file", type=str, default="data/amazon_industrial_and_scientific_top10.txt")

@@ -32,7 +32,7 @@ def _template_index(*parts: str, size: int) -> int:
 
 def _strip_existing_evidence_blocks(text: str) -> str:
     cleaned = re.sub(
-        r"(?is)\n*Return only:\s*answer:\s*<explanation>\s*$",
+        r"(?is)\n*(?:\[Output\]\s*)?Return only:\s*answer:\s*<explanation>\s*$",
         "",
         str(text or "").strip(),
     ).rstrip()
@@ -51,7 +51,7 @@ def _render_block_prompt(prefix: str, mode: str, values: dict) -> str:
     ]
     for key, label in _controlled_sections(mode):
         parts.extend(["", f"[{label}]", str(values[key]).strip()])
-    parts.extend(["", "Return only:", "answer: <explanation>"])
+    parts.extend(["", "[Output]", "Return only:", "answer: <explanation>"])
     return "\n".join(parts)
 
 

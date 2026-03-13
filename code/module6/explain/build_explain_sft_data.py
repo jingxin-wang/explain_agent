@@ -508,8 +508,17 @@ def _extract_answer(text: str) -> str:
     return s.strip().strip("\"'")
 
 
-def _render_sft_prompt(template_key: str, **kwargs) -> str:
-    templates = en_prompt_template.get(template_key) or []
+def _render_sft_prompt(template_key: str, prompt_style: str = "specialized", **kwargs) -> str:
+    mode_map = {
+        "sft_user_interest": "user-interest",
+        "sft_item_feature": "item-feature",
+        "sft_joint": "user-interest-and-item-feature",
+    }
+    mode = mode_map.get(template_key)
+    if prompt_style == "controlled":
+        templates = en_prompt_template.get("sft_controlled_shared_prefix") or []
+    else:
+        templates = en_prompt_template.get(template_key) or []
     if not templates:
         raise KeyError(f"Missing prompt templates for {template_key}")
     parts = [
@@ -517,15 +526,11 @@ def _render_sft_prompt(template_key: str, **kwargs) -> str:
         str(kwargs.get("history", "")),
         str(kwargs.get("user_interest", "")),
         str(kwargs.get("item_feature", "")),
+        str(prompt_style or ""),
+        str(template_key or ""),
     ]
     index = _template_index(*parts, size=len(templates))
     prefix = _strip_existing_sft_blocks(templates[index].format(**kwargs))
-    mode_map = {
-        "sft_user_interest": "user-interest",
-        "sft_item_feature": "item-feature",
-        "sft_joint": "user-interest-and-item-feature",
-    }
-    mode = mode_map.get(template_key)
     if not mode:
         return prefix
     return _render_sft_block_prompt(prefix, mode, kwargs)
@@ -533,7 +538,7 @@ def _render_sft_prompt(template_key: str, **kwargs) -> str:
 
 def _strip_existing_sft_blocks(text: str) -> str:
     cleaned = re.sub(
-        r"(?is)\n*Return only:\s*answer:\s*<explanation>\s*$",
+        r"(?is)\n*(?:\[Output\]\s*)?Return only:\s*answer:\s*<explanation>\s*$",
         "",
         str(text or "").strip(),
     ).rstrip()
@@ -557,31 +562,50 @@ def _render_sft_block_prompt(prefix: str, mode: str, values: Dict[str, str]) -> 
     ]
     for key, _ in _controlled_sections(mode):
         parts.extend(["", f"[{label_map[key]}]", str(values.get(key, "")).strip()])
-    parts.extend(["", "Return only:", "answer: <explanation>"])
+    parts.extend(["", "[Output]", "Return only:", "answer: <explanation>"])
     return "\n".join(parts)
 
 
-def _build_user_interest_prompt(item_title: str, history_str: str, user_interest: str) -> str:
+def _build_user_interest_prompt(
+    item_title: str,
+    history_str: str,
+    user_interest: str,
+    prompt_style: str = "specialized",
+) -> str:
     return _render_sft_prompt(
         "sft_user_interest",
+        prompt_style=prompt_style,
         item_title=item_title,
         history=history_str,
         user_interest=user_interest,
     )
 
 
-def _build_item_feature_prompt(item_title: str, history_str: str, item_feature: str) -> str:
+def _build_item_feature_prompt(
+    item_title: str,
+    history_str: str,
+    item_feature: str,
+    prompt_style: str = "specialized",
+) -> str:
     return _render_sft_prompt(
         "sft_item_feature",
+        prompt_style=prompt_style,
         item_title=item_title,
         history=history_str,
         item_feature=item_feature,
     )
 
 
-def _build_joint_prompt(item_title: str, history_str: str, user_interest: str, item_feature: str) -> str:
+def _build_joint_prompt(
+    item_title: str,
+    history_str: str,
+    user_interest: str,
+    item_feature: str,
+    prompt_style: str = "specialized",
+) -> str:
     return _render_sft_prompt(
         "sft_joint",
+        prompt_style=prompt_style,
         item_title=item_title,
         history=history_str,
         user_interest=user_interest,
@@ -594,10 +618,19 @@ def _prompt_to_sft_fields(prompt: str) -> Dict[str, str]:
     if not text:
         return {"system": "", "instruction": "", "input": ""}
     lines = text.splitlines()
-    system = lines[0].strip() if lines else ""
+    if len(lines) >= 2 and lines[0].strip() == "[Task]":
+        system = "\n".join([lines[0].strip(), lines[1].strip()]).strip()
+        body = "\n".join(lines[2:]).strip()
+    else:
+        system = lines[0].strip() if lines else ""
+        body = "\n".join(lines[1:]).strip()
     system = re.sub(r"(?i)\bhigh-quality\s+", "", system).strip()
-    body = "\n".join(lines[1:]).strip()
-    body = re.sub(r"\n\s*Return only:\s*\n\s*answer:\s*<explanation>\s*$", "", body, flags=re.I).strip()
+    body = re.sub(
+        r"\n\s*(?:\[Output\]\s*)?Return only:\s*\n\s*answer:\s*<explanation>\s*$",
+        "",
+        body,
+        flags=re.I,
+    ).strip()
     markers = [
         "[Recommended item]",
         "[Recommended Item]",
@@ -1280,15 +1313,27 @@ def _merge_item_feature_maps(paths: List[str], max_chars: int) -> Dict[int, str]
     return out
 
 
-def _build_history_titles(user_hist: Dict[int, List[int]], user_id: int, item_id: int, meta_items: Dict[int, Dict], kept_items: set, max_history_items: int) -> str:
+def _build_history_titles(
+    user_hist: Dict[int, List[int]],
+    user_id: int,
+    item_id: int,
+    meta_items: Dict[int, Dict],
+    kept_items: set,
+    max_history_items: int,
+    keep_full_history: bool,
+) -> str:
     inters = user_hist.get(user_id, [])
-    try:
-        cut_pos = inters.index(item_id)
-    except ValueError:
-        cut_pos = len(inters)
+    if keep_full_history:
+        hist_source = inters
+    else:
+        try:
+            cut_pos = inters.index(item_id)
+        except ValueError:
+            cut_pos = len(inters)
+        hist_source = inters[:cut_pos]
     hist_items = [
         meta_items[cur_item_id]["title"]
-        for cur_item_id in inters[:cut_pos]
+        for cur_item_id in hist_source
         if (cur_item_id in meta_items) and (cur_item_id in kept_items)
     ]
     if max_history_items > 0:
@@ -1411,12 +1456,23 @@ def build_datasets(args):
             if not item_title:
                 continue
             history_str = _build_history_titles(
-                user_hist, user_id, item_id, meta_items, allowed_history_items, args.max_history_items
+                user_hist,
+                user_id,
+                item_id,
+                meta_items,
+                allowed_history_items,
+                args.max_history_items,
+                args.keep_full_history,
             )
             user_interest = user_interest_map.get(user_id, "")
             item_feature = item_feature_map.get(item_id, "")
             if ("user_interest" in target_kinds) and user_interest:
-                prompt = _build_user_interest_prompt(item_title, history_str, user_interest)
+                prompt = _build_user_interest_prompt(
+                    item_title,
+                    history_str,
+                    user_interest,
+                    prompt_style=args.sft_prompt_style,
+                )
                 sft_fields = _prompt_to_sft_fields(prompt)
                 user_interest_jobs.append(
                     {
@@ -1432,7 +1488,12 @@ def build_datasets(args):
                     }
                 )
             if ("item_feature" in target_kinds) and item_feature:
-                prompt = _build_item_feature_prompt(item_title, history_str, item_feature)
+                prompt = _build_item_feature_prompt(
+                    item_title,
+                    history_str,
+                    item_feature,
+                    prompt_style=args.sft_prompt_style,
+                )
                 sft_fields = _prompt_to_sft_fields(prompt)
                 item_feature_jobs.append(
                     {
@@ -1448,7 +1509,13 @@ def build_datasets(args):
                     }
                 )
             if ("joint" in target_kinds) and user_interest and item_feature:
-                prompt = _build_joint_prompt(item_title, history_str, user_interest, item_feature)
+                prompt = _build_joint_prompt(
+                    item_title,
+                    history_str,
+                    user_interest,
+                    item_feature,
+                    prompt_style=args.sft_prompt_style,
+                )
                 sft_fields = _prompt_to_sft_fields(prompt)
                 joint_jobs.append(
                     {
@@ -1627,6 +1694,13 @@ if __name__ == "__main__":
         ],
     )
     parser.add_argument("--text_infer_backend", type=str, default="api", choices=["api", "vllm", "template"])
+    parser.add_argument(
+        "--sft_prompt_style",
+        type=str,
+        default="specialized",
+        choices=["specialized", "controlled"],
+        help="Prompt family used to build SFT inputs.",
+    )
     parser.add_argument("--llm_batch_size", type=int, default=64)
     parser.add_argument("--input_only", action="store_true", default=False)
     parser.add_argument("--vllm_model_path", type=str, default="")
@@ -1648,6 +1722,7 @@ if __name__ == "__main__":
         default="/home/jingxin-wang/paper/explain_agent/code/module6/LLaMA-Factory/data",
     )
     parser.add_argument("--max_history_items", type=int, default=16)
+    parser.add_argument("--keep_full_history", action="store_true", default=False)
     args = parser.parse_args()
     _apply_dataset_paths(args)
     configure_local_vllm(

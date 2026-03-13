@@ -526,6 +526,7 @@ def _build_jobs(
     item_feature_map: Dict[int, str],
     max_history_items: int,
     recommended_item_topk: int,
+    keep_full_history: bool,
 ) -> Iterable[Dict]:
     topk = max(1, min(10, int(recommended_item_topk)))
     for user_id in kept_users_sorted:
@@ -533,7 +534,7 @@ def _build_jobs(
         if not items:
             continue
 
-        user_hist_no_last = items[:-1]
+        user_hist_no_last = items if keep_full_history else items[:-1]
         last_item_id = items[-1] if items else None
 
         user_hist_no_last_titles = [
@@ -736,6 +737,7 @@ def get_explain(args):
                 item_feature_map,
                 args.max_history_items,
                 args.recommended_item_topk,
+                args.keep_full_history,
             )
         )
         _write_prompt_dump(prompt_file, jobs, prompt_cols)
@@ -889,6 +891,7 @@ if __name__ == "__main__":
         default=16,
         help="历史交互标题最多保留多少条（默认 16，避免 prompt 过长）",
     )
+    parser.add_argument("--keep_full_history", action="store_true", default=False)
     parser.add_argument(
         "--max_user_interest_chars",
         type=int,

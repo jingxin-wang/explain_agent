@@ -188,6 +188,7 @@ def _build_jobs(
     meta_items: Dict[int, Dict],
     max_history_items: int,
     recommended_item_topk: int,
+    keep_full_history: bool,
 ) -> Iterable[Dict]:
     topk = max(1, min(10, int(recommended_item_topk)))
     for user_id in kept_users_sorted:
@@ -195,7 +196,7 @@ def _build_jobs(
         if not items:
             continue
 
-        user_hist_no_last = items[:-1]
+        user_hist_no_last = items if keep_full_history else items[:-1]
         last_item_id = items[-1] if items else None
 
         user_hist_no_last_titles = [
@@ -382,6 +383,7 @@ def get_explain(args):
                 meta_items,
                 args.max_history_items,
                 args.recommended_item_topk,
+                args.keep_full_history,
             )
         )
         _write_prompt_dump(prompt_file, jobs, prompt_cols)
@@ -467,6 +469,7 @@ if __name__ == "__main__":
     parser.add_argument("--num_workers", type=int, default=32)
     parser.add_argument("--prompt_type", type=str, default="specialized", choices=["specialized", "controlled"])
     parser.add_argument("--max_history_items", type=int, default=30)
+    parser.add_argument("--keep_full_history", action="store_true", default=False)
     parser.add_argument("--meta_item_file", type=str, default="data/meta_item.csv")
     parser.add_argument("--history_file", type=str, default="data/history.csv")
     parser.add_argument("--recommendation_file", type=str, default="data/amazon_industrial_and_scientific_top10.txt")

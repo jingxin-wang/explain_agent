@@ -193,6 +193,114 @@ python main_user-interest-and-item-feature.py \
   --vllm_batch_size 256 \
   --output_dir "$OUTPUT_DIR"
 
+## 全微调模型+没有上下文
+
+cd /home/jingxin-wang/paper/explain_agent/code/module6/explain
+
+DATASET=Movies_and_TV
+USER_TOP_PCT=0.1
+SUBSET_STRATEGY=hybrid
+RECOMMENDED_ITEM_TOPK=2
+VLLM_MODEL_PATH="/home/jingxin-wang/paper/explain_agent/code/module6/LLaMA-Factory/models/explain_agent/user-interest-and-item-feature/$DATASET/${USER_TOP_PCT}+top${RECOMMENDED_ITEM_TOPK}/merged"
+OUTPUT_DIR="outputs/$DATASET/${USER_TOP_PCT}+top${RECOMMENDED_ITEM_TOPK}/full-only"
+
+python main_history-only.py \
+  --dataset "$DATASET" \
+  --user_top_pct "$USER_TOP_PCT" \
+  --subset_strategy "$SUBSET_STRATEGY" \
+  --recommended_item_topk "$RECOMMENDED_ITEM_TOPK" \
+  --prompt_type controlled \
+  --num_generations 2 \
+  --text_infer_backend vllm \
+  --vllm_model_path "$VLLM_MODEL_PATH" \
+  --vllm_gpu_memory_utilization 0.85 \
+  --vllm_max_model_len 4096 \
+  --vllm_max_num_seqs 256 \
+  --vllm_max_new_tokens 2048 \
+  --vllm_batch_size 256 \
+  --output_dir "$OUTPUT_DIR"
+
+## 全微调模型+用户兴趣
+
+cd /home/jingxin-wang/paper/explain_agent/code/module6/explain
+
+DATASET=Movies_and_TV
+USER_TOP_PCT=0.1
+SUBSET_STRATEGY=hybrid
+RECOMMENDED_ITEM_TOPK=2
+VLLM_MODEL_PATH="/home/jingxin-wang/paper/explain_agent/code/module6/LLaMA-Factory/models/explain_agent/user-interest-and-item-feature/$DATASET/${USER_TOP_PCT}+top${RECOMMENDED_ITEM_TOPK}/merged"
+OUTPUT_DIR="outputs/$DATASET/${USER_TOP_PCT}+top${RECOMMENDED_ITEM_TOPK}/full-user-interest"
+
+python main_user-interest.py \
+  --dataset "$DATASET" \
+  --user_top_pct "$USER_TOP_PCT" \
+  --subset_strategy "$SUBSET_STRATEGY" \
+  --recommended_item_topk "$RECOMMENDED_ITEM_TOPK" \
+  --prompt_type controlled \
+  --num_generations 2 \
+  --text_infer_backend vllm \
+  --vllm_model_path "$VLLM_MODEL_PATH" \
+  --vllm_gpu_memory_utilization 0.85 \
+  --vllm_max_model_len 4096 \
+  --vllm_max_num_seqs 256 \
+  --vllm_max_new_tokens 2048 \
+  --vllm_batch_size 256 \
+  --output_dir "$OUTPUT_DIR"
+
+## 全微调模型+物品特征
+
+cd /home/jingxin-wang/paper/explain_agent/code/module6/explain
+
+DATASET=Movies_and_TV
+USER_TOP_PCT=0.1
+SUBSET_STRATEGY=hybrid
+RECOMMENDED_ITEM_TOPK=2
+VLLM_MODEL_PATH="/home/jingxin-wang/paper/explain_agent/code/module6/LLaMA-Factory/models/explain_agent/user-interest-and-item-feature/$DATASET/${USER_TOP_PCT}+top${RECOMMENDED_ITEM_TOPK}/merged"
+OUTPUT_DIR="outputs/$DATASET/${USER_TOP_PCT}+top${RECOMMENDED_ITEM_TOPK}/full-item-feature"
+
+python main_item-feature.py \
+  --dataset "$DATASET" \
+  --user_top_pct "$USER_TOP_PCT" \
+  --subset_strategy "$SUBSET_STRATEGY" \
+  --recommended_item_topk "$RECOMMENDED_ITEM_TOPK" \
+  --prompt_type controlled \
+  --num_generations 2 \
+  --text_infer_backend vllm \
+  --vllm_model_path "$VLLM_MODEL_PATH" \
+  --vllm_gpu_memory_utilization 0.85 \
+  --vllm_max_model_len 4096 \
+  --vllm_max_num_seqs 256 \
+  --vllm_max_new_tokens 2048 \
+  --vllm_batch_size 256 \
+  --output_dir "$OUTPUT_DIR"
+
+## 全微调模型+用户兴趣+物品特征
+
+cd /home/jingxin-wang/paper/explain_agent/code/module6/explain
+
+DATASET=Movies_and_TV
+USER_TOP_PCT=0.1
+SUBSET_STRATEGY=hybrid
+RECOMMENDED_ITEM_TOPK=2
+VLLM_MODEL_PATH="/home/jingxin-wang/paper/explain_agent/code/module6/LLaMA-Factory/models/explain_agent/user-interest-and-item-feature/$DATASET/${USER_TOP_PCT}+top${RECOMMENDED_ITEM_TOPK}/merged"
+OUTPUT_DIR="outputs/$DATASET/${USER_TOP_PCT}+top${RECOMMENDED_ITEM_TOPK}/full-user-interest-and-item-feature"
+
+python main_user-interest-and-item-feature.py \
+  --dataset "$DATASET" \
+  --user_top_pct "$USER_TOP_PCT" \
+  --subset_strategy "$SUBSET_STRATEGY" \
+  --recommended_item_topk "$RECOMMENDED_ITEM_TOPK" \
+  --prompt_type controlled \
+  --num_generations 2 \
+  --text_infer_backend vllm \
+  --vllm_model_path "$VLLM_MODEL_PATH" \
+  --vllm_gpu_memory_utilization 0.85 \
+  --vllm_max_model_len 4096 \
+  --vllm_max_num_seqs 256 \
+  --vllm_max_new_tokens 2048 \
+  --vllm_batch_size 256 \
+  --output_dir "$OUTPUT_DIR"
+
 # 评估
 
 ## lexical
@@ -320,3 +428,48 @@ python batch_eval_metric_group.py \
   --eval_root "$EVAL_ROOT" \
   --subset_tag "$TAG"
 
+# 对比
+
+cd /home/jingxin-wang/paper/explain_agent
+
+DATASET=Movies_and_TV
+USER_TOP_PCT=0.1
+RECOMMENDED_ITEM_TOPK=2
+TAG="${USER_TOP_PCT}+top${RECOMMENDED_ITEM_TOPK}"
+EVAL_ROOT="code/module6/explain/evaluate-result/$DATASET"
+
+## lexical
+python code/module6/explain/compare_model_quality.py \
+  --dataset "$DATASET" \
+  --eval_root "$EVAL_ROOT" \
+  --subset_tag "$TAG" \
+  --metric_group lexical \
+  --output_csv "$EVAL_ROOT/$TAG/compare/lexical/model_quality_comparison.csv" \
+  --output_plot_dir "$EVAL_ROOT/$TAG/compare/lexical"
+
+## llm
+python code/module6/explain/compare_model_quality.py \
+  --dataset "$DATASET" \
+  --eval_root "$EVAL_ROOT" \
+  --subset_tag "$TAG" \
+  --metric_group llm \
+  --output_csv "$EVAL_ROOT/$TAG/compare/llm/model_quality_comparison.csv" \
+  --output_plot_dir "$EVAL_ROOT/$TAG/compare/llm"
+
+## semantic
+python code/module6/explain/compare_model_quality.py \
+  --dataset "$DATASET" \
+  --eval_root "$EVAL_ROOT" \
+  --subset_tag "$TAG" \
+  --metric_group semantic \
+  --output_csv "$EVAL_ROOT/$TAG/compare/semantic/model_quality_comparison.csv" \
+  --output_plot_dir "$EVAL_ROOT/$TAG/compare/semantic"
+
+## other
+python code/module6/explain/compare_model_quality.py \
+  --dataset "$DATASET" \
+  --eval_root "$EVAL_ROOT" \
+  --subset_tag "$TAG" \
+  --metric_group other \
+  --output_csv "$EVAL_ROOT/$TAG/compare/other/model_quality_comparison.csv" \
+  --output_plot_dir "$EVAL_ROOT/$TAG/compare/other"
