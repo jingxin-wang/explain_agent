@@ -180,24 +180,20 @@ def _sort_key(row: Dict[str, float]) -> Tuple[float, float, float]:
 
 def _plot_order_key(row: Dict[str, float]) -> Tuple[int, str]:
     """Fixed order for plotting:
-    1) context
-    2) finetune
-    3) finetune-and-context
+    1) base
+    2) full
     and within each group:
-    history-only -> user-interest -> item-feature -> user-interest-and-item-feature
+    only -> user-interest -> item-feature -> user-interest-and-item-feature
     """
     s = str(row.get("source_dir", "")).lower()
-
-    if s.startswith("context/"):
+    if "/base-" in s or s.startswith("base-"):
         group_p = 0
-    elif s.startswith("finetune/"):
+    elif "/full-" in s or s.startswith("full-"):
         group_p = 1
-    elif s.startswith("finetune-and-context/"):
-        group_p = 2
     else:
         group_p = 9
 
-    if "history-only" in s or "only-history" in s or "base" in s or "context-only" in s:
+    if "only" in s:
         model_p = 0
     elif "user-interest-and-item-feature" in s:
         model_p = 3
@@ -208,6 +204,29 @@ def _plot_order_key(row: Dict[str, float]) -> Tuple[int, str]:
     else:
         model_p = 9
     return (group_p, model_p, s)
+
+
+def _display_label(source_dir: str) -> str:
+    parts = [p for p in str(source_dir or "").replace("\\", "/").split("/") if p]
+    filtered = [p for p in parts if p not in {"lexical", "llm", "semantic", "other", "gptscore"}]
+    if filtered:
+        return filtered[-1]
+    return str(source_dir or "")
+
+
+def _generation_span_label(rows: List[Dict[str, float]]) -> str:
+    vals = []
+    for row in rows:
+        v = row.get("num_generations", math.nan)
+        if isinstance(v, float) and not math.isnan(v):
+            vals.append(int(round(v)))
+    if not vals:
+        return "Gen Mean"
+    lo = min(vals)
+    hi = max(vals)
+    if lo == hi:
+        return f"Gen1-{lo} Mean" if lo > 1 else "Gen1 Mean"
+    return f"Gen{lo}-{hi} Mean"
 
 
 def _build_series_colors(rows: List[Dict[str, float]]) -> Dict[str, str]:
@@ -236,6 +255,12 @@ def _fmt(v) -> str:
             return ""
         return f"{v:.4f}"
     return str(v)
+
+
+def _has_value(v) -> bool:
+    if isinstance(v, float):
+        return not math.isnan(v)
+    return str(v).strip() != ""
 
 
 def main():
@@ -477,8 +502,10 @@ def main():
     os.makedirs(output_plot_dir, exist_ok=True)
     saved_plots = 0
 
-    labels = [str(r.get("source_dir", "")) for r in rows]
+    labels = [_display_label(str(r.get("source_dir", ""))) for r in rows]
     x = list(range(len(labels)))
+    title_prefix = f"{args.dataset} | {args.subset_tag} | {args.metric_group}"
+    gen_span = _generation_span_label(rows)
 
     plt.figure(figsize=(max(12, len(core_metrics) * 0.8), max(6, len(rows) * 1.2)))
     mx = list(range(len(core_metrics)))
@@ -488,10 +515,16 @@ def main():
             v = r.get(metric, math.nan)
             vals.append(math.nan if (isinstance(v, float) and math.isnan(v)) else float(v))
         source = str(r.get("source_dir", ""))
-        plt.scatter(mx, vals, s=55, label=source, color=series_colors.get(source, "#1f77b4"))
+        plt.scatter(
+            mx,
+            vals,
+            s=55,
+            label=_display_label(source),
+            color=series_colors.get(source, "#1f77b4"),
+        )
     plt.xticks(mx, core_metrics, rotation=30, ha="right")
     plt.ylabel("Metric Value")
-    plt.title("All Metrics Comparison (Gen1-5 Mean)")
+    plt.title(f"All Metrics Comparison | {title_prefix} | {gen_span}")
     plt.grid(alpha=0.3)
     plt.legend(loc="best", fontsize=9)
     plt.tight_layout()
@@ -510,10 +543,11 @@ def main():
 
         plt.figure(figsize=(max(10, len(labels) * 2.4), 5))
         colors = [series_colors.get(label, "#1f77b4") for label in labels]
+        colors = [series_colors.get(str(r.get("source_dir", "")), "#1f77b4") for r in rows]
         plt.scatter(x, vals, s=55, c=colors)
         plt.xticks(x, labels, rotation=20, ha="right")
         plt.ylabel(metric)
-        plt.title(f"Model Comparison by {metric} (Gen1-5 Mean)")
+        plt.title(f"Model Comparison by {metric} | {title_prefix} | {gen_span}")
         plt.grid(alpha=0.3)
         plt.tight_layout()
 
@@ -527,14 +561,20 @@ def main():
     print(f"[OK] Saved: {output_csv}")
     print(f"[OK] Saved grouped line plots ({args.metric_group}): {saved_plots} -> {output_plot_dir}")
     print("")
-    print("Top by Overall:")
-    for i, r in enumerate(rows[:10], start=1):
-        print(
-            f"{i:>2}. {r.get('source_dir', '')} | "
-            f"Overall={_fmt(r.get('Overall', math.nan))} | "
-            f"BLEURT={_fmt(r.get('BLEURT', math.nan))} | "
-            f"BERTScore-F1={_fmt(r.get('BERTScore-F1', math.nan))}"
-        )
+    display_rows = rows[:10]
+    if any(_has_value(r.get("Overall", math.nan)) for r in display_rows):
+        print("Top by Overall:")
+    else:
+        print("Top models:")
+    for i, r in enumerate(display_rows, start=1):
+        parts = [f"{i:>2}. {r.get('source_dir', '')}"]
+        if _has_value(r.get("Overall", math.nan)):
+            parts.append(f"Overall={_fmt(r.get('Overall', math.nan))}")
+        if _has_value(r.get("BLEURT", math.nan)):
+            parts.append(f"BLEURT={_fmt(r.get('BLEURT', math.nan))}")
+        if _has_value(r.get("BERTScore-F1", math.nan)):
+            parts.append(f"BERTScore-F1={_fmt(r.get('BERTScore-F1', math.nan))}")
+        print(" | ".join(parts))
 
 
 if __name__ == "__main__":

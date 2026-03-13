@@ -19,6 +19,9 @@ from call_llm_local import (
     is_local_vllm_enabled,
     warmup_local_vllm,
 )
+from artifact_locator import resolve_module2_output_prefix, resolve_module3_output_prefix
+from explain_prompt_template import en_prompt_template
+from explain_prompt_renderer import _controlled_sections
 from summary_utils import format_item_feature_summary, format_user_preference_summary
 
 
@@ -152,7 +155,14 @@ def _apply_dataset_paths(args):
         "text_attribute_feature_prefix",
         "num_attribute_feature_prefix",
     ]:
-        setattr(args, key, _resolve_external_output_path(getattr(args, key), args.dataset))
+        value = _resolve_external_output_path(getattr(args, key), args.dataset)
+        if key in ["user_interest_prefix", "review_interest_prefix", "history_interest_prefix"]:
+            value = resolve_module2_output_prefix(value, args.dataset, args.user_top_pct)
+        else:
+            value = resolve_module3_output_prefix(
+                value, args.dataset, args.user_top_pct, args.recommended_item_topk
+            )
+        setattr(args, key, value)
     args.item_feature_files = [
         _resolve_external_output_path(path, args.dataset)
         for path in (args.item_feature_files or [])
@@ -169,6 +179,12 @@ def _apply_dataset_paths(args):
         _with_dataset_subdir(pattern, args.dataset)
         for pattern in (args.joint_explain_patterns or [])
     ]
+    base_output_dir = str(getattr(args, "output_dir", "") or "").strip()
+    exp_tag = f"{args.user_top_pct}+top{args.recommended_item_topk}"
+    if base_output_dir:
+        normalized = os.path.normpath(base_output_dir)
+        if os.path.basename(normalized) != exp_tag:
+            args.output_dir = os.path.join(base_output_dir, exp_tag)
 
 
 def _clip_text(text: str, max_chars: int) -> str:
@@ -492,90 +508,84 @@ def _extract_answer(text: str) -> str:
     return s.strip().strip("\"'")
 
 
+def _render_sft_prompt(template_key: str, **kwargs) -> str:
+    templates = en_prompt_template.get(template_key) or []
+    if not templates:
+        raise KeyError(f"Missing prompt templates for {template_key}")
+    parts = [
+        str(kwargs.get("item_title", "")),
+        str(kwargs.get("history", "")),
+        str(kwargs.get("user_interest", "")),
+        str(kwargs.get("item_feature", "")),
+    ]
+    index = _template_index(*parts, size=len(templates))
+    prefix = _strip_existing_sft_blocks(templates[index].format(**kwargs))
+    mode_map = {
+        "sft_user_interest": "user-interest",
+        "sft_item_feature": "item-feature",
+        "sft_joint": "user-interest-and-item-feature",
+    }
+    mode = mode_map.get(template_key)
+    if not mode:
+        return prefix
+    return _render_sft_block_prompt(prefix, mode, kwargs)
+
+
+def _strip_existing_sft_blocks(text: str) -> str:
+    cleaned = re.sub(
+        r"(?is)\n*Return only:\s*answer:\s*<explanation>\s*$",
+        "",
+        str(text or "").strip(),
+    ).rstrip()
+    marker = re.search(r"(?im)^\s*(?:\[Recommended Item\]|\[Recommended item\]|Recommended item\s*:)\s*", cleaned)
+    if marker:
+        cleaned = cleaned[:marker.start()].rstrip()
+    return cleaned
+
+
+def _render_sft_block_prompt(prefix: str, mode: str, values: Dict[str, str]) -> str:
+    label_map = {
+        "history": "User history",
+        "user_interest": "User preference evidence",
+        "item_feature": "Item feature evidence",
+    }
+    parts = [
+        prefix,
+        "",
+        "[Recommended item]",
+        str(values.get("item_title", "")).strip(),
+    ]
+    for key, _ in _controlled_sections(mode):
+        parts.extend(["", f"[{label_map[key]}]", str(values.get(key, "")).strip()])
+    parts.extend(["", "Return only:", "answer: <explanation>"])
+    return "\n".join(parts)
+
+
 def _build_user_interest_prompt(item_title: str, history_str: str, user_interest: str) -> str:
-    return (
-        "You are writing a high-quality recommendation explanation.\n"
-        "Use only the evidence below. Do not invent details.\n"
-        "Ignore empty, missing, or uninformative fields.\n\n"
-        "Write a detailed English explanation of why this item matches the user.\n"
-        "Refer to the user directly as \"the user\".\n"
-        "User preference evidence is the most important evidence in this explanation.\n"
-        "The explanation must explicitly connect the recommendation to the provided user preference evidence whenever that evidence is informative.\n"
-        "Do not rely mainly on generic history patterns when clear user preference evidence is available.\n"
-        "If the user-side evidence is weak, narrow, or mismatched, keep the explanation conservative instead of forcing a connection.\n"
-        "It is acceptable to explicitly say that the item is not a strong match for the user when the provided user preference evidence does not support the recommendation.\n"
-        "Do not turn a mismatch into a positive recommendation by using generic praise such as high-quality, versatile, useful, or excellent choice unless the evidence clearly supports that fit.\n"
-        "When the evidence does not support a good match, explain the mismatch directly and briefly rather than inventing a favorable rationale.\n"
-        "Integrate the matching analysis naturally into the explanation.\n"
-        "You may use more than one paragraph when it makes the explanation clearer.\n"
-        "Use concrete wording, reuse supported evidence terms, and avoid boilerplate, unsupported analogies, unsupported traits, and repetition.\n\n"
-        f"Recommended item: \"{item_title}\"\n"
-        "User history:\n"
-        f"{history_str}\n"
-        "User preference evidence:\n"
-        f"{user_interest}\n\n"
-        "Return only:\n"
-        "answer: <explanation>"
+    return _render_sft_prompt(
+        "sft_user_interest",
+        item_title=item_title,
+        history=history_str,
+        user_interest=user_interest,
     )
 
 
 def _build_item_feature_prompt(item_title: str, history_str: str, item_feature: str) -> str:
-    return (
-        "You are writing a high-quality recommendation explanation.\n"
-        "Use only the evidence below. Do not invent details.\n"
-        "Ignore empty, missing, or uninformative fields.\n\n"
-        "Write a detailed English explanation of why this item matches the user.\n"
-        "Refer to the user directly as \"the user\".\n"
-        "Use the item-side evidence as the primary anchor.\n"
-        "Do not write a generic product description or a generic sales pitch.\n"
-        "The explanation must connect the item features to why the item is suitable, useful, or appealing for the user.\n"
-        "Do not merely list item traits without explaining their user-side value.\n"
-        "If the available history provides only weak support, keep the explanation modest instead of overstating the fit.\n"
-        "When the item feature evidence contains different kinds of item traits, you may describe them in separate paragraphs or sections.\n"
-        "Integrate the matching analysis naturally into the explanation.\n"
-        "You may use more than one paragraph when it makes the explanation clearer.\n"
-        "Use concrete wording, reuse supported evidence terms, and avoid boilerplate, unsupported analogies, unsupported traits, and repetition.\n\n"
-        f"Recommended item: \"{item_title}\"\n"
-        "User history:\n"
-        f"{history_str}\n"
-        "Item feature evidence:\n"
-        f"{item_feature}\n\n"
-        "Return only:\n"
-        "answer: <explanation>"
+    return _render_sft_prompt(
+        "sft_item_feature",
+        item_title=item_title,
+        history=history_str,
+        item_feature=item_feature,
     )
 
 
 def _build_joint_prompt(item_title: str, history_str: str, user_interest: str, item_feature: str) -> str:
-    return (
-        "You are writing a high-quality recommendation explanation.\n"
-        "Use only the evidence below. Do not invent details.\n"
-        "Ignore empty, missing, or uninformative fields.\n\n"
-        "User preference evidence and item feature evidence are the most important evidence. You should prioritize them over generic wording.\n\n"
-        "Write a detailed English explanation of why this item matches the user.\n"
-        "Refer to the user directly as \"the user\".\n"
-        "The explanation should explicitly ground itself in both user-side evidence and item-side evidence whenever both are informative.\n"
-        "Do not let the explanation collapse into an item-only description when meaningful user preference evidence is available.\n"
-        "When both evidence sources are informative, mention at least one concrete user-side cue and at least one concrete item-side cue, and explain how they connect.\n"
-        "If the user-side evidence is weak or mismatched, do not force a connection; state that the user-side support is limited and rely on the supported item-side evidence instead.\n"
-        "If neither the user preference evidence nor the item feature evidence supports a convincing match, it is acceptable to explicitly say that the item is not a strong match for the user.\n"
-        "Do not turn a mismatch into a positive recommendation by using generic praise such as high-quality, versatile, useful, or excellent choice unless the evidence clearly supports that fit.\n"
-        "When the evidence is weak or conflicting, explain the mismatch directly rather than inventing a favorable rationale.\n"
-        "Do not merely rewrite the item feature evidence as a generic product description.\n"
-        "Do not use vague user claims such as the user values quality, reliability, convenience, or versatility unless those claims are directly supported by the provided user preference evidence.\n"
-        "If the user-side evidence is unavailable or not informative, make that limitation explicit instead of pretending that both sides support the recommendation equally.\n"
-        "When the item feature evidence contains different kinds of item traits, you may describe them in separate paragraphs or sections.\n"
-        "Integrate the matching analysis naturally into the explanation.\n"
-        "You may use more than one paragraph when it makes the explanation clearer.\n"
-        "Use concrete wording, reuse supported evidence terms, and avoid boilerplate, unsupported analogies, unsupported traits, and repetition.\n\n"
-        f"Recommended item: \"{item_title}\"\n"
-        "User history:\n"
-        f"{history_str}\n"
-        "User preference evidence:\n"
-        f"{user_interest}\n"
-        "Item feature evidence:\n"
-        f"{item_feature}\n\n"
-        "Return only:\n"
-        "answer: <explanation>"
+    return _render_sft_prompt(
+        "sft_joint",
+        item_title=item_title,
+        history=history_str,
+        user_interest=user_interest,
+        item_feature=item_feature,
     )
 
 
@@ -589,6 +599,8 @@ def _prompt_to_sft_fields(prompt: str) -> Dict[str, str]:
     body = "\n".join(lines[1:]).strip()
     body = re.sub(r"\n\s*Return only:\s*\n\s*answer:\s*<explanation>\s*$", "", body, flags=re.I).strip()
     markers = [
+        "[Recommended item]",
+        "[Recommended Item]",
         'Recommended item: "',
         "Recommended item:",
     ]
@@ -1221,6 +1233,10 @@ def _feature_source_name(path: str) -> str:
     return name or "feature"
 
 
+def _feature_source_label(source: str) -> str:
+    return str(source or "feature").replace("_", " ")
+
+
 def _load_item_feature_source_maps(paths: List[str], max_chars: int) -> Dict[int, Dict[str, str]]:
     merged: Dict[int, Dict[str, str]] = {}
     for path in paths:
@@ -1243,7 +1259,10 @@ def _merge_item_feature_maps(paths: List[str], max_chars: int) -> Dict[int, str]
         single = _load_single_item_feature_map(path, 0)
         for item_id, text in single.items():
             merged.setdefault(item_id, [])
-            merged[item_id].append(f"{source} feature: {format_item_feature_summary(text, max_chars_per_source=0)}")
+            merged[item_id].append(
+                f"{_feature_source_label(source)} feature: "
+                f"{format_item_feature_summary(text, max_chars_per_source=0)}"
+            )
     out = {}
     for item_id, parts in merged.items():
         cleaned_parts = []
@@ -1274,7 +1293,10 @@ def _build_history_titles(user_hist: Dict[int, List[int]], user_id: int, item_id
     ]
     if max_history_items > 0:
         hist_items = hist_items[-max_history_items:]
-    return str(hist_items)
+    cleaned = [str(title or "").strip() for title in hist_items if str(title or "").strip()]
+    if not cleaned:
+        return "N/A"
+    return "\n".join(f"{idx}. {title}" for idx, title in enumerate(cleaned, start=1))
 
 
 def _append_example(container: List[Dict], instruction: str, system: str, input_text: str, output_text: str):

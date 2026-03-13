@@ -345,6 +345,3 @@ attribute_refine：
 
 [Metadata Summary]
 {raw_text_feature}
-
-
-# 6. attribute

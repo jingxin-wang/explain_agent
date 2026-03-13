@@ -1,7 +1,7 @@
 import argparse
-import glob
 import math
 import os
+import random
 import re
 from collections import Counter
 from typing import Dict, Iterable, List
@@ -9,6 +9,11 @@ from typing import Dict, Iterable, List
 import pandas as pd
 from tqdm import tqdm
 
+from explain_prompt_template import en_prompt_template
+from artifact_locator import (
+    module2_review_interest_candidates,
+    module3_item_feature_candidates,
+)
 from call_llm_local import (
     call_llm_no_image_batch,
     close_local_vllm,
@@ -77,24 +82,6 @@ def _resolve_recommendation_file(path: str, dataset: str) -> str:
     return p
 
 
-def _pick_latest_csv(pattern: str) -> str:
-    matches = [path for path in glob.glob(pattern) if os.path.isfile(path)]
-    if not matches:
-        return ""
-
-    def sort_key(path: str):
-        name = os.path.basename(path)
-        nums = [int(x) for x in re.findall(r"(\d+)", name)]
-        return (nums[-1] if nums else -1, name)
-
-    matches.sort(key=sort_key)
-    return matches[-1]
-
-
-def _pick_latest_points_csv(pattern: str) -> str:
-    return _pick_latest_csv(pattern)
-
-
 def _auto_fill_user_interest_files(args) -> None:
     if args.user_interest_file or args.user_interest_files:
         return
@@ -102,10 +89,7 @@ def _auto_fill_user_interest_files(args) -> None:
     base_dir = os.path.normpath(
         os.path.join(os.path.dirname(__file__), "..", "..", "module2", "output", args.dataset)
     )
-    candidates = [
-        _pick_latest_points_csv(os.path.join(base_dir, "review_interest_*_points.csv")),
-        _pick_latest_csv(os.path.join(base_dir, "review_interest_*.csv")),
-    ]
+    candidates = module2_review_interest_candidates(base_dir, args.user_top_pct)
     args.user_interest_files = [path for path in candidates if path]
 
 
@@ -116,11 +100,7 @@ def _auto_fill_item_feature_files(args) -> None:
     base_dir = os.path.normpath(
         os.path.join(os.path.dirname(__file__), "..", "..", "module3", "output", args.dataset)
     )
-    candidates = [
-        _pick_latest_csv(os.path.join(base_dir, "review_feature_*.csv")),
-        _pick_latest_csv(os.path.join(base_dir, "image_feature_*.csv")),
-        _pick_latest_csv(os.path.join(base_dir, "text_attribute_feature*.csv")),
-    ]
+    candidates = module3_item_feature_candidates(base_dir, args.user_top_pct, args.recommended_item_topk)
     args.item_feature_files = [path for path in candidates if path]
 
 
@@ -145,43 +125,8 @@ def _apply_dataset_paths(args):
         ]
 
 
-JOINT_BALANCED_PROMPT_TEMPLATE = """You are writing a high-quality recommendation explanation.
-Use only the evidence below. Do not invent details.
-Ignore empty, missing, or uninformative fields.
-
-User preference evidence and item feature evidence are the most important evidence. You should prioritize them over generic wording.
-
-Write a detailed English explanation of why this item matches the user.
-Refer to the user directly as "the user".
-The explanation should explicitly ground itself in both user-side evidence and item-side evidence whenever both are informative.
-Do not let the explanation collapse into an item-only description when meaningful user preference evidence is available.
-When both evidence sources are informative, mention at least one concrete user-side cue and at least one concrete item-side cue, and explain how they connect.
-If the user-side evidence is weak or mismatched, do not force a connection; state that the user-side support is limited and rely on the supported item-side evidence instead.
-If the user-side evidence is unavailable or not informative, make that limitation explicit instead of pretending that both sides support the recommendation equally.
-If neither the user preference evidence nor the item feature evidence supports a convincing match, it is acceptable to explicitly say that the item is not a strong match for the user.
-Do not turn a mismatch into a positive recommendation by using generic praise such as high-quality, versatile, useful, or excellent choice unless the evidence clearly supports that fit.
-Do not merely rewrite the item feature evidence as a generic product description.
-Do not use vague user claims such as the user values quality, reliability, convenience, or versatility unless those claims are directly supported by the provided user preference evidence.
-When the evidence is weak or conflicting, explain the mismatch directly rather than inventing a favorable rationale.
-When the item feature evidence contains different kinds of item traits, you may describe them in separate paragraphs or sections.
-Integrate the matching analysis naturally into the explanation.
-You may use more than one paragraph when it makes the explanation clearer.
-Use concrete wording, reuse supported evidence terms, and avoid boilerplate, unsupported analogies, unsupported traits, and repetition.
-
-Recommended item: "{item_title}"
-User history:
-{history}
-User preference evidence:
-{user_interest}
-Item feature evidence:
-{item_feature}
-
-Return only:
-answer: <explanation>"""
-
-
 def _get_prompt_template() -> str:
-    return JOINT_BALANCED_PROMPT_TEMPLATE
+    return random.choice(en_prompt_template["pseudo_gold_joint"])
 
 
 def extract_answer(text: str) -> str:
@@ -457,14 +402,32 @@ def _load_item_feature_map(path: str, max_chars: int) -> Dict[int, str]:
     return out
 
 
+def _feature_source_name(path: str) -> str:
+    name = os.path.splitext(os.path.basename(str(path or "")))[0].lower()
+    if "review" in name:
+        return "review"
+    if "image" in name:
+        return "image"
+    if "text_attribute" in name or "text_feature" in name or "attribute" in name:
+        return "text_attribute"
+    return name or "feature"
+
+
+def _feature_source_label(source: str) -> str:
+    return str(source or "feature").replace("_", " ")
+
+
 def _merge_item_feature_maps(paths: List[str], max_chars: int) -> Dict[int, str]:
     merged = {}
     for path in paths:
-        source = os.path.basename(path).split("_feature")[0]
+        source = _feature_source_name(path)
         single_map = _load_item_feature_map(path, 0)
         for item_id, text in single_map.items():
             merged.setdefault(item_id, [])
-            merged[item_id].append(f"{source} feature: {format_item_feature_summary(text, max_chars_per_source=0)}")
+            merged[item_id].append(
+                f"{_feature_source_label(source)} feature: "
+                f"{format_item_feature_summary(text, max_chars_per_source=0)}"
+            )
     out = {}
     for item_id, parts in merged.items():
         cleaned_parts = []
@@ -494,6 +457,62 @@ def _default_prompt_output_file(output_file: str) -> str:
     return f"{root}_prompts{ext}"
 
 
+def _format_history_block(history_titles: List[str]) -> str:
+    cleaned = [str(title or "").strip() for title in history_titles if str(title or "").strip()]
+    if not cleaned:
+        return "N/A"
+    return "\n".join(f"{idx}. {title}" for idx, title in enumerate(cleaned, start=1))
+
+
+def _strip_existing_pseudo_gold_blocks(text: str) -> str:
+    cleaned = re.sub(
+        r"(?is)\n*Return only:\s*answer:\s*<explanation>\s*$",
+        "",
+        str(text or "").strip(),
+    ).rstrip()
+    marker = re.search(r"(?im)^\s*(?:\[Recommended Item\]|\[Recommended item\]|Recommended item\s*:)\s*", cleaned)
+    if marker:
+        cleaned = cleaned[:marker.start()].rstrip()
+    return cleaned
+
+
+def _render_pseudo_gold_prompt(
+    prompt_template: str,
+    *,
+    item_title: str,
+    history: str,
+    user_interest: str,
+    item_feature: str,
+) -> str:
+    prefix = _strip_existing_pseudo_gold_blocks(
+        prompt_template.format(
+            item_title=item_title,
+            history=history,
+            user_interest=user_interest,
+            item_feature=item_feature,
+        )
+    )
+    parts = [
+        prefix,
+        "",
+        "[Recommended item]",
+        str(item_title).strip(),
+        "",
+        "[User history]",
+        str(history).strip(),
+        "",
+        "[User preference evidence]",
+        str(user_interest).strip(),
+        "",
+        "[Item feature evidence]",
+        str(item_feature).strip(),
+        "",
+        "Return only:",
+        "answer: <explanation>",
+    ]
+    return "\n".join(parts)
+
+
 def _build_jobs(
     kept_users_sorted: List[int],
     user_hist: Dict[int, List[int]],
@@ -520,7 +539,7 @@ def _build_jobs(
         if not candidates:
             continue
         history_titles = user_hist_no_last_titles[-max_history_items:] if max_history_items > 0 else user_hist_no_last_titles
-        history_str = str(history_titles)
+        history_str = _format_history_block(history_titles)
         for item_id in candidates:
             item_title = meta_items[item_id]["title"]
             user_interest = user_interest_map.get(user_id, "N/A")
@@ -533,7 +552,8 @@ def _build_jobs(
                 "item_title": item_title,
                 "user_interest": user_interest,
                 "item_feature": item_feature,
-                "prompt": prompt_template.format(
+                "prompt": _render_pseudo_gold_prompt(
+                    prompt_template,
                     item_title=item_title,
                     history=history_str,
                     user_interest=user_interest,

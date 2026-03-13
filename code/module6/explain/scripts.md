@@ -1,126 +1,322 @@
-### explain
+# 生成参考文本
 
-DATASET=amazon_industrial_and_scientific
+cd /home/jingxin-wang/paper/explain_agent/code/module6/explain
 
-#### 1) 启动 vLLM（四个模型）
+HF_ENDPOINT="https://hf-mirror.com"
+HF_HUB_ENABLE_HF_TRANSFER=0
 
-```bash
-# 1) llama_base（请替换为你的 base 模型路径）
-BASE_MODEL_PATH="<YOUR_LLAMA_BASE_PATH_OR_HF_ID>"
-vllm serve "$BASE_MODEL_PATH" \
-  --port 6010 \
-  --served-model-name llama_base \
-  --gpu-memory-utilization 0.8 \
-  --max-model-len 4096 \
-  --max-num-seqs 256 \
-  --enforce-eager
+DATASET=Movies_and_TV
+USER_TOP_PCT=0.1
+SUBSET_STRATEGY=hybrid
+RECOMMENDED_ITEM_TOPK=2
+VLLM_MODEL_PATH="Qwen/Qwen2.5-14B-Instruct-AWQ"
+OUTPUT_DIR="outputs/$DATASET/pseudo-gold/${USER_TOP_PCT}+top${RECOMMENDED_ITEM_TOPK}"
+OUTPUT_FILE="pseudo_gold_joint_gen.csv"
+PROMPT_OUTPUT_FILE="pseudo_gold_joint_gen_prompts.csv"
 
-# 2) item-feature
-vllm serve /home/jingxin-wang/paper/explain_agent/code/module6/LLaMA-Factory/models/explain_agent/item-feature/merged \
-  --port 6011 \
-  --served-model-name explain_item_feature \
-  --gpu-memory-utilization 0.8 \
-  --max-model-len 4096 \
-  --max-num-seqs 256 \
-  --enforce-eager
-
-# 3) user-interest
-vllm serve /home/jingxin-wang/paper/explain_agent/code/module6/LLaMA-Factory/models/explain_agent/user-interest/merged \
-  --port 6012 \
-  --served-model-name explain_user_interest \
-  --gpu-memory-utilization 0.8 \
-  --max-model-len 4096 \
-  --max-num-seqs 256 \
-  --enforce-eager
-
-# 4) user-interest-and-item-feature
-vllm serve /home/jingxin-wang/paper/explain_agent/code/module6/LLaMA-Factory/models/explain_agent/user-interest-and-item-feature/merged \
-  --port 6013 \
-  --served-model-name explain_agent \
-  --gpu-memory-utilization 0.8 \
-  --max-model-len 4096 \
-  --max-num-seqs 256 \
-  --enforce-eager
-```
-
-#### 2) 生成解释（10+10，5 次）
-
-```bash
-# base llama
-python code/module6/explain/main_no-finetune.py \
+python generate_pseudo_gold.py \
   --dataset "$DATASET" \
-  --user_top_pct 10 --item_top_pct 10 \
-  --num_generations 5 \
-  --output_dir "code/module6/explain/outputs/base-llama/10+10" \
-  --api_port 6010 --api_model_name llama_base \
-  --num_workers 256
+  --user_top_pct "$USER_TOP_PCT" \
+  --subset_strategy "$SUBSET_STRATEGY" \
+  --recommended_item_topk "$RECOMMENDED_ITEM_TOPK" \
+  --text_infer_backend vllm \
+  --vllm_model_path "$VLLM_MODEL_PATH" \
+  --vllm_gpu_memory_utilization 0.85 \
+  --vllm_max_model_len 4096 \
+  --vllm_max_num_seqs 64 \
+  --vllm_max_new_tokens 2048 \
+  --vllm_batch_size 256 \
+  --output_dir "$OUTPUT_DIR" \
+  --output_file "$OUTPUT_FILE" \
+  --prompt_output_file "$PROMPT_OUTPUT_FILE"
 
-# item-feature（真实注入 item feature）
-python code/module6/explain/main_item-feature.py \
-  --dataset "$DATASET" \
-  --user_top_pct 10 --item_top_pct 10 \
-  --num_generations 5 \
-  --output_dir "code/module6/explain/outputs/item-feature/10+10" \
-  --api_port 6011 --api_model_name explain_item_feature \
-  --num_workers 256 \
-  --prompt_type specialized \
-  --item_feature_file "code/module3/output/${DATASET}/review_feature_1_534.csv"
+# 生成全微调数据
 
-# user-interest（同时注入 review_interest + history_interest）
-python code/module6/explain/main_user-interest.py \
-  --dataset "$DATASET" \
-  --user_top_pct 10 --item_top_pct 10 \
-  --num_generations 5 \
-  --output_dir "code/module6/explain/outputs/user-interest/10+10" \
-  --api_port 6012 --api_model_name explain_user_interest \
-  --num_workers 256 \
-  --prompt_type specialized \
-  --user_interest_file "code/module2/output/${DATASET}/review_interest_1_12501.csv"
+cd /home/jingxin-wang/paper/explain_agent/code/module6/explain
 
-# user-interest-and-item-feature
-python code/module6/explain/main_user-interest-and-item-feature.py \
-  --dataset "$DATASET" \
-  --user_top_pct 10 --item_top_pct 10 \
-  --num_generations 5 \
-  --output_dir "code/module6/explain/outputs/user-interest-and-item-feature/10+10" \
-  --api_port 6013 --api_model_name explain_agent \
-  --num_workers 256 \
-  --prompt_type specialized \
-  --user_interest_file "code/module2/output/${DATASET}/review_interest_1_12501.csv" \
-  --item_feature_file "code/module3/output/${DATASET}/review_feature_1_534.csv"
+DATASET=Movies_and_TV
+USER_TOP_PCT=0.1
+SUBSET_STRATEGY=hybrid
+RECOMMENDED_ITEM_TOPK=2
+VLLM_MODEL_PATH="Qwen/Qwen2.5-14B-Instruct-AWQ"
+OUTPUT_DIR="/home/jingxin-wang/paper/explain_agent/code/module6/LLaMA-Factory/data/$DATASET"
 
-# controlled comparison（统一主干 prompt，只改变注入的证据块）
-python code/module6/explain/main_user-interest-and-item-feature.py \
+python build_explain_sft_data.py \
   --dataset "$DATASET" \
-  --user_top_pct 10 --item_top_pct 10 \
-  --num_generations 5 \
-  --output_dir "code/module6/explain/outputs/user-interest-and-item-feature-controlled/10+10" \
-  --api_port 6013 --api_model_name explain_agent \
-  --num_workers 256 \
+  --target_kinds joint \
+  --user_top_pct "$USER_TOP_PCT" \
+  --subset_strategy "$SUBSET_STRATEGY" \
+  --recommended_item_topk "$RECOMMENDED_ITEM_TOPK" \
+  --text_infer_backend vllm \
+  --vllm_model_path "$VLLM_MODEL_PATH" \
+  --vllm_gpu_memory_utilization 0.85 \
+  --vllm_max_model_len 4096 \
+  --vllm_max_num_seqs 128 \
+  --vllm_max_new_tokens 2048 \
+  --llm_batch_size 256 \
+  --output_dir "$OUTPUT_DIR"
+
+# 微调
+
+cd /home/jingxin-wang/paper/explain_agent/code/module6/LLaMA-Factory
+
+DATASET=Movies_and_TV
+USER_TOP_PCT=0.1
+RECOMMENDED_ITEM_TOPK=2
+TAG="${USER_TOP_PCT}+top${RECOMMENDED_ITEM_TOPK}"
+BASE_MODEL_PATH="meta-llama/Meta-Llama-3.1-8B-Instruct"
+LORA_OUTPUT_DIR="/home/jingxin-wang/paper/explain_agent/code/module6/LLaMA-Factory/models/explain_agent/user-interest-and-item-feature/$DATASET/$TAG/lora"
+MERGED_OUTPUT_DIR="/home/jingxin-wang/paper/explain_agent/code/module6/LLaMA-Factory/models/explain_agent/user-interest-and-item-feature/$DATASET/$TAG/merged"
+TRAIN_YAML="examples/train_lora/explain_agent_movies_and_tv_0p1_top2_lora_sft.yaml"
+
+USE_TF=0 llamafactory-cli train "$TRAIN_YAML"
+
+USE_TF=0 llamafactory-cli export \
+  --model_name_or_path "$BASE_MODEL_PATH" \
+  --adapter_name_or_path "$LORA_OUTPUT_DIR" \
+  --template llama3 \
+  --trust_remote_code true \
+  --export_dir "$MERGED_OUTPUT_DIR" \
+  --export_size 5 \
+  --export_device cpu \
+  --export_legacy_format false
+
+# 生成解释
+
+注意：使用统一的模板
+
+## base+没有上下文
+
+cd /home/jingxin-wang/paper/explain_agent/code/module6/explain
+
+DATASET=Movies_and_TV
+USER_TOP_PCT=0.1
+SUBSET_STRATEGY=hybrid
+RECOMMENDED_ITEM_TOPK=2
+VLLM_MODEL_PATH="meta-llama/Meta-Llama-3.1-8B-Instruct"
+OUTPUT_DIR="outputs/$DATASET/${USER_TOP_PCT}+top${RECOMMENDED_ITEM_TOPK}/base-only"
+
+python main_history-only.py \
+  --dataset "$DATASET" \
+  --user_top_pct "$USER_TOP_PCT" \
+  --subset_strategy "$SUBSET_STRATEGY" \
+  --recommended_item_topk "$RECOMMENDED_ITEM_TOPK" \
   --prompt_type controlled \
-  --user_interest_file "code/module2/output/${DATASET}/review_interest_1_12501.csv" \
-  --item_feature_file "code/module3/output/${DATASET}/review_feature_1_534.csv"
+  --num_generations 2 \
+  --text_infer_backend vllm \
+  --vllm_model_path "$VLLM_MODEL_PATH" \
+  --vllm_gpu_memory_utilization 0.85 \
+  --vllm_max_model_len 4096 \
+  --vllm_max_num_seqs 256 \
+  --vllm_max_new_tokens 2048 \
+  --vllm_batch_size 256 \
+  --output_dir "$OUTPUT_DIR"
 
-# build explain sft data（同时使用 review_interest + history_interest）
-python code/module6/explain/build_explain_sft_data.py \
+## base+用户兴趣
+
+cd /home/jingxin-wang/paper/explain_agent/code/module6/explain
+
+DATASET=Movies_and_TV
+USER_TOP_PCT=0.1
+SUBSET_STRATEGY=hybrid
+RECOMMENDED_ITEM_TOPK=2
+VLLM_MODEL_PATH="meta-llama/Meta-Llama-3.1-8B-Instruct"
+OUTPUT_DIR="outputs/$DATASET/${USER_TOP_PCT}+top${RECOMMENDED_ITEM_TOPK}/base-user-interest"
+
+python main_user-interest.py \
   --dataset "$DATASET" \
-  --user_top_pct 10 --item_top_pct 10 \
-  --subset_strategy hybrid \
-  --output_dir "code/module6/LLaMA-Factory/data"
-```
+  --user_top_pct "$USER_TOP_PCT" \
+  --subset_strategy "$SUBSET_STRATEGY" \
+  --recommended_item_topk "$RECOMMENDED_ITEM_TOPK" \
+  --prompt_type controlled \
+  --num_generations 2 \
+  --text_infer_backend vllm \
+  --vllm_model_path "$VLLM_MODEL_PATH" \
+  --vllm_gpu_memory_utilization 0.85 \
+  --vllm_max_model_len 4096 \
+  --vllm_max_num_seqs 256 \
+  --vllm_max_new_tokens 2048 \
+  --vllm_batch_size 256 \
+  --output_dir "$OUTPUT_DIR"
 
-#### 3) 评估（按模型分别跑）
+## base+物品特征
 
-```bash
-python code/module6/explain/eval.py \
+cd /home/jingxin-wang/paper/explain_agent/code/module6/explain
+
+DATASET=Movies_and_TV
+USER_TOP_PCT=0.1
+SUBSET_STRATEGY=hybrid
+RECOMMENDED_ITEM_TOPK=2
+VLLM_MODEL_PATH="meta-llama/Meta-Llama-3.1-8B-Instruct"
+OUTPUT_DIR="outputs/$DATASET/${USER_TOP_PCT}+top${RECOMMENDED_ITEM_TOPK}/base-item-feature"
+
+python main_item-feature.py \
   --dataset "$DATASET" \
-  --review_file code/module6/explain/data/review.csv \
-  --explain_pattern "code/module6/explain/outputs/user-interest-and-item-feature/10+10/recommend_explain_gen*.csv" \
-  --use_llm_score \
-  --enable_bertscore --bert_lang en \
-  --enable_bartscore --bart_repo_path "code/module6/explain/evaluate/BARTScore" --device cpu \
-  --enable_bleurt --bleurt_checkpoint "code/module6/explain/evaluate/BLEURT-20" --bleurt_force_cpu \
-  --llm_port 6013 --llm_model_name explain_agent \
-  --num_workers 32 \
-  --save_dir "code/module6/explain/evaluate-result/user-interest-and-item-feature/10+10/full-metrics-cpu-with-llm"
-```
+  --user_top_pct "$USER_TOP_PCT" \
+  --subset_strategy "$SUBSET_STRATEGY" \
+  --recommended_item_topk "$RECOMMENDED_ITEM_TOPK" \
+  --prompt_type controlled \
+  --num_generations 2 \
+  --text_infer_backend vllm \
+  --vllm_model_path "$VLLM_MODEL_PATH" \
+  --vllm_gpu_memory_utilization 0.85 \
+  --vllm_max_model_len 4096 \
+  --vllm_max_num_seqs 256 \
+  --vllm_max_new_tokens 2048 \
+  --vllm_batch_size 256 \
+  --output_dir "$OUTPUT_DIR"
+
+## base+用户兴趣+物品特征
+
+cd /home/jingxin-wang/paper/explain_agent/code/module6/explain
+
+DATASET=Movies_and_TV
+USER_TOP_PCT=0.1
+SUBSET_STRATEGY=hybrid
+RECOMMENDED_ITEM_TOPK=2
+VLLM_MODEL_PATH="meta-llama/Meta-Llama-3.1-8B-Instruct"
+OUTPUT_DIR="outputs/$DATASET/${USER_TOP_PCT}+top${RECOMMENDED_ITEM_TOPK}/base-user-interest-and-item-feature"
+
+python main_user-interest-and-item-feature.py \
+  --dataset "$DATASET" \
+  --user_top_pct "$USER_TOP_PCT" \
+  --subset_strategy "$SUBSET_STRATEGY" \
+  --recommended_item_topk "$RECOMMENDED_ITEM_TOPK" \
+  --prompt_type controlled \
+  --num_generations 2 \
+  --text_infer_backend vllm \
+  --vllm_model_path "$VLLM_MODEL_PATH" \
+  --vllm_gpu_memory_utilization 0.85 \
+  --vllm_max_model_len 4096 \
+  --vllm_max_num_seqs 256 \
+  --vllm_max_new_tokens 2048 \
+  --vllm_batch_size 256 \
+  --output_dir "$OUTPUT_DIR"
+
+# 评估
+
+## lexical
+
+cd /home/jingxin-wang/paper/explain_agent/code/module6/explain
+
+DATASET=Movies_and_TV
+USER_TOP_PCT=0.1
+RECOMMENDED_ITEM_TOPK=2
+TAG="${USER_TOP_PCT}+top${RECOMMENDED_ITEM_TOPK}"
+OUT_ROOT="outputs/$DATASET"
+EVAL_ROOT="evaluate-result/$DATASET"
+PSEUDO_GOLD_FILE="outputs/$DATASET/pseudo-gold/$TAG/pseudo_gold_joint_gen.csv"
+EXPLAINS="base-only,base-user-interest,base-item-feature,base-user-interest-and-item-feature,full-only,full-user-interest,full-item-feature,full-user-interest-and-item-feature"
+
+python batch_eval_metric_group.py \
+  --dataset "$DATASET" \
+  --metric_group lexical \
+  --models "$EXPLAINS" \
+  --reference_col pseudo_gold \
+  --reference_file "$PSEUDO_GOLD_FILE" \
+  --eval_root "$EVAL_ROOT" \
+  --out_root "$OUT_ROOT" \
+  --subset_tag "$TAG"
+
+## llm
+
+cd /home/jingxin-wang/paper/explain_agent/code/module6/explain
+
+DATASET=Movies_and_TV
+USER_TOP_PCT=0.1
+RECOMMENDED_ITEM_TOPK=2
+TAG="${USER_TOP_PCT}+top${RECOMMENDED_ITEM_TOPK}"
+OUT_ROOT="outputs/$DATASET"
+EVAL_ROOT="evaluate-result/$DATASET"
+PSEUDO_GOLD_FILE="outputs/$DATASET/pseudo-gold/$TAG/pseudo_gold_joint_gen.csv"
+EXPLAINS="base-only,base-user-interest,base-item-feature,base-user-interest-and-item-feature,full-only,full-user-interest,full-item-feature,full-user-interest-and-item-feature"
+LLM_MODEL_PATH="Qwen/Qwen2.5-14B-Instruct-AWQ"
+
+python batch_eval_metric_group.py \
+  --dataset "$DATASET" \
+  --metric_group llm \
+  --models "$EXPLAINS" \
+  --reference_col pseudo_gold \
+  --reference_file "$PSEUDO_GOLD_FILE" \
+  --out_root "$OUT_ROOT" \
+  --eval_root "$EVAL_ROOT" \
+  --subset_tag "$TAG" \
+  --llm_infer_backend vllm \
+  --vllm_model_path "$LLM_MODEL_PATH" \
+  --vllm_gpu_memory_utilization 0.85 \
+  --vllm_max_model_len 4096 \
+  --vllm_max_num_seqs 256 \
+  --vllm_max_new_tokens 64 \
+  --llm_batch_size 256
+
+## semantic
+
+cd /home/jingxin-wang/paper/explain_agent/code/module6/explain
+
+DATASET=Movies_and_TV
+USER_TOP_PCT=0.1
+RECOMMENDED_ITEM_TOPK=2
+TAG="${USER_TOP_PCT}+top${RECOMMENDED_ITEM_TOPK}"
+OUT_ROOT="outputs/$DATASET"
+EVAL_ROOT="evaluate-result/$DATASET"
+PSEUDO_GOLD_FILE="outputs/$DATASET/pseudo-gold/$TAG/pseudo_gold_joint_gen.csv"
+EXPLAINS="base-only,base-user-interest,base-item-feature,base-user-interest-and-item-feature,full-only,full-user-interest,full-item-feature,full-user-interest-and-item-feature"
+BART_REPO_PATH="/home/jingxin-wang/paper/explain_agent/code/module6/explain/evaluate/BARTScore"
+
+python batch_eval_metric_group.py \
+  --dataset "$DATASET" \
+  --metric_group semantic_core \
+  --enable_bertscore \
+  --enable_bartscore \
+  --bart_repo_path "$BART_REPO_PATH" \
+  --models "$EXPLAINS" \
+  --reference_col pseudo_gold \
+  --reference_file "$PSEUDO_GOLD_FILE" \
+  --eval_root "$EVAL_ROOT" \
+  --subset_tag "$TAG" \
+  --out_root "$OUT_ROOT"
+
+python batch_eval_metric_group.py \
+  --dataset "$DATASET" \
+  --metric_group bleurt \
+  --models "$EXPLAINS" \
+  --reference_col pseudo_gold \
+  --reference_file "$PSEUDO_GOLD_FILE" \
+  --out_root "$OUT_ROOT" \
+  --eval_root "$EVAL_ROOT" \
+  --subset_tag "$TAG" \
+  --enable_bleurt
+
+python batch_eval_metric_group.py \
+  --dataset "$DATASET" \
+  --metric_group gptscore \
+  --models "$EXPLAINS" \
+  --reference_col pseudo_gold \
+  --reference_file "$PSEUDO_GOLD_FILE" \
+  --out_root "$OUT_ROOT" \
+  --eval_root "$EVAL_ROOT" \
+  --subset_tag "$TAG"
+
+## other
+
+cd /home/jingxin-wang/paper/explain_agent/code/module6/explain
+
+DATASET=Movies_and_TV
+USER_TOP_PCT=0.1
+RECOMMENDED_ITEM_TOPK=2
+TAG="${USER_TOP_PCT}+top${RECOMMENDED_ITEM_TOPK}"
+OUT_ROOT="outputs/$DATASET"
+EVAL_ROOT="evaluate-result/$DATASET"
+PSEUDO_GOLD_FILE="outputs/$DATASET/pseudo-gold/$TAG/pseudo_gold_joint_gen.csv"
+EXPLAINS="base-only,base-user-interest,base-item-feature,base-user-interest-and-item-feature,full-only,full-user-interest,full-item-feature,full-user-interest-and-item-feature"
+
+python batch_eval_metric_group.py \
+  --dataset "$DATASET" \
+  --metric_group other \
+  --models "$EXPLAINS" \
+  --reference_col pseudo_gold \
+  --reference_file "$PSEUDO_GOLD_FILE" \
+  --out_root "$OUT_ROOT" \
+  --eval_root "$EVAL_ROOT" \
+  --subset_tag "$TAG"
+

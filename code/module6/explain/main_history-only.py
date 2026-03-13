@@ -18,7 +18,7 @@ from call_llm_local import (
     is_local_vllm_enabled,
     warmup_local_vllm,
 )
-from prompt_templates import render_explain_prompt
+from explain_prompt_renderer import render_explain_prompt
 from summary_utils import polish_explanation_for_lexical
 
 DEFAULT_DATASET = "amazon_industrial_and_scientific"
@@ -160,6 +160,27 @@ def _append_rows_to_csv(csv_path: str, rows: List[Dict], header_cols: List[str])
     df.to_csv(csv_path, index=False, mode="a", header=need_header, encoding="utf-8")
 
 
+def _write_prompt_dump(csv_path: str, jobs: List[Dict], header_cols: List[str]):
+    rows = []
+    for job in jobs:
+        rows.append({
+            "user_id": job["user_id"],
+            "item_id": job["item_id"],
+            "item_title": job["item_title"],
+            "history": job["history"],
+            "prompt": job["prompt"],
+        })
+    df = pd.DataFrame(rows, columns=header_cols)
+    df.to_csv(csv_path, index=False, encoding="utf-8")
+
+
+def _format_history_titles(titles: List[str]) -> str:
+    cleaned = [str(title or "").strip() for title in titles if str(title or "").strip()]
+    if not cleaned:
+        return "N/A"
+    return "\n".join(f"{idx}. {title}" for idx, title in enumerate(cleaned, start=1))
+
+
 def _build_jobs(
     kept_users_sorted: List[int],
     user_hist: Dict[int, List[int]],
@@ -189,7 +210,7 @@ def _build_jobs(
             continue
 
         history_titles = user_hist_no_last_titles[-max_history_items:] if max_history_items > 0 else user_hist_no_last_titles
-        history_str = str(history_titles)
+        history_str = _format_history_titles(history_titles)
         for item_id in candidates:
             item_title = meta_items[item_id]["title"]
             prompt = render_explain_prompt(
@@ -325,6 +346,7 @@ def get_explain(args):
         request_count += sum(1 for it in rec_list if it in meta_items)
 
     cols = ["user_id", "item_id", "item_title", "history", "explain"]
+    prompt_cols = ["user_id", "item_id", "item_title", "history", "prompt"]
     if is_local_vllm_enabled(args.text_infer_backend):
         print(
             f"[vLLM] model_path={args.vllm_model_path}, batch_size={args.vllm_batch_size}, "
@@ -341,8 +363,11 @@ def get_explain(args):
 
     for gen_idx in range(1, num_generations + 1):
         out_file = os.path.join(output_dir, f"recommend_explain_gen{gen_idx}.csv")
+        prompt_file = os.path.join(output_dir, f"recommend_explain_gen{gen_idx}_prompts.csv")
         if os.path.exists(out_file):
             os.remove(out_file)
+        if os.path.exists(prompt_file):
+            os.remove(prompt_file)
 
         rows_buffer: List[Dict] = []
         rows_this_gen = 0
@@ -359,6 +384,7 @@ def get_explain(args):
                 args.recommended_item_topk,
             )
         )
+        _write_prompt_dump(prompt_file, jobs, prompt_cols)
 
         if is_local_vllm_enabled(args.text_infer_backend):
             rows_this_gen, llm_calls_this_gen, failed_this_gen = _run_jobs_vllm(
@@ -409,12 +435,13 @@ def get_explain(args):
         print("\n========== Generation Done ==========")
         print(f"[Gen] {gen_idx}/{num_generations}")
         print(f"[Output File] {out_file}")
+        print(f"[Prompt File] {prompt_file}")
         print(f"[Stats] rows={rows_this_gen}, llm_calls={llm_calls_this_gen}, failed={failed_this_gen}")
 
     print("\n========== All Done ==========")
     print(f"[Output Dir] {os.path.abspath(output_dir)}")
     print(f"[Total Stats] rows_all={total_rows_all}, llm_calls_all={total_llm_calls_all}")
-    print(f"[Note] Each generation has its own file: recommend_explain_gen1..gen{num_generations}.csv")
+    print(f"[Note] Each generation has its own files: recommend_explain_gen1..gen{num_generations}.csv and recommend_explain_gen1..gen{num_generations}_prompts.csv")
 
 
 if __name__ == "__main__":

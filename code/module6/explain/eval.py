@@ -1,6 +1,7 @@
 import argparse
 import ast
 import glob
+import hashlib
 import json
 import os
 import traceback
@@ -14,6 +15,11 @@ import numpy as np
 import pandas as pd
 from tqdm import tqdm
 import matplotlib.pyplot as plt
+from explain_prompt_template import en_prompt_template
+from artifact_locator import (
+    module2_review_interest_candidates,
+    module3_item_feature_candidates,
+)
 
 from nltk.translate.bleu_score import sentence_bleu, SmoothingFunction
 try:
@@ -69,20 +75,6 @@ def _apply_dataset_paths(args):
                 setattr(args, key, _with_dataset_subdir(v, args.dataset))
 
 
-def _pick_latest_csv(pattern: str) -> str:
-    matches = [path for path in glob.glob(pattern) if os.path.isfile(path)]
-    if not matches:
-        return ""
-
-    def sort_key(path: str):
-        name = os.path.basename(path)
-        nums = [int(x) for x in re.findall(r"(\d+)", name)]
-        return (nums[-1] if nums else -1, name)
-
-    matches.sort(key=sort_key)
-    return matches[-1]
-
-
 def _resolve_external_output_path(path: str, dataset: str) -> str:
     p = str(path or "").strip()
     if (not p) or os.path.exists(p):
@@ -103,10 +95,7 @@ def _auto_fill_user_interest_files(dataset: str, user_interest_files: Optional[L
     base_dir = os.path.normpath(
         os.path.join(os.path.dirname(__file__), "..", "..", "module2", "output", dataset)
     )
-    candidates = [
-        _pick_latest_csv(os.path.join(base_dir, "review_interest_*_points.csv")),
-        _pick_latest_csv(os.path.join(base_dir, "review_interest_*.csv")),
-    ]
+    candidates = module2_review_interest_candidates(base_dir, args.user_top_pct if 'args' in globals() else 100.0)
     return [path for path in candidates if path]
 
 
@@ -116,11 +105,11 @@ def _auto_fill_item_feature_files(dataset: str, item_feature_files: Optional[Lis
     base_dir = os.path.normpath(
         os.path.join(os.path.dirname(__file__), "..", "..", "module3", "output", dataset)
     )
-    candidates = [
-        _pick_latest_csv(os.path.join(base_dir, "review_feature_*.csv")),
-        _pick_latest_csv(os.path.join(base_dir, "image_feature_*.csv")),
-        _pick_latest_csv(os.path.join(base_dir, "text_attribute_feature*.csv")),
-    ]
+    candidates = module3_item_feature_candidates(
+        base_dir,
+        args.user_top_pct if 'args' in globals() else 100.0,
+        args.recommended_item_topk if 'args' in globals() else 10,
+    )
     return [path for path in candidates if path]
 
 
@@ -187,8 +176,23 @@ def _format_interest_entries(entries: List[str], max_chars: int = 0) -> str:
         cleaned.append(norm)
     if not cleaned:
         return ""
-    text = "\n".join(f"interest_{idx}: {entry}" for idx, entry in enumerate(cleaned, start=1))
+    text = "\n".join(f"{idx}. {entry}" for idx, entry in enumerate(cleaned, start=1))
     return _clip_evidence_text(text, max_chars)
+
+
+def _feature_source_name(path: str) -> str:
+    name = os.path.splitext(os.path.basename(str(path or "")))[0].lower()
+    if "review" in name:
+        return "review"
+    if "image" in name:
+        return "image"
+    if "text_attribute" in name or "text_feature" in name or "attribute" in name:
+        return "text_attribute"
+    return name or "feature"
+
+
+def _feature_source_label(source: str) -> str:
+    return str(source or "feature").replace("_", " ")
 
 
 def _load_user_interest_map(paths: List[str], max_chars: int = 1024) -> Dict[int, str]:
@@ -244,7 +248,7 @@ def _load_item_feature_map(paths: List[str], max_chars: int = 1024) -> Dict[int,
         value_cols = [c for c in ["feature", "text_feature", "item_feature", "summary", "explain"] if c in df.columns]
         if not value_cols:
             continue
-        source = os.path.splitext(os.path.basename(path))[0]
+        source = _feature_source_name(path)
         for _, row in df.iterrows():
             try:
                 item_id = int(row["item_id"])
@@ -253,7 +257,7 @@ def _load_item_feature_map(paths: List[str], max_chars: int = 1024) -> Dict[int,
             for col in value_cols:
                 text = _clean_evidence_text(row.get(col, ""))
                 if text:
-                    merged_parts.setdefault(item_id, []).append(f"{source} feature: {text}")
+                    merged_parts.setdefault(item_id, []).append(f"{_feature_source_label(source)} feature: {text}")
                     break
     return {
         item_id: _merge_balanced_feature_parts(parts, max_chars)
@@ -263,93 +267,6 @@ def _load_item_feature_map(paths: List[str], max_chars: int = 1024) -> Dict[int,
 
 
 # ===================== Prompts =====================
-
-EVAL_PROMPT_UNIFIED = """
-You are an expert evaluator for recommendation explanations.
-Interpret references to the user in third person, and prefer wording that directly refers to "the user".
-
-User-interest evidence and recommended-item feature evidence are the most important parts of this evaluation and should carry more weight than general writing quality.
-You must explicitly check whether the explanation uses the user-interest evidence and the item-feature evidence in a sensible way.
-If one side is ignored without a clear reason, or if the explanation forces an unnatural connection between the two sides, you should lower the score.
-User-interest evidence and recommended-item feature evidence are both critical. A high score requires strong grounding in these evidence sources rather than generic recommendation language.
-Recommended-item feature evidence should be used in a rich and broad way, not merely by repeating or paraphrasing the item title.
-If the explanation's item-side support is limited to the item title, product name, or a shallow restatement of the title without making meaningful use of broader item-feature evidence, you should lower the score.
-
-Hard scoring rules:
-- Relevance, Faithfulness, Plausibility, Helpfulness, and Overall should be determined mainly by how well the explanation uses user-interest evidence and item-feature evidence.
-- The explanation must meaningfully use at least one of these two evidence types: user-interest evidence or recommended-item feature evidence.
-- If the explanation does not make meaningful use of either user-interest evidence or item-feature evidence, Relevance, Faithfulness, Plausibility, Helpfulness, and Overall must be very low.
-- The explanation cannot receive a high Overall score if it only sounds fluent but does not connect to user-interest evidence or item-feature evidence.
-- The highest scores should be reserved for explanations that accurately use both evidence types, or strongly and faithfully use one evidence type when the other side is clearly unavailable or weak.
-- If the explanation claims to use item-side evidence but mostly stays at the level of the item title or product name, Relevance, Faithfulness, Helpfulness, and Overall should be lowered.
-- If the provided evidence does not support a convincing recommendation, it is acceptable for the explanation to explicitly say that the item is not a strong match for the user. This should not be penalized merely for being cautious or negative.
-- If the explanation turns weak, mismatched, or unsupported evidence into a positive recommendation by relying on generic praise such as high-quality, versatile, useful, or excellent choice, you should lower Relevance, Faithfulness, and Overall substantially.
-- When the evidence is weak, narrow, mismatched, or conflicting, honest explanation of the mismatch is more faithful than a forced positive recommendation.
-
-Please evaluate the explanation along six dimensions:
-
-1. Relevance: how well the explanation connects the recommendation to the provided user-interest evidence and/or the item-feature evidence, with these evidence sources given top priority. A cautious explanation that correctly identifies a mismatch can still be highly relevant. If item-side evidence is used, it should go beyond the item title and make meaningful use of broader item traits.
-2. Coherence: how clear and logically organized the explanation is.
-3. Faithfulness: how well the explanation is supported by the provided user-interest and item-feature evidence, without hallucination or forced links. This should heavily depend on those two evidence sources, and honest acknowledgment of mismatch is preferable to unsupported positivity. Repeating only the item title is not faithful use of richer item-feature evidence.
-4. Plausibility: how reasonable and believable the explanation is as a recommendation rationale, with primary emphasis on whether it is grounded in the user-interest evidence and/or the item-feature evidence.
-5. Helpfulness: how much the explanation could help a user understand the recommendation, mainly through showing how the user's interests and the item's traits match each other. Explanations that use richer, broader item-feature evidence are more helpful than those that simply restate the title.
-6. Overall: your overall judgment of the explanation quality, giving high weight to whether it makes good use of user-interest evidence and item-feature evidence. Do not reward unsupported positive recommendation language over faithful evidence use.
-
-For each dimension, give a score from 0 to 10 (integer), where:
-0 = very bad, 10 = excellent.
-
-You MUST respond in exactly six lines and nothing else.
-Do not output JSON.
-Do not output markdown.
-Do not output explanations.
-Do not output headers.
-Do not output bullet points.
-
-Use this exact format:
-relevance: <integer 0-10>
-coherence: <integer 0-10>
-faithfulness: <integer 0-10>
-plausibility: <integer 0-10>
-helpfulness: <integer 0-10>
-overall: <integer 0-10>
-
-Example:
-relevance: 8
-coherence: 7
-faithfulness: 8
-plausibility: 7
-helpfulness: 8
-overall: 8
-
-If you output anything other than the 6 required lines, your answer is invalid.
-
-Below is the evidence to evaluate:
-
-Recommended item:
-[ITEM]
-{item_title}
-[/ITEM]
-
-System explanation:
-[EXPLANATION]
-{explanation}
-[/EXPLANATION]
-
-User history:
-[HISTORY]
-{history}
-[/HISTORY]
-
-User preference evidence:
-[USER_INTEREST]
-{user_interest}
-[/USER_INTEREST]
-
-Recommended item feature evidence:
-[ITEM_FEATURE]
-{item_feature}
-[/ITEM_FEATURE]
-""".strip()
 
 
 # ===================== Traditional metrics =====================
@@ -555,7 +472,20 @@ def _build_llm_score_prompt(
     user_interest: str = "",
     item_feature: str = "",
 ) -> str:
-    return EVAL_PROMPT_UNIFIED.format(
+    templates = en_prompt_template.get("eval_llm_score") or []
+    if not templates:
+        raise KeyError("Missing prompt templates for eval_llm_score")
+    parts = [
+        str(item_title or ""),
+        str(explanation or ""),
+        str(history or ""),
+        str(user_interest or ""),
+        str(item_feature or ""),
+        "eval_llm_score",
+    ]
+    digest = hashlib.md5("||".join(parts).encode("utf-8")).hexdigest()
+    template = templates[int(digest[:8], 16) % len(templates)]
+    return template.format(
         item_title=str(item_title).strip() or "N/A",
         history=str(history).strip() or "N/A",
         user_interest=str(user_interest).strip() or "N/A",
@@ -1443,6 +1373,9 @@ def evaluate_one_file(
     df["llm_plausibility"] = np.nan
     df["llm_helpfulness"] = np.nan
     df["llm_overall"] = np.nan
+    df["llm_prompt"] = ""
+    df["llm_raw_response"] = ""
+    df["llm_error"] = ""
 
     has_ref_mask = df["reviewText"].notna() & (df["reviewText"].astype(str).str.strip() != "")
     idx_with_review = df.index[has_ref_mask].tolist()
@@ -1514,6 +1447,9 @@ def evaluate_one_file(
                     print(prompt_text)
                     print("=== End LLM Prompt Sample ===")
                     first_prompt_printed = True
+                df.at[idx, "llm_prompt"] = prompt_text
+                df.at[idx, "llm_raw_response"] = raw_response
+                df.at[idx, "llm_error"] = llm_error or ""
                 if "relevance" in llm_scores:
                     df.at[idx, "llm_relevance"] = llm_scores["relevance"]
                 if "coherence" in llm_scores:
@@ -1565,6 +1501,9 @@ def evaluate_one_file(
                         print(prompt_text)
                         print("=== End LLM Prompt Sample ===")
                         first_prompt_printed = True
+                    df.at[idx, "llm_prompt"] = prompt_text
+                    df.at[idx, "llm_raw_response"] = raw_response
+                    df.at[idx, "llm_error"] = llm_error or ""
                     if "relevance" in llm_scores:
                         df.at[idx, "llm_relevance"] = llm_scores["relevance"]
                     if "coherence" in llm_scores:
@@ -1630,6 +1569,16 @@ def evaluate_one_file(
         df.to_csv(detail_path, index=False, encoding="utf-8", float_format="%.4f")
         print(f"[INFO] Saved detail CSV: {detail_path}")
     _save_split_detail_csvs(df, detail_path, groups)
+    if use_llm_score:
+        llm_prompt_cols = [
+            col for col in [
+                "user_id", "item_id", "item_title", "history", "explain",
+                "llm_prompt", "llm_raw_response", "llm_error",
+            ] if col in df.columns
+        ]
+        llm_prompt_path = os.path.join(save_dir, f"llm_prompts_{base}.csv")
+        df.loc[:, llm_prompt_cols].to_csv(llm_prompt_path, index=False, encoding="utf-8")
+        print(f"[INFO] Saved LLM prompt CSV: {llm_prompt_path}")
 
     summary: Dict[str, float] = {}
     summary["count_total"] = float(len(df))
@@ -1798,7 +1747,10 @@ def main():
 
     files: List[str] = []
     if args.explain_pattern:
-        files = sorted(glob.glob(args.explain_pattern))
+        files = sorted(
+            path for path in glob.glob(args.explain_pattern)
+            if not str(path).endswith("_prompts.csv")
+        )
         if not files:
             print(f"[ERROR] No files matched pattern: {args.explain_pattern}")
             return

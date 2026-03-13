@@ -39,11 +39,19 @@ def _resolve_models(models_arg: str) -> List[str]:
 
 
 def _pattern_for_model(out_root: str, model_name: str, subset_tag: str) -> str:
-    return os.path.join(out_root, model_name, subset_tag, "recommend_explain_gen*.csv")
+    return os.path.join(out_root, subset_tag, model_name, "recommend_explain_gen*.csv")
 
 
 def _save_base_for_model(eval_root: str, model_name: str, subset_tag: str) -> str:
-    return os.path.join(eval_root, model_name, subset_tag)
+    return os.path.join(eval_root, subset_tag, model_name)
+
+
+def _explain_files_for_model(out_root: str, model_name: str, subset_tag: str) -> List[str]:
+    return sorted(
+        path
+        for path in glob.glob(_pattern_for_model(out_root, model_name, subset_tag))
+        if not str(path).endswith("_prompts.csv")
+    )
 
 
 def _metric_save_dir(save_base: str, metric_group: str) -> str:
@@ -108,7 +116,7 @@ def _evaluate_metric_group(args, models: List[str]) -> None:
             warmup_local_vllm()
 
         for model_name in models:
-            explain_files = sorted(glob.glob(_pattern_for_model(args.out_root, model_name, args.subset_tag)))
+            explain_files = _explain_files_for_model(args.out_root, model_name, args.subset_tag)
             if not explain_files:
                 raise ValueError(f"No explain files found for model={model_name}")
 
@@ -165,7 +173,7 @@ def _evaluate_gptscore(args, models: List[str]) -> None:
 
     scorer = FLANScorer(device=args.device, checkpoint=args.gptscore_checkpoint)
     for model_name in models:
-        explain_files = sorted(glob.glob(_pattern_for_model(args.out_root, model_name, args.subset_tag)))
+        explain_files = _explain_files_for_model(args.out_root, model_name, args.subset_tag)
         if not explain_files:
             raise ValueError(f"No explain files found for model={model_name}")
 
