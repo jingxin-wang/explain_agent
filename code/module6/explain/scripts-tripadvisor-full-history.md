@@ -41,7 +41,8 @@ USER_TOP_PCT=0.1
 SUBSET_STRATEGY=hybrid
 RECOMMENDED_ITEM_TOPK=2
 VLLM_MODEL_PATH="Qwen/Qwen2.5-14B-Instruct-AWQ"
-OUTPUT_DIR="/home/jingxin-wang/paper/explain_agent/code/module6/LLaMA-Factory/data/$DATASET"
+TAG="${USER_TOP_PCT}+top${RECOMMENDED_ITEM_TOPK}"
+OUTPUT_DIR="/home/jingxin-wang/paper/explain_agent/code/module6/LLaMA-Factory/data/$DATASET/$TAG/full-history"
 
 python build_explain_sft_data.py \
   --dataset "$DATASET" \
@@ -57,7 +58,8 @@ python build_explain_sft_data.py \
   --vllm_max_num_seqs 128 \
   --vllm_max_new_tokens 2048 \
   --llm_batch_size 256 \
-  --output_dir "$OUTPUT_DIR"
+  --output_dir "$OUTPUT_DIR" \
+  --keep_full_history
 
 # 微调
 
@@ -68,9 +70,9 @@ USER_TOP_PCT=0.1
 RECOMMENDED_ITEM_TOPK=2
 TAG="${USER_TOP_PCT}+top${RECOMMENDED_ITEM_TOPK}"
 BASE_MODEL_PATH="meta-llama/Meta-Llama-3.1-8B-Instruct"
-LORA_OUTPUT_DIR="/home/jingxin-wang/paper/explain_agent/code/module6/LLaMA-Factory/models/explain_agent/user-interest-and-item-feature/$DATASET/$TAG/lora"
-MERGED_OUTPUT_DIR="/home/jingxin-wang/paper/explain_agent/code/module6/LLaMA-Factory/models/explain_agent/user-interest-and-item-feature/$DATASET/$TAG/merged"
-TRAIN_YAML="examples/train_lora/explain_agent_tripadvisor_0p1_top2_lora_sft.yaml"
+LORA_OUTPUT_DIR="/home/jingxin-wang/paper/explain_agent/code/module6/LLaMA-Factory/models/explain_agent/user-interest-and-item-feature/$DATASET/$TAG/full-history/lora"
+MERGED_OUTPUT_DIR="/home/jingxin-wang/paper/explain_agent/code/module6/LLaMA-Factory/models/explain_agent/user-interest-and-item-feature/$DATASET/$TAG/full-history/merged"
+TRAIN_YAML="examples/train_lora/explain_agent_tripadvisor_0p1_top2_full_history_lora_sft.yaml"
 
 USE_TF=0 llamafactory-cli train "$TRAIN_YAML"
 
@@ -459,41 +461,36 @@ DATASET=TripAdvisor
 USER_TOP_PCT=0.1
 RECOMMENDED_ITEM_TOPK=2
 BASE_TAG="${USER_TOP_PCT}+top${RECOMMENDED_ITEM_TOPK}"
-TAG="$BASE_TAG/full-history"
-EVAL_ROOT="code/module6/explain/evaluate-result/$DATASET"
+EVAL_ROOT="code/module6/explain/evaluate-result/$DATASET/$BASE_TAG/full-history"
 
 ## lexical
 python code/module6/explain/compare_model_quality.py \
   --dataset "$DATASET" \
   --eval_root "$EVAL_ROOT" \
-  --subset_tag "$TAG" \
   --metric_group lexical \
-  --output_csv "$EVAL_ROOT/$TAG/compare/lexical/model_quality_comparison.csv" \
-  --output_plot_dir "$EVAL_ROOT/$TAG/compare/lexical"
+  --output_csv "$EVAL_ROOT/compare/lexical/model_quality_comparison.csv" \
+  --output_plot_dir "$EVAL_ROOT/compare/lexical"
 
 ## llm
 python code/module6/explain/compare_model_quality.py \
   --dataset "$DATASET" \
   --eval_root "$EVAL_ROOT" \
-  --subset_tag "$TAG" \
   --metric_group llm \
-  --output_csv "$EVAL_ROOT/$TAG/compare/llm/model_quality_comparison.csv" \
-  --output_plot_dir "$EVAL_ROOT/$TAG/compare/llm"
+  --output_csv "$EVAL_ROOT/compare/llm/model_quality_comparison.csv" \
+  --output_plot_dir "$EVAL_ROOT/compare/llm"
 
 ## semantic
 python code/module6/explain/compare_model_quality.py \
   --dataset "$DATASET" \
   --eval_root "$EVAL_ROOT" \
-  --subset_tag "$TAG" \
   --metric_group semantic \
-  --output_csv "$EVAL_ROOT/$TAG/compare/semantic/model_quality_comparison.csv" \
-  --output_plot_dir "$EVAL_ROOT/$TAG/compare/semantic"
+  --output_csv "$EVAL_ROOT/compare/semantic/model_quality_comparison.csv" \
+  --output_plot_dir "$EVAL_ROOT/compare/semantic"
 
 ## other
 python code/module6/explain/compare_model_quality.py \
   --dataset "$DATASET" \
   --eval_root "$EVAL_ROOT" \
-  --subset_tag "$TAG" \
   --metric_group other \
-  --output_csv "$EVAL_ROOT/$TAG/compare/other/model_quality_comparison.csv" \
-  --output_plot_dir "$EVAL_ROOT/$TAG/compare/other"
+  --output_csv "$EVAL_ROOT/compare/other/model_quality_comparison.csv" \
+  --output_plot_dir "$EVAL_ROOT/compare/other"

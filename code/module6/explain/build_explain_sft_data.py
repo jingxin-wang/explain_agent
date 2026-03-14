@@ -183,7 +183,8 @@ def _apply_dataset_paths(args):
     exp_tag = f"{args.user_top_pct}+top{args.recommended_item_topk}"
     if base_output_dir:
         normalized = os.path.normpath(base_output_dir)
-        if os.path.basename(normalized) != exp_tag:
+        path_parts = normalized.replace("\\", "/").split("/")
+        if exp_tag not in path_parts:
             args.output_dir = os.path.join(base_output_dir, exp_tag)
 
 
@@ -1326,15 +1327,11 @@ def _build_history_titles(
     if keep_full_history:
         hist_source = inters
     else:
-        try:
-            cut_pos = inters.index(item_id)
-        except ValueError:
-            cut_pos = len(inters)
-        hist_source = inters[:cut_pos]
+        hist_source = inters[:-1]
     hist_items = [
         meta_items[cur_item_id]["title"]
         for cur_item_id in hist_source
-        if (cur_item_id in meta_items) and (cur_item_id in kept_items)
+        if cur_item_id in meta_items
     ]
     if max_history_items > 0:
         hist_items = hist_items[-max_history_items:]

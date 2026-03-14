@@ -429,6 +429,8 @@ python batch_eval_metric_group.py \
   --eval_root "$EVAL_ROOT" \
   --subset_tag "$TAG"
 
+## 对比
+
 cd /home/jingxin-wang/paper/explain_agent
 
 DATASET=TripAdvisor
@@ -472,3 +474,4 @@ python code/module6/explain/compare_model_quality.py \
   --metric_group other \
   --output_csv "$EVAL_ROOT/$TAG/compare/other/model_quality_comparison.csv" \
   --output_plot_dir "$EVAL_ROOT/$TAG/compare/other"
+
