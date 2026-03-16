@@ -1,5 +1,7 @@
 # explain_agent
 
+note：export HF_ENDPOINT="https://hf-mirror.com"
+
 This repository contains three main pipelines:
 
 - `module2`: build user interest signals
