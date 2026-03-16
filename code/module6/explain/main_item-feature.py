@@ -1,4 +1,5 @@
 import argparse
+import csv
 import math
 import os
 import re
@@ -23,6 +24,20 @@ from artifact_locator import module3_item_feature_candidates
 from summary_utils import format_item_feature_summary, polish_explanation_for_lexical
 
 DEFAULT_DATASET = "amazon_industrial_and_scientific"
+
+
+def _load_allowed_pairs(path: str) -> set[tuple[int, int]] | None:
+    if not path:
+        return None
+    allowed: set[tuple[int, int]] = set()
+    with open(path, "r", encoding="utf-8", newline="") as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            try:
+                allowed.add((int(row["user_id"]), int(row["item_id"])))
+            except Exception:
+                continue
+    return allowed
 
 
 def _with_dataset_subdir(path: str, dataset: str) -> str:
@@ -341,6 +356,7 @@ def _build_jobs(
     user_recommend_items: Dict[int, List[int]],
     meta_items: Dict[int, Dict],
     item_feature_map: Dict[int, str],
+    allowed_pairs: set[tuple[int, int]] | None,
     max_history_items: int,
     recommended_item_topk: int,
     keep_full_history: bool,
@@ -368,6 +384,8 @@ def _build_jobs(
         history_titles = user_hist_no_last_titles[-max_history_items:] if max_history_items > 0 else user_hist_no_last_titles
         history_str = _format_history_titles(history_titles)
         for item_id in candidates:
+            if allowed_pairs is not None and (user_id, item_id) not in allowed_pairs:
+                continue
             item_title = meta_items[item_id]["title"]
             item_feature = item_feature_map.get(item_id, "N/A")
             prompt = render_explain_prompt(
@@ -475,6 +493,7 @@ def get_explain(args):
     all_user_ids = set(user_hist.keys())
 
     user_recommend_items = _load_recommendation_map(recommendation_file)
+    allowed_pairs = _load_allowed_pairs(args.allowed_pairs_file)
 
     feature_paths = list(args.item_feature_files or [])
     if args.item_feature_file:
@@ -534,6 +553,7 @@ def get_explain(args):
                 user_recommend_items,
                 meta_items,
                 item_feature_map,
+                allowed_pairs,
                 args.max_history_items,
                 args.recommended_item_topk,
                 args.keep_full_history,
@@ -630,6 +650,7 @@ if __name__ == "__main__":
     parser.add_argument("--history_file", type=str, default="data/history.csv")
     parser.add_argument("--recommendation_file", type=str, default="data/amazon_industrial_and_scientific_top10.txt",
                         help="每行一个用户及其推荐物品列表，兼容 tab 或空格分隔")
+    parser.add_argument("--allowed_pairs_file", type=str, default="")
     args = parser.parse_args()
     _apply_dataset_paths(args)
     _auto_fill_item_feature_files(args)

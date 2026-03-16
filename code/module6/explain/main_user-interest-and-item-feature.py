@@ -1,4 +1,5 @@
 import argparse
+import csv
 import glob
 import json
 import math
@@ -34,6 +35,20 @@ from interest_selector import (
     select_interest_entries,
     select_interest_entries_embedding,
 )
+
+
+def _load_allowed_pairs(path: str) -> set[tuple[int, int]] | None:
+    if not path:
+        return None
+    allowed: set[tuple[int, int]] = set()
+    with open(path, "r", encoding="utf-8", newline="") as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            try:
+                allowed.add((int(row["user_id"]), int(row["item_id"])))
+            except Exception:
+                continue
+    return allowed
 from summary_utils import (
     format_item_feature_summary,
     format_user_preference_summary,
@@ -797,6 +812,7 @@ def _build_job_specs(
     meta_items: Dict[int, Dict],
     user_interest_map: Dict[int, str],
     item_feature_map: Dict[int, str],
+    allowed_pairs: set[tuple[int, int]] | None,
     selector_name: str,
     selector_topk: int,
     embedding_candidate_pool: int,
@@ -834,6 +850,8 @@ def _build_job_specs(
             history_titles = user_hist_no_last_titles
         history_str = _format_history_titles(history_titles)
         for item_id in candidates:
+            if allowed_pairs is not None and (user_id, item_id) not in allowed_pairs:
+                continue
             item_title = meta_items[item_id]["title"]
             user_interest_full = user_interest_map.get(user_id, "N/A")
             item_feature = item_feature_map.get(item_id, "N/A")
@@ -1082,6 +1100,7 @@ def get_explain(args):
             f"user_interest_users={len(user_interest_map)}, item_feature_items={len(item_feature_map)}"
         )
     selector_idf = build_interest_idf(user_interest_map.values()) if args.interest_selector != "none" else {}
+    allowed_pairs = _load_allowed_pairs(args.allowed_pairs_file)
     print(
         f"[Extra Input] user_interest_users={len(user_interest_map)}, user_interest_files={len(interest_paths)}, "
         f"item_feature_items={len(item_feature_map)}, item_feature_files={len(feature_paths)}"
@@ -1146,6 +1165,7 @@ def get_explain(args):
             meta_items,
             user_interest_map,
             item_feature_map,
+            allowed_pairs,
             args.interest_selector,
             args.selected_interest_topk,
             args.embedding_candidate_pool,
@@ -1411,6 +1431,7 @@ if __name__ == "__main__":
     parser.add_argument("--history_file", type=str, default="data/history.csv")
     parser.add_argument("--recommendation_file", type=str, default="data/amazon_industrial_and_scientific_top10.txt",
                         help="每行一个用户及其推荐物品列表，兼容 tab 或空格分隔")
+    parser.add_argument("--allowed_pairs_file", type=str, default="")
 
     args = parser.parse_args()
     if (not args.user_interest_file) and args.user_cot_file:

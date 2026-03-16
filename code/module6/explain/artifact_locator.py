@@ -5,7 +5,10 @@ import re
 
 def format_user_top_pct_tag(user_top_pct) -> str:
     try:
-        return str(user_top_pct).strip()
+        text = str(user_top_pct).strip()
+        if re.fullmatch(r"\d+", text):
+            return f"{text}.0"
+        return text
     except Exception:
         return "100.0"
 

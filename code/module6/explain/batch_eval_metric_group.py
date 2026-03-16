@@ -31,6 +31,7 @@ DEFAULT_MODELS = [
     "item-feature",
     "user-interest-and-item-feature",
 ]
+MERGED_MODEL_NAME = "ours"
 
 
 def _resolve_models(models_arg: str) -> List[str]:
@@ -39,7 +40,13 @@ def _resolve_models(models_arg: str) -> List[str]:
 
 
 def _pattern_for_model(out_root: str, model_name: str, subset_tag: str) -> str:
-    return os.path.join(out_root, subset_tag, model_name, "recommend_explain_gen*.csv")
+    if model_name == MERGED_MODEL_NAME:
+        merged_pattern = os.path.join(out_root, subset_tag, "ours", "recommend_explain_gen*.csv")
+        return merged_pattern
+    nested_pattern = os.path.join(out_root, subset_tag, model_name, "recommend_explain_gen*.csv")
+    flat_pattern = os.path.join(out_root, subset_tag, "ours", f"{model_name}_recommend_explain_gen*.csv")
+    tmp_pattern = os.path.join(out_root, subset_tag, "ours", "tmp", model_name, "recommend_explain_gen*.csv")
+    return f"{nested_pattern}||{flat_pattern}||{tmp_pattern}"
 
 
 def _save_base_for_model(eval_root: str, model_name: str, subset_tag: str) -> str:
@@ -47,9 +54,13 @@ def _save_base_for_model(eval_root: str, model_name: str, subset_tag: str) -> st
 
 
 def _explain_files_for_model(out_root: str, model_name: str, subset_tag: str) -> List[str]:
+    patterns = _pattern_for_model(out_root, model_name, subset_tag).split("||")
+    files = []
+    for pattern in patterns:
+        files.extend(glob.glob(pattern))
     return sorted(
         path
-        for path in glob.glob(_pattern_for_model(out_root, model_name, subset_tag))
+        for path in set(files)
         if not str(path).endswith("_prompts.csv")
     )
 

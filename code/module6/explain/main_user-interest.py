@@ -1,4 +1,5 @@
 import argparse
+import csv
 import json
 import math
 import os
@@ -32,6 +33,20 @@ from interest_selector import (
 
 DEFAULT_DATASET = "amazon_industrial_and_scientific"
 MODULE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def _load_allowed_pairs(path: str) -> set[tuple[int, int]] | None:
+    if not path:
+        return None
+    allowed: set[tuple[int, int]] = set()
+    with open(path, "r", encoding="utf-8", newline="") as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            try:
+                allowed.add((int(row["user_id"]), int(row["item_id"])))
+            except Exception:
+                continue
+    return allowed
 
 
 def _to_abs_path(path: str) -> str:
@@ -622,6 +637,69 @@ def _format_history_titles(titles: List[str]) -> str:
     return "\n".join(f"{idx}. {title}" for idx, title in enumerate(cleaned, start=1))
 
 
+def _build_selector_request(
+    user_interest_text: str,
+    *,
+    item_title: str,
+    item_feature: str,
+    history: str,
+    selector_name: str,
+    selector_topk: int,
+    embedding_candidate_pool: int,
+    embedding_model_path: str,
+    selector_min_score: float,
+    selector_idf: Dict[str, float],
+):
+    if selector_name == "llm":
+        entries = extract_interest_entries(user_interest_text)
+        if not entries:
+            return None
+        prompt = _build_llm_interest_selector_prompt(
+            entries,
+            item_title=item_title,
+            item_feature=item_feature,
+            history=history,
+            topk=selector_topk,
+        )
+        fallback_entries = select_interest_entries(
+            user_interest_text,
+            item_title=item_title,
+            item_feature=item_feature,
+            history=history,
+            idf_map=selector_idf,
+            topk=selector_topk,
+            min_score=selector_min_score,
+        )
+        return {"entries": entries, "prompt": prompt, "fallback_entries": fallback_entries}
+
+    if selector_name == "embedding_llm":
+        candidate_topk = max(int(embedding_candidate_pool), int(selector_topk))
+        entries = select_interest_entries_embedding(
+            user_interest_text,
+            item_title=item_title,
+            item_feature=item_feature,
+            history=history,
+            embedding_model_path=embedding_model_path,
+            topk=candidate_topk,
+            min_score=selector_min_score,
+        )
+        if not entries:
+            return None
+        prompt = _build_llm_interest_selector_prompt(
+            entries,
+            item_title=item_title,
+            item_feature=item_feature,
+            history=history,
+            topk=selector_topk,
+        )
+        return {
+            "entries": entries,
+            "prompt": prompt,
+            "fallback_entries": entries[: max(1, int(selector_topk))],
+        }
+    return None
+
+
 def _build_jobs(
     kept_users_sorted: List[int],
     user_hist: Dict[int, List[int]],
@@ -629,6 +707,7 @@ def _build_jobs(
     meta_items: Dict[int, Dict],
     user_interest_map: Dict[int, str],
     item_feature_map: Dict[int, str],
+    allowed_pairs: set[tuple[int, int]] | None,
     selector_name: str,
     selector_topk: int,
     embedding_candidate_pool: int,
@@ -642,9 +721,13 @@ def _build_jobs(
     llm_infer_backend: str,
     api_port: int,
     api_model_name: str,
-) -> Iterable[Dict]:
+) -> List[Dict]:
     topk = max(1, min(10, int(recommended_item_topk)))
-    for user_id in kept_users_sorted:
+    jobs: List[Dict] = []
+    pending_specs: List[Dict] = []
+    pending_requests: List[Dict] = []
+    user_iter = tqdm(kept_users_sorted, total=len(kept_users_sorted), desc="[Build Jobs]", unit="user")
+    for user_id in user_iter:
         items = user_hist.get(user_id, [])
         if not items:
             continue
@@ -667,32 +750,37 @@ def _build_jobs(
         history_str = _format_history_titles(history_titles)
         user_interest_full = user_interest_map.get(user_id, "N/A")
         for item_id in candidates:
+            if allowed_pairs is not None and (user_id, item_id) not in allowed_pairs:
+                continue
             item_title = meta_items[item_id]["title"]
             item_feature_for_selection = item_feature_map.get(item_id, "")
-            selector_prompt = ""
             if selector_name in {"llm", "embedding_llm"}:
-                selector_entries = []
-                if selector_name == "llm":
-                    selector_entries = extract_interest_entries(user_interest_full)
-                else:
-                    candidate_topk = max(int(embedding_candidate_pool), int(selector_topk))
-                    selector_entries = select_interest_entries_embedding(
-                        user_interest_full,
-                        item_title=item_title,
-                        item_feature=item_feature_for_selection,
-                        history=history_str,
-                        embedding_model_path=embedding_model_path,
-                        topk=candidate_topk,
-                        min_score=selector_min_score,
-                    )
-                if selector_entries:
-                    selector_prompt = _build_llm_interest_selector_prompt(
-                        selector_entries,
-                        item_title=item_title,
-                        item_feature=item_feature_for_selection,
-                        history=history_str,
-                        topk=selector_topk,
-                    )
+                request = _build_selector_request(
+                    user_interest_full,
+                    item_title=item_title,
+                    item_feature=item_feature_for_selection,
+                    history=history_str,
+                    selector_name=selector_name,
+                    selector_topk=selector_topk,
+                    embedding_candidate_pool=embedding_candidate_pool,
+                    embedding_model_path=embedding_model_path,
+                    selector_min_score=selector_min_score,
+                    selector_idf=selector_idf,
+                )
+                pending_specs.append(
+                    {
+                        "user_id": user_id,
+                        "item_id": item_id,
+                        "have_review": (last_item_id is not None) and (item_id == last_item_id),
+                        "history": history_str,
+                        "item_title": item_title,
+                        "user_interest_full": user_interest_full,
+                        "item_feature_for_selection": item_feature_for_selection,
+                    }
+                )
+                pending_requests.append(request)
+                continue
+
             user_interest = _select_user_interest_text(
                 user_interest_full,
                 item_title=item_title,
@@ -709,14 +797,7 @@ def _build_jobs(
                 api_port=api_port,
                 api_model_name=api_model_name,
             )
-            prompt = render_explain_prompt(
-                "user-interest",
-                args.prompt_type,
-                item_title=item_title,
-                history=history_str,
-                user_interest=user_interest,
-            )
-            yield {
+            jobs.append({
                 "user_id": user_id,
                 "item_id": item_id,
                 "have_review": (last_item_id is not None) and (item_id == last_item_id),
@@ -725,9 +806,83 @@ def _build_jobs(
                 "user_interest": user_interest,
                 "user_interest_full": user_interest_full,
                 "item_feature_for_selection": item_feature_for_selection,
+                "selector_prompt": "",
+                "prompt": render_explain_prompt(
+                    "user-interest",
+                    args.prompt_type,
+                    item_title=item_title,
+                    history=history_str,
+                    user_interest=user_interest,
+                ),
+            })
+
+    if pending_requests:
+        prompts = [req["prompt"] for req in pending_requests if req is not None]
+        raw_outputs: List[str] = []
+        if prompts:
+            batch_size = max(1, getattr(args, "vllm_batch_size", 64))
+            total_batches = (len(prompts) + batch_size - 1) // batch_size
+            progress = tqdm(
+                range(0, len(prompts), batch_size),
+                total=total_batches,
+                desc="[Selector] batched",
+                unit="batch",
+            )
+            for start in progress:
+                batch_prompts = prompts[start:start + batch_size]
+                batch_outputs = call_llm_no_image_batch(
+                    batch_prompts,
+                    api_port,
+                    api_model_name,
+                    infer_backend=llm_infer_backend,
+                )
+                raw_outputs.extend(batch_outputs)
+                if is_local_vllm_enabled(llm_infer_backend):
+                    stats = get_local_vllm_last_stats()
+                    if stats:
+                        progress.set_postfix_str(
+                            f"tok/s in={stats.get('prompt_tok_s', 0.0):.0f} "
+                            f"out={stats.get('output_tok_s', 0.0):.0f} "
+                            f"total={stats.get('total_tok_s', 0.0):.0f} "
+                            f"cum={stats.get('cum_total_tok_s', 0.0):.0f}"
+                        )
+
+        output_idx = 0
+        for spec, request in zip(pending_specs, pending_requests):
+            user_interest = spec["user_interest_full"]
+            selector_prompt = ""
+            if request is not None:
+                selector_prompt = request["prompt"]
+                raw = raw_outputs[output_idx] if output_idx < len(raw_outputs) else ""
+                output_idx += 1
+                selected_entries = _parse_llm_selected_numbers(
+                    raw, request["entries"], selector_topk
+                )
+                if not selected_entries:
+                    selected_entries = request["fallback_entries"]
+                user_interest = format_interest_entries(
+                    selected_entries, max_chars=max_user_interest_chars
+                ) or spec["user_interest_full"]
+            jobs.append({
+                "user_id": spec["user_id"],
+                "item_id": spec["item_id"],
+                "have_review": spec["have_review"],
+                "history": spec["history"],
+                "item_title": spec["item_title"],
+                "user_interest": user_interest,
+                "user_interest_full": spec["user_interest_full"],
+                "item_feature_for_selection": spec["item_feature_for_selection"],
                 "selector_prompt": selector_prompt,
-                "prompt": prompt,
-            }
+                "prompt": render_explain_prompt(
+                    "user-interest",
+                    args.prompt_type,
+                    item_title=spec["item_title"],
+                    history=spec["history"],
+                    user_interest=user_interest,
+                ),
+            })
+
+    return jobs
 
 
 def _run_one_job(job: Dict, api_port: int, api_model_name: str):
@@ -841,6 +996,7 @@ def get_explain(args):
             f"user_interest_users={len(user_interest_map)}, item_feature_items={len(item_feature_map)}"
         )
     selector_idf = build_interest_idf(user_interest_map.values()) if args.interest_selector != "none" else {}
+    allowed_pairs = _load_allowed_pairs(args.allowed_pairs_file)
 
     user_activity = {user_id: len(items) for user_id, items in user_hist.items()}
     print("[Top Filter] users:", end=" ")
@@ -886,6 +1042,26 @@ def get_explain(args):
         llm_calls_this_gen = 0
         failed_this_gen = 0
 
+        selector_uses_llm = args.interest_selector in {"llm", "embedding_llm"}
+        if is_local_vllm_enabled(args.text_infer_backend) and selector_uses_llm:
+            selector_model_path = str(args.selector_vllm_model_path or args.vllm_model_path).strip()
+            print(
+                f"[Stage] selector runtime: model_path={selector_model_path}, "
+                f"batch_size={max(1, int(args.selector_vllm_batch_size or args.vllm_batch_size))}, "
+                f"max_new_tokens={int(args.selector_vllm_max_new_tokens or args.vllm_max_new_tokens)}"
+            )
+            configure_local_vllm(
+                enabled=True,
+                model_path=selector_model_path,
+                tensor_parallel_size=args.vllm_tensor_parallel_size,
+                gpu_memory_utilization=args.vllm_gpu_memory_utilization,
+                max_model_len=args.vllm_max_model_len,
+                max_num_seqs=args.vllm_max_num_seqs,
+                dtype=args.vllm_dtype,
+                max_new_tokens=int(args.selector_vllm_max_new_tokens or args.vllm_max_new_tokens),
+            )
+            warmup_local_vllm()
+
         jobs = list(
             _build_jobs(
                 kept_users_sorted,
@@ -894,6 +1070,7 @@ def get_explain(args):
                 meta_items,
                 user_interest_map,
                 item_feature_map,
+                allowed_pairs,
                 args.interest_selector,
                 args.selected_interest_topk,
                 args.embedding_candidate_pool,
@@ -909,6 +1086,25 @@ def get_explain(args):
                 args.api_model_name,
             )
         )
+
+        if is_local_vllm_enabled(args.text_infer_backend):
+            if selector_uses_llm:
+                close_local_vllm()
+            print(
+                f"[Stage] generation runtime: model_path={args.vllm_model_path}, "
+                f"batch_size={args.vllm_batch_size}, max_new_tokens={args.vllm_max_new_tokens}"
+            )
+            configure_local_vllm(
+                enabled=True,
+                model_path=args.vllm_model_path,
+                tensor_parallel_size=args.vllm_tensor_parallel_size,
+                gpu_memory_utilization=args.vllm_gpu_memory_utilization,
+                max_model_len=args.vllm_max_model_len,
+                max_num_seqs=args.vllm_max_num_seqs,
+                dtype=args.vllm_dtype,
+                max_new_tokens=args.vllm_max_new_tokens,
+            )
+            warmup_local_vllm()
         _write_prompt_dump(prompt_file, jobs, prompt_cols)
 
         if is_local_vllm_enabled(args.text_infer_backend):
@@ -989,6 +1185,9 @@ if __name__ == "__main__":
     parser.add_argument("--vllm_dtype", type=str, default="auto")
     parser.add_argument("--vllm_max_new_tokens", type=int, default=128)
     parser.add_argument("--vllm_batch_size", type=int, default=64)
+    parser.add_argument("--selector_vllm_model_path", type=str, default="")
+    parser.add_argument("--selector_vllm_max_new_tokens", type=int, default=64)
+    parser.add_argument("--selector_vllm_batch_size", type=int, default=64)
     parser.add_argument("--num_workers", type=int, default=32)
     parser.add_argument("--prompt_type", type=str, default="specialized", choices=["specialized", "controlled"])
     parser.add_argument(
@@ -1021,6 +1220,7 @@ if __name__ == "__main__":
     parser.add_argument("--history_file", type=str, default="data/history.csv")
     parser.add_argument("--recommendation_file", type=str, default="data/amazon_industrial_and_scientific_top10.txt",
                         help="每行一个用户及其推荐物品列表，兼容 tab 或空格分隔")
+    parser.add_argument("--allowed_pairs_file", type=str, default="")
     args = parser.parse_args()
     if (not args.user_interest_file) and args.user_cot_file:
         args.user_interest_file = args.user_cot_file

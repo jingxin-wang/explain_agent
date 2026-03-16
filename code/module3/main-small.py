@@ -1763,13 +1763,15 @@ def combine_attribute_feature_file(args, type, expected_total=None):
         df['item_id'] = pd.to_numeric(df['item_id'], errors='coerce')
         df = df[df['item_id'].notna()]
         df['item_id'] = df['item_id'].astype(int)
-        value_cols = [c for c in df.columns if c != 'item_id']
+        value_cols = [c for c in df.columns if c not in {'item_id', 'title'}]
         if value_cols:
             keep_mask = pd.Series(False, index=df.index)
             for col in value_cols:
                 col_values = df[col].fillna('').astype(str).str.strip().str.lower()
                 keep_mask = keep_mask | (~col_values.isin({'', 'nan', 'none', 'null'}))
             df = df[keep_mask]
+        else:
+            df = df.iloc[0:0]
         df = df.drop_duplicates(subset=['item_id'], keep='first').sort_values(by='item_id').reset_index(drop=True)
         end_idx = max(0, int(expected_total)) if expected_total is not None else len(df)
         save_path = os.path.join(

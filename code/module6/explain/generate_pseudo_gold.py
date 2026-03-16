@@ -1,10 +1,11 @@
 import argparse
+import hashlib
+import json
 import math
 import os
-import random
 import re
 from collections import Counter
-from typing import Dict, Iterable, List
+from typing import Dict, List
 
 import pandas as pd
 from tqdm import tqdm
@@ -22,9 +23,29 @@ from call_llm_local import (
     is_local_vllm_enabled,
     warmup_local_vllm,
 )
+from explain_prompt_renderer import render_interest_selector_prompt
+from interest_selector import (
+    build_interest_idf,
+    extract_interest_entries,
+    format_interest_entries,
+    select_interest_entries,
+    select_interest_entries_embedding,
+)
 from summary_utils import format_item_feature_summary
 
 DEFAULT_DATASET = "amazon_industrial_and_scientific"
+_PROMPT_MODE_LABELS = {
+    "history-only": "history_only",
+    "user-interest": "user_interest",
+    "item-feature": "item_feature",
+    "user-interest-and-item-feature": "joint",
+}
+_PSEUDO_GOLD_TEMPLATE_KEYS = {
+    "history-only": "pseudo_gold_history_only",
+    "user-interest": "pseudo_gold_user_interest",
+    "item-feature": "pseudo_gold_item_feature",
+    "user-interest-and-item-feature": "pseudo_gold_joint",
+}
 
 
 def _with_dataset_subdir(path: str, dataset: str) -> str:
@@ -123,10 +144,6 @@ def _apply_dataset_paths(args):
         args.item_feature_files = [
             _resolve_external_output_path(path, args.dataset) for path in args.item_feature_files
         ]
-
-
-def _get_prompt_template() -> str:
-    return random.choice(en_prompt_template["pseudo_gold_joint"])
 
 
 def extract_answer(text: str) -> str:
@@ -284,6 +301,25 @@ def _format_user_profile_text(text: str, max_chars: int) -> str:
     if not cleaned:
         return ""
     return cleaned
+
+
+def _template_index(*parts: str, size: int) -> int:
+    normalized = [str(part) for part in parts]
+    digest = hashlib.md5(json.dumps(normalized, ensure_ascii=True).encode("utf-8")).hexdigest()
+    return int(digest[:8], 16) % max(1, size)
+
+
+def _normalize_csv_text(value) -> str:
+    text = str(value or "").strip()
+    return "" if text.lower() == "nan" else text
+
+
+def _has_usable_text(value) -> bool:
+    text = _normalize_csv_text(value)
+    if not text:
+        return False
+    compact = re.sub(r"\s+", " ", text).strip().lower()
+    return compact not in {"n/a", "na", "none", "null"}
 
 
 def _load_user_interest_map(path: str, max_chars: int) -> Dict[int, str]:
@@ -466,7 +502,7 @@ def _format_history_block(history_titles: List[str]) -> str:
 
 def _strip_existing_pseudo_gold_blocks(text: str) -> str:
     cleaned = re.sub(
-        r"(?is)\n*Return only:\s*answer:\s*<explanation>\s*$",
+        r"(?is)\n*(?:\[Output\]\s*)?Return only:\s*answer:\s*<explanation>\s*$",
         "",
         str(text or "").strip(),
     ).rstrip()
@@ -477,40 +513,209 @@ def _strip_existing_pseudo_gold_blocks(text: str) -> str:
 
 
 def _render_pseudo_gold_prompt(
-    prompt_template: str,
+    prompt_mode: str,
+    prompt_style: str,
     *,
     item_title: str,
     history: str,
     user_interest: str,
     item_feature: str,
 ) -> str:
-    prefix = _strip_existing_pseudo_gold_blocks(
-        prompt_template.format(
-            item_title=item_title,
-            history=history,
-            user_interest=user_interest,
-            item_feature=item_feature,
-        )
+    if prompt_style != "specialized":
+        raise ValueError(f"Unsupported gold prompt_style: {prompt_style}")
+    template_key = _PSEUDO_GOLD_TEMPLATE_KEYS[prompt_mode]
+    templates = en_prompt_template[template_key]
+    index = _template_index(
+        item_title,
+        history,
+        user_interest,
+        item_feature,
+        prompt_mode,
+        template_key,
+        size=len(templates),
     )
-    parts = [
-        prefix,
-        "",
-        "[Recommended item]",
-        str(item_title).strip(),
-        "",
-        "[User history]",
-        str(history).strip(),
-        "",
-        "[User preference evidence]",
-        str(user_interest).strip(),
-        "",
-        "[Item feature evidence]",
-        str(item_feature).strip(),
-        "",
-        "Return only:",
-        "answer: <explanation>",
-    ]
-    return "\n".join(parts)
+    rendered = templates[index].format(
+        item_title=item_title,
+        history=history,
+        user_interest=user_interest or "N/A",
+        item_feature=item_feature or "N/A",
+    )
+    return rendered.strip() + "\n"
+
+
+def _resolve_prompt_mode(user_interest: str, item_feature: str) -> str:
+    has_user_interest = _has_usable_text(user_interest)
+    has_item_feature = _has_usable_text(item_feature)
+    if has_user_interest and has_item_feature:
+        return "user-interest-and-item-feature"
+    if has_item_feature:
+        return "item-feature"
+    if has_user_interest:
+        return "user-interest"
+    return "history-only"
+
+
+def _build_interest_selector_prompt(
+    entries: List[str],
+    *,
+    item_title: str,
+    item_feature: str,
+    history: str,
+    topk: int,
+) -> str:
+    entry_text = format_interest_entries(entries) or "N/A"
+    return render_interest_selector_prompt(
+        item_title=str(item_title or "").strip() or "N/A",
+        history=str(history or "").strip() or "N/A",
+        item_feature=str(item_feature or "").strip() or "N/A",
+        candidate_user_interest_points=entry_text,
+        topk=topk,
+    )
+
+
+def _parse_llm_selected_numbers(text: str, entries: List[str], topk: int) -> List[str]:
+    raw = str(text or "").strip()
+    if not raw:
+        return []
+    numbers: List[int] = []
+    match = re.search(r"\{[\s\S]*\}", raw)
+    candidates = [match.group(0)] if match else []
+    candidates.append(raw)
+    for candidate in candidates:
+        try:
+            parsed = json.loads(candidate)
+            nums = parsed.get("selected_numbers", [])
+            if isinstance(nums, list):
+                numbers = [int(x) for x in nums if str(x).strip().isdigit()]
+                break
+        except Exception:
+            pass
+        m = re.search(r"selected_numbers\s*[:=]\s*\[([^\]]*)\]", candidate, flags=re.I)
+        if m:
+            numbers = [int(x) for x in re.findall(r"\d+", m.group(1))]
+            break
+    if not numbers:
+        numbers = [int(x) for x in re.findall(r"\d+", raw)]
+
+    selected = []
+    seen = set()
+    for num in numbers:
+        if num < 1 or num > len(entries) or num in seen:
+            continue
+        seen.add(num)
+        selected.append(entries[num - 1])
+        if len(selected) >= max(1, int(topk)):
+            break
+    return selected
+
+
+def _build_selector_request(
+    user_interest_text: str,
+    *,
+    item_title: str,
+    item_feature: str,
+    history: str,
+    selector_name: str,
+    selector_topk: int,
+    embedding_candidate_pool: int,
+    embedding_model_path: str,
+    embedding_device: str,
+    selector_min_score: float,
+    selector_idf: Dict[str, float],
+):
+    if selector_name == "llm":
+        entries = extract_interest_entries(user_interest_text)
+        if not entries:
+            return None
+        prompt = _build_interest_selector_prompt(
+            entries,
+            item_title=item_title,
+            item_feature=item_feature,
+            history=history,
+            topk=selector_topk,
+        )
+        fallback_entries = select_interest_entries(
+            user_interest_text,
+            item_title=item_title,
+            item_feature=item_feature,
+            history=history,
+            idf_map=selector_idf,
+            topk=selector_topk,
+            min_score=selector_min_score,
+        )
+        return {"entries": entries, "prompt": prompt, "fallback_entries": fallback_entries}
+
+    if selector_name == "embedding_llm":
+        candidate_topk = max(int(embedding_candidate_pool), int(selector_topk))
+        entries = select_interest_entries_embedding(
+            user_interest_text,
+            item_title=item_title,
+            item_feature=item_feature,
+            history=history,
+            embedding_model_path=embedding_model_path,
+            embedding_device=embedding_device,
+            topk=candidate_topk,
+            min_score=selector_min_score,
+        )
+        if not entries:
+            return None
+        prompt = _build_interest_selector_prompt(
+            entries,
+            item_title=item_title,
+            item_feature=item_feature,
+            history=history,
+            topk=selector_topk,
+        )
+        return {
+            "entries": entries,
+            "prompt": prompt,
+            "fallback_entries": entries[: max(1, int(selector_topk))],
+        }
+    return None
+
+
+def _select_user_interest_text(
+    user_interest_text: str,
+    *,
+    item_title: str,
+    item_feature: str,
+    history: str,
+    selector_name: str,
+    selector_topk: int,
+    embedding_candidate_pool: int,
+    embedding_model_path: str,
+    embedding_device: str,
+    selector_min_score: float,
+    selector_idf: Dict[str, float],
+) -> tuple[str, str]:
+    if selector_name == "none":
+        return user_interest_text, ""
+
+    if selector_name == "embedding":
+        selected_entries = select_interest_entries_embedding(
+            user_interest_text,
+            item_title=item_title,
+            item_feature=item_feature,
+            history=history,
+            embedding_model_path=embedding_model_path,
+            embedding_device=embedding_device,
+            topk=selector_topk,
+            min_score=selector_min_score,
+        )
+        selected_text = format_interest_entries(selected_entries)
+        return selected_text or user_interest_text, ""
+
+    selected_entries = select_interest_entries(
+        user_interest_text,
+        item_title=item_title,
+        item_feature=item_feature,
+        history=history,
+        idf_map=selector_idf,
+        topk=selector_topk,
+        min_score=selector_min_score,
+    )
+    selected_text = format_interest_entries(selected_entries)
+    return selected_text or user_interest_text, ""
 
 
 def _build_jobs(
@@ -521,11 +726,11 @@ def _build_jobs(
     user_interest_map: Dict[int, str],
     item_feature_map: Dict[int, str],
     max_history_items: int,
-    prompt_template: str,
     recommended_item_topk: int,
     keep_full_history: bool,
-) -> Iterable[Dict]:
+) -> List[Dict]:
     topk = min(10, max(1, int(recommended_item_topk)))
+    specs: List[Dict] = []
     for user_id in kept_users_sorted:
         items = user_hist.get(user_id, [])
         if not items:
@@ -543,9 +748,9 @@ def _build_jobs(
         history_str = _format_history_block(history_titles)
         for item_id in candidates:
             item_title = meta_items[item_id]["title"]
-            user_interest = user_interest_map.get(user_id, "N/A")
-            item_feature = item_feature_map.get(item_id, "N/A")
-            yield {
+            user_interest = user_interest_map.get(user_id, "")
+            item_feature = item_feature_map.get(item_id, "")
+            specs.append({
                 "user_id": user_id,
                 "item_id": item_id,
                 "have_review": (last_item_id is not None) and (item_id == last_item_id),
@@ -553,14 +758,161 @@ def _build_jobs(
                 "item_title": item_title,
                 "user_interest": user_interest,
                 "item_feature": item_feature,
+            })
+    return specs
+
+
+def _finalize_jobs(specs: List[Dict], args) -> List[Dict]:
+    needs_selector = args.interest_selector != "none"
+    selector_idf = (
+        build_interest_idf(
+            spec["user_interest"]
+            for spec in specs
+            if _has_usable_text(spec.get("user_interest", ""))
+        )
+        if needs_selector
+        else {}
+    )
+    pending_specs: List[Dict] = []
+    pending_requests: List[Dict | None] = []
+    jobs: List[Dict] = []
+
+    for spec in specs:
+        user_interest_full = spec.get("user_interest", "")
+        item_feature = spec.get("item_feature", "")
+        prompt_mode = _resolve_prompt_mode(user_interest_full, item_feature)
+        use_selector = (
+            needs_selector
+            and prompt_mode in {"user-interest", "user-interest-and-item-feature"}
+            and _has_usable_text(user_interest_full)
+        )
+
+        if use_selector and args.interest_selector in {"llm", "embedding_llm"}:
+            request = _build_selector_request(
+                user_interest_full,
+                item_title=spec["item_title"],
+                item_feature=item_feature,
+                history=spec["history"],
+                selector_name=args.interest_selector,
+                selector_topk=args.selected_interest_topk,
+                embedding_candidate_pool=args.embedding_candidate_pool,
+                embedding_model_path=args.embedding_model_path,
+                embedding_device=args.embedding_device,
+                selector_min_score=args.selected_interest_min_score,
+                selector_idf=selector_idf,
+            )
+            pending_specs.append(spec)
+            pending_requests.append(request)
+            continue
+
+        selected_user_interest = user_interest_full
+        selector_prompt = ""
+        if use_selector:
+            selected_user_interest, selector_prompt = _select_user_interest_text(
+                user_interest_full,
+                item_title=spec["item_title"],
+                item_feature=item_feature,
+                history=spec["history"],
+                selector_name=args.interest_selector,
+                selector_topk=args.selected_interest_topk,
+                embedding_candidate_pool=args.embedding_candidate_pool,
+                embedding_model_path=args.embedding_model_path,
+                embedding_device=args.embedding_device,
+                selector_min_score=args.selected_interest_min_score,
+                selector_idf=selector_idf,
+            )
+
+        final_mode = _resolve_prompt_mode(selected_user_interest, item_feature)
+        jobs.append(
+            {
+                **spec,
+                "user_interest_full": user_interest_full,
+                "user_interest": selected_user_interest or "N/A",
+                "item_feature": item_feature or "N/A",
+                "prompt_mode": final_mode,
+                "prompt_mode_label": _PROMPT_MODE_LABELS[final_mode],
+                "selector_prompt": selector_prompt,
                 "prompt": _render_pseudo_gold_prompt(
-                    prompt_template,
-                    item_title=item_title,
-                    history=history_str,
-                    user_interest=user_interest,
-                    item_feature=item_feature,
+                    final_mode,
+                    args.prompt_style,
+                    item_title=spec["item_title"],
+                    history=spec["history"],
+                    user_interest=selected_user_interest or "N/A",
+                    item_feature=item_feature or "N/A",
                 ),
             }
+        )
+
+    if pending_requests:
+        prompts = [req["prompt"] for req in pending_requests if req is not None]
+        raw_outputs = []
+        if prompts:
+            selector_batch_size = max(1, int(args.selector_vllm_batch_size or args.vllm_batch_size))
+            total_batches = (len(prompts) + selector_batch_size - 1) // selector_batch_size
+            progress = tqdm(
+                range(0, len(prompts), selector_batch_size),
+                total=total_batches,
+                desc="[Selector] batched",
+                unit="batch",
+            )
+            for start in progress:
+                batch_prompts = prompts[start:start + selector_batch_size]
+                batch_outputs = call_llm_no_image_batch(
+                    batch_prompts,
+                    args.api_port,
+                    args.api_model_name,
+                    infer_backend=args.text_infer_backend,
+                )
+                raw_outputs.extend(batch_outputs)
+                if is_local_vllm_enabled(args.text_infer_backend):
+                    stats = get_local_vllm_last_stats()
+                    if stats:
+                        progress.set_postfix_str(
+                            f"tok/s in={stats.get('prompt_tok_s', 0.0):.0f} "
+                            f"out={stats.get('output_tok_s', 0.0):.0f} "
+                            f"total={stats.get('total_tok_s', 0.0):.0f} "
+                            f"cum={stats.get('cum_total_tok_s', 0.0):.0f}"
+                        )
+
+        output_idx = 0
+        for spec, request in zip(pending_specs, pending_requests):
+            user_interest_full = spec.get("user_interest", "")
+            item_feature = spec.get("item_feature", "")
+            selected_user_interest = user_interest_full
+            selector_prompt = ""
+            if request is not None:
+                selector_prompt = request["prompt"]
+                raw = raw_outputs[output_idx] if output_idx < len(raw_outputs) else ""
+                output_idx += 1
+                selected_entries = _parse_llm_selected_numbers(
+                    raw, request["entries"], args.selected_interest_topk
+                )
+                if not selected_entries:
+                    selected_entries = request["fallback_entries"]
+                selected_user_interest = format_interest_entries(selected_entries) or user_interest_full
+
+            final_mode = _resolve_prompt_mode(selected_user_interest, item_feature)
+            jobs.append(
+                {
+                    **spec,
+                    "user_interest_full": user_interest_full,
+                    "user_interest": selected_user_interest or "N/A",
+                    "item_feature": item_feature or "N/A",
+                    "prompt_mode": final_mode,
+                    "prompt_mode_label": _PROMPT_MODE_LABELS[final_mode],
+                    "selector_prompt": selector_prompt,
+                    "prompt": _render_pseudo_gold_prompt(
+                        final_mode,
+                        args.prompt_style,
+                        item_title=spec["item_title"],
+                        history=spec["history"],
+                        user_interest=selected_user_interest or "N/A",
+                        item_feature=item_feature or "N/A",
+                    ),
+                }
+            )
+
+    return jobs
 
 
 def _run_jobs_vllm(jobs: List[Dict], args, out_file: str, cols: List[str], prompt_out_file: str, prompt_cols: List[str]):
@@ -593,6 +945,10 @@ def _run_jobs_vllm(jobs: List[Dict], args, out_file: str, cols: List[str], promp
                         "item_id": job["item_id"],
                         "item_title": job["item_title"],
                         "history": job["history"],
+                        "prompt_mode": job.get("prompt_mode_label", ""),
+                        "selected_user_interest": job.get("user_interest", ""),
+                        "item_feature": job.get("item_feature", ""),
+                        "selector_prompt": job.get("selector_prompt", ""),
                         "prompt": job["prompt"],
                     }
                 )
@@ -675,19 +1031,44 @@ def generate_pseudo_gold(args):
         recommended_item_ids,
     )
 
-    prompt_template = _get_prompt_template()
-    jobs = list(
-        _build_jobs(
-            kept_users_sorted,
-            user_hist,
-            user_recommend_items,
-            meta_items,
-            user_interest_map,
-            item_feature_map,
-            args.max_history_items,
-            prompt_template,
-            args.recommended_item_topk,
-            args.keep_full_history,
+    job_specs = _build_jobs(
+        kept_users_sorted,
+        user_hist,
+        user_recommend_items,
+        meta_items,
+        user_interest_map,
+        item_feature_map,
+        args.max_history_items,
+        args.recommended_item_topk,
+        args.keep_full_history,
+    )
+    selector_uses_llm = args.interest_selector in {"llm", "embedding_llm"}
+    if is_local_vllm_enabled(args.text_infer_backend) and selector_uses_llm:
+        selector_model_path = str(args.selector_vllm_model_path or args.vllm_model_path).strip()
+        print(
+            f"[Stage] selector runtime: model_path={selector_model_path}, "
+            f"batch_size={max(1, int(args.selector_vllm_batch_size or args.vllm_batch_size))}, "
+            f"max_new_tokens={int(args.selector_vllm_max_new_tokens or args.vllm_max_new_tokens)}"
+        )
+        configure_local_vllm(
+            enabled=True,
+            model_path=selector_model_path,
+            tensor_parallel_size=args.vllm_tensor_parallel_size,
+            gpu_memory_utilization=args.vllm_gpu_memory_utilization,
+            max_model_len=args.vllm_max_model_len,
+            max_num_seqs=args.vllm_max_num_seqs,
+            dtype=args.vllm_dtype,
+            max_new_tokens=int(args.selector_vllm_max_new_tokens or args.vllm_max_new_tokens),
+        )
+        warmup_local_vllm()
+
+    jobs = _finalize_jobs(job_specs, args)
+    mode_counter = Counter(job["prompt_mode_label"] for job in jobs)
+    print(
+        "[Prompt Routing] "
+        + ", ".join(
+            f"{name}={mode_counter.get(name, 0)}"
+            for name in ["history_only", "user_interest", "item_feature", "joint"]
         )
     )
     print(f"[vLLM] model_path={args.vllm_model_path}, batch_size={args.vllm_batch_size}, requests={len(jobs)}")
@@ -699,7 +1080,35 @@ def generate_pseudo_gold(args):
     if os.path.exists(prompt_out_file):
         os.remove(prompt_out_file)
     cols = ["user_id", "item_id", "item_title", "history", "pseudo_gold"]
-    prompt_cols = ["user_id", "item_id", "item_title", "history", "prompt"]
+    prompt_cols = [
+        "user_id",
+        "item_id",
+        "item_title",
+        "history",
+        "prompt_mode",
+        "selected_user_interest",
+        "item_feature",
+        "selector_prompt",
+        "prompt",
+    ]
+    if is_local_vllm_enabled(args.text_infer_backend):
+        if selector_uses_llm:
+            close_local_vllm()
+        print(
+            f"[Stage] generation runtime: model_path={args.vllm_model_path}, "
+            f"batch_size={args.vllm_batch_size}, max_new_tokens={args.vllm_max_new_tokens}"
+        )
+        configure_local_vllm(
+            enabled=True,
+            model_path=args.vllm_model_path,
+            tensor_parallel_size=args.vllm_tensor_parallel_size,
+            gpu_memory_utilization=args.vllm_gpu_memory_utilization,
+            max_model_len=args.vllm_max_model_len,
+            max_num_seqs=args.vllm_max_num_seqs,
+            dtype=args.vllm_dtype,
+            max_new_tokens=args.vllm_max_new_tokens,
+        )
+        warmup_local_vllm()
     _run_jobs_vllm(jobs, args, out_file, cols, prompt_out_file, prompt_cols)
     print(f"[Output File] {out_file}")
     print(f"[Prompt File] {prompt_out_file}")
@@ -726,10 +1135,25 @@ if __name__ == "__main__":
     parser.add_argument("--vllm_dtype", type=str, default="auto")
     parser.add_argument("--vllm_max_new_tokens", type=int, default=160)
     parser.add_argument("--vllm_batch_size", type=int, default=64)
+    parser.add_argument("--selector_vllm_model_path", type=str, default="")
+    parser.add_argument("--selector_vllm_max_new_tokens", type=int, default=64)
+    parser.add_argument("--selector_vllm_batch_size", type=int, default=64)
+    parser.add_argument("--prompt_style", type=str, default="specialized", choices=["specialized"])
     parser.add_argument("--user_interest_file", type=str, default="")
     parser.add_argument("--user_interest_files", type=str, nargs="*", default=[])
     parser.add_argument("--item_feature_file", type=str, default="")
     parser.add_argument("--item_feature_files", type=str, nargs="*", default=[])
+    parser.add_argument(
+        "--interest_selector",
+        type=str,
+        default="embedding_llm",
+        choices=["none", "llm", "embedding", "embedding_llm"],
+    )
+    parser.add_argument("--selected_interest_topk", type=int, default=2)
+    parser.add_argument("--embedding_candidate_pool", type=int, default=5)
+    parser.add_argument("--selected_interest_min_score", type=float, default=0.0)
+    parser.add_argument("--embedding_model_path", type=str, default="BAAI/bge-small-en-v1.5")
+    parser.add_argument("--embedding_device", type=str, default="cpu")
     parser.add_argument("--max_history_items", type=int, default=16)
     parser.add_argument("--keep_full_history", action="store_true", default=False)
     parser.add_argument("--meta_item_file", type=str, default="data/meta_item.csv")

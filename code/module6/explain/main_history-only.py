@@ -1,4 +1,5 @@
 import argparse
+import csv
 import math
 import os
 import re
@@ -22,6 +23,20 @@ from explain_prompt_renderer import render_explain_prompt
 from summary_utils import polish_explanation_for_lexical
 
 DEFAULT_DATASET = "amazon_industrial_and_scientific"
+
+
+def _load_allowed_pairs(path: str) -> set[tuple[int, int]] | None:
+    if not path:
+        return None
+    allowed: set[tuple[int, int]] = set()
+    with open(path, "r", encoding="utf-8", newline="") as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            try:
+                allowed.add((int(row["user_id"]), int(row["item_id"])))
+            except Exception:
+                continue
+    return allowed
 
 
 def _with_dataset_subdir(path: str, dataset: str) -> str:
@@ -186,6 +201,7 @@ def _build_jobs(
     user_hist: Dict[int, List[int]],
     user_recommend_items: Dict[int, List[int]],
     meta_items: Dict[int, Dict],
+    allowed_pairs: set[tuple[int, int]] | None,
     max_history_items: int,
     recommended_item_topk: int,
     keep_full_history: bool,
@@ -213,6 +229,8 @@ def _build_jobs(
         history_titles = user_hist_no_last_titles[-max_history_items:] if max_history_items > 0 else user_hist_no_last_titles
         history_str = _format_history_titles(history_titles)
         for item_id in candidates:
+            if allowed_pairs is not None and (user_id, item_id) not in allowed_pairs:
+                continue
             item_title = meta_items[item_id]["title"]
             prompt = render_explain_prompt(
                 "history-only",
@@ -333,6 +351,7 @@ def get_explain(args):
                     continue
             if items:
                 user_recommend_items[user_id] = items
+    allowed_pairs = _load_allowed_pairs(args.allowed_pairs_file)
 
     user_activity = {user_id: len(items) for user_id, items in user_hist.items()}
     print("[Top Filter] users:", end=" ")
@@ -381,6 +400,7 @@ def get_explain(args):
                 user_hist,
                 user_recommend_items,
                 meta_items,
+                allowed_pairs,
                 args.max_history_items,
                 args.recommended_item_topk,
                 args.keep_full_history,
@@ -473,6 +493,7 @@ if __name__ == "__main__":
     parser.add_argument("--meta_item_file", type=str, default="data/meta_item.csv")
     parser.add_argument("--history_file", type=str, default="data/history.csv")
     parser.add_argument("--recommendation_file", type=str, default="data/amazon_industrial_and_scientific_top10.txt")
+    parser.add_argument("--allowed_pairs_file", type=str, default="")
     args = parser.parse_args()
     _apply_dataset_paths(args)
     configure_local_vllm(

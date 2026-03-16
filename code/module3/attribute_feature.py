@@ -56,10 +56,10 @@ def _coerce_numeric_attr(value):
 
 def extract_attribute_feature(meta_item):
     # 数字类 属性
-    title = str(meta_item.get('title', '') or '')
+    title = str(meta_item.get('title', '') or '').strip()
     raw_price = meta_item.get('price', '')
     price = str(raw_price).strip() if check_price_format(raw_price) else ''
-    num_feature = {  # 可以动态添加 数字类 属性
+    num_feature = {
         'title': title,
         'price': price
     }

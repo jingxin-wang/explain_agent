@@ -1,0 +1,176 @@
+import argparse
+import json
+import os
+from typing import Dict
+
+
+def dataset_slug(dataset: str) -> str:
+    return str(dataset or "").strip().lower()
+
+
+def percent_tag(user_top_pct: str) -> str:
+    return str(user_top_pct or "").strip().replace(".", "p")
+
+
+def target_dirname(target_kind: str) -> str:
+    mapping = {
+        "history_only": "history-only",
+        "user_interest": "user-interest",
+        "item_feature": "item-feature",
+        "joint": "user-interest-and-item-feature",
+    }
+    if target_kind not in mapping:
+        raise ValueError(f"Unsupported target kind: {target_kind}")
+    return mapping[target_kind]
+
+
+def target_prefix(target_kind: str) -> str:
+    mapping = {
+        "history_only": "explain_agent_history_only",
+        "user_interest": "explain_agent_user_interest",
+        "item_feature": "explain_agent_item_feature",
+        "joint": "explain_agent",
+    }
+    if target_kind not in mapping:
+        raise ValueError(f"Unsupported target kind: {target_kind}")
+    return mapping[target_kind]
+
+
+def dataset_info_name(target_kind: str, dataset: str, user_top_pct: str, topk: str) -> str:
+    slug = dataset_slug(dataset)
+    pct_tag = percent_tag(user_top_pct)
+    if target_kind == "joint":
+        return f"explain_user_interest_and_item_feature_{slug}_{pct_tag}_top{topk}_local"
+    if target_kind == "history_only":
+        return f"explain_history_only_{slug}_{pct_tag}_top{topk}_local"
+    return f"explain_{target_kind}_{slug}_{pct_tag}_top{topk}_local"
+
+
+def data_file_name(target_kind: str, dataset: str) -> str:
+    slug = dataset_slug(dataset)
+    if target_kind == "joint":
+        return f"explain_user_interest_and_item_feature_{slug}.json"
+    if target_kind == "history_only":
+        return f"explain_history_only_{slug}.json"
+    return f"explain_{target_kind}_{slug}.json"
+
+
+def yaml_file_name(target_kind: str, dataset: str, user_top_pct: str, topk: str) -> str:
+    slug = dataset_slug(dataset)
+    pct_tag = percent_tag(user_top_pct)
+    return f"{target_prefix(target_kind)}_{slug}_{pct_tag}_top{topk}_lora_sft.yaml"
+
+
+def yaml_dataset_name(target_kind: str, dataset: str, user_top_pct: str, topk: str) -> str:
+    return dataset_info_name(target_kind, dataset, user_top_pct, topk)
+
+
+def yaml_output_dir(llama_factory_dir: str, target_kind: str, dataset: str, tag: str) -> str:
+    dirname = target_dirname(target_kind)
+    if target_kind == "joint":
+        return os.path.join(
+            llama_factory_dir, "models", "explain_agent", dirname, dataset, tag, "lora"
+        )
+    return os.path.join(
+        llama_factory_dir, "models", "explain_agent", dirname, dataset, tag, "lora"
+    )
+
+
+def ensure_dataset_info(args) -> Dict[str, str]:
+    dataset_info_path = os.path.join(args.llama_factory_dir, "data", "dataset_info.json")
+    with open(dataset_info_path, "r", encoding="utf-8") as f:
+        dataset_info = json.load(f)
+
+    ensured = {}
+    changed = False
+    for target_kind in args.target_kinds:
+        entry_name = dataset_info_name(target_kind, args.dataset, args.user_top_pct, args.recommended_item_topk)
+        file_name = os.path.join(
+            args.dataset, args.tag, data_file_name(target_kind, args.dataset)
+        ).replace("\\", "/")
+        ensured[target_kind] = entry_name
+        if entry_name in dataset_info:
+            print(f"[dataset_info] exists: {entry_name}")
+            continue
+        dataset_info[entry_name] = {"file_name": file_name}
+        changed = True
+        print(f"[dataset_info] added: {entry_name} -> {file_name}")
+
+    if changed:
+        with open(dataset_info_path, "w", encoding="utf-8") as f:
+            json.dump(dataset_info, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+
+    return ensured
+
+
+def ensure_yaml(args, dataset_names: Dict[str, str]) -> None:
+    examples_dir = os.path.join(args.llama_factory_dir, "examples", "train_lora")
+    for target_kind in args.target_kinds:
+        yaml_name = yaml_file_name(target_kind, args.dataset, args.user_top_pct, args.recommended_item_topk)
+        yaml_path = os.path.join(examples_dir, yaml_name)
+        if os.path.exists(yaml_path):
+            print(f"[train_yaml] exists: {yaml_path}")
+            continue
+
+        output_dir = yaml_output_dir(args.llama_factory_dir, target_kind, args.dataset, args.tag)
+        content = "\n".join(
+            [
+                f"model_name_or_path: {args.base_model_path}",
+                "trust_remote_code: true",
+                "",
+                "stage: sft",
+                "do_train: true",
+                "finetuning_type: lora",
+                "lora_rank: 8",
+                "lora_target: all",
+                "",
+                f"dataset_dir: {os.path.join(args.llama_factory_dir, 'data')}",
+                f"dataset: {dataset_names[target_kind]}",
+                "template: llama3",
+                "cutoff_len: 2048",
+                "overwrite_cache: true",
+                "preprocessing_num_workers: 16",
+                "dataloader_num_workers: 8",
+                "",
+                f"output_dir: {output_dir}",
+                "logging_steps: 10",
+                "save_steps: 1000",
+                "plot_loss: true",
+                "overwrite_output_dir: true",
+                "report_to: none",
+                "",
+                "per_device_train_batch_size: 1",
+                "gradient_accumulation_steps: 8",
+                "learning_rate: 1e-4",
+                "num_train_epochs: 3",
+                "lr_scheduler_type: cosine",
+                "warmup_ratio: 0.1",
+                "bf16: true",
+                "",
+                "packing: true",
+                "",
+            ]
+        )
+        with open(yaml_path, "w", encoding="utf-8") as f:
+            f.write(content)
+        print(f"[train_yaml] added: {yaml_path}")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--llama_factory_dir", required=True)
+    parser.add_argument("--dataset", required=True)
+    parser.add_argument("--user_top_pct", required=True)
+    parser.add_argument("--recommended_item_topk", required=True)
+    parser.add_argument("--tag", required=True)
+    parser.add_argument("--base_model_path", required=True)
+    parser.add_argument("--target_kinds", nargs="+", required=True)
+    args = parser.parse_args()
+
+    dataset_names = ensure_dataset_info(args)
+    ensure_yaml(args, dataset_names)
+
+
+if __name__ == "__main__":
+    main()

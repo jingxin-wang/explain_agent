@@ -21,7 +21,15 @@ from call_llm_local import (
 )
 from artifact_locator import resolve_module2_output_prefix, resolve_module3_output_prefix
 from explain_prompt_template import en_prompt_template
-from explain_prompt_renderer import _controlled_sections
+from explain_prompt_renderer import _controlled_sections, render_interest_selector_prompt
+from interest_selector import (
+    build_interest_idf,
+    close_hf_embedding_runtime,
+    extract_interest_entries as extract_interest_entries_shared,
+    format_interest_entries as format_interest_entries_shared,
+    select_interest_entries,
+    select_interest_entries_embedding,
+)
 from summary_utils import format_item_feature_summary, format_user_preference_summary
 
 
@@ -30,6 +38,9 @@ _PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".
 _RANGE_RE = re.compile(r".*_(\d+)_(\d+)\.[^.]+$")
 _POINTS_RANGE_RE = re.compile(r".*_(\d+)_(\d+)_points\.[^.]+$")
 _TARGET_KIND_ALIASES = {
+    "history": "history_only",
+    "history_only": "history_only",
+    "history-only": "history_only",
     "user": "user_interest",
     "user_interest": "user_interest",
     "item": "item_feature",
@@ -50,6 +61,11 @@ _DOMAIN_KEYWORDS = {
     "art": {"sketch", "paint", "chalk", "color", "colored", "art", "drawing", "canvas"},
     "education": {"student", "classroom", "math", "school", "educational", "teaching"},
 }
+_HISTORY_TEMPLATES = [
+    "This recommendation is supported mainly by the user's history of engaging with {primary}, and it also aligns with related history cues around {secondary}.",
+    "The user's past interactions suggest interest in {primary}, and that broader history pattern around {secondary} makes this item a reasonable fit.",
+    "Because the user's history repeatedly points to {primary}, with additional support from {secondary}, this recommendation has a grounded basis.",
+]
 _USER_TEMPLATES = [
     "This recommendation fits the user's interest in {primary} and is also consistent with their history of choosing {secondary}.",
     "The item matches the user's preference for {primary} and aligns with their broader interaction pattern around {secondary}.",
@@ -72,7 +88,7 @@ def _dataset_slug(dataset: str) -> str:
 
 
 def _resolve_target_kinds(values: List[str]) -> List[str]:
-    raw_values = values or ["user_interest", "item_feature", "joint"]
+    raw_values = values or ["history_only", "user_interest", "item_feature", "joint"]
     resolved = []
     seen = set()
     for value in raw_values:
@@ -81,7 +97,7 @@ def _resolve_target_kinds(values: List[str]) -> List[str]:
             continue
         seen.add(key)
         resolved.append(key)
-    return resolved or ["user_interest", "item_feature", "joint"]
+    return resolved or ["history_only", "user_interest", "item_feature", "joint"]
 
 
 def _with_dataset_subdir(path: str, dataset: str) -> str:
@@ -232,6 +248,14 @@ def _clean_user_profile_text(text: str) -> str:
 def _normalize_csv_text(value) -> str:
     text = str(value or "").strip()
     return "" if text.lower() == "nan" else text
+
+
+def _has_usable_text(value) -> bool:
+    text = _normalize_csv_text(value)
+    if not text:
+        return False
+    compact = re.sub(r"\s+", " ", text).strip().lower()
+    return compact not in {"n/a", "na", "none", "null"}
 
 
 def _clean_explain_text(text: str) -> str:
@@ -401,6 +425,15 @@ def _template_index(*parts: str, size: int) -> int:
 
 
 def _build_template_output(kind: str, item_title: str, history_str: str, user_interest: str = "", item_feature: str = "") -> str:
+    if kind == "history":
+        history_entries = [re.sub(r"^\s*\d+\.\s*", "", line).strip() for line in str(history_str or "").splitlines()]
+        history_entries = [line for line in history_entries if line]
+        phrases = _pick_best_phrases(item_title, history_str, history_entries, need=2)
+        primary = phrases[0] if phrases else _fallback_phrase(item_title, "user")
+        secondary = phrases[1] if len(phrases) > 1 else primary
+        template = _HISTORY_TEMPLATES[_template_index(item_title, primary, secondary, size=len(_HISTORY_TEMPLATES))]
+        return template.format(primary=primary, secondary=secondary)
+
     if kind == "user":
         phrases = _pick_best_phrases(item_title, history_str, _split_interest_phrases(user_interest), need=2)
         primary = phrases[0] if phrases else _fallback_phrase(item_title, "user")
@@ -450,6 +483,9 @@ def _build_source_aware_output(
     merged_item_feature = "\n".join(
         part for part in [review_feature, image_feature, text_attribute_feature] if part
     )
+
+    if kind == "history":
+        return _build_template_output("history", item_title, history_str)
 
     if kind == "user":
         review_phrases = _pick_best_phrases(item_title, history_str, _split_interest_phrases(review_interest), need=1)
@@ -511,6 +547,7 @@ def _extract_answer(text: str) -> str:
 
 def _render_sft_prompt(template_key: str, prompt_style: str = "specialized", **kwargs) -> str:
     mode_map = {
+        "sft_history_only": "history-only",
         "sft_user_interest": "user-interest",
         "sft_item_feature": "item-feature",
         "sft_joint": "user-interest-and-item-feature",
@@ -579,6 +616,19 @@ def _build_user_interest_prompt(
         item_title=item_title,
         history=history_str,
         user_interest=user_interest,
+    )
+
+
+def _build_history_only_prompt(
+    item_title: str,
+    history_str: str,
+    prompt_style: str = "specialized",
+) -> str:
+    return _render_sft_prompt(
+        "sft_history_only",
+        prompt_style=prompt_style,
+        item_title=item_title,
+        history=history_str,
     )
 
 
@@ -667,8 +717,12 @@ def _convert_jobs_to_prompt_dump(jobs: List[Dict]) -> List[Dict]:
         }
         if "user_interest" in job:
             row["user_interest"] = job.get("user_interest", "")
+        if "user_interest_full" in job:
+            row["user_interest_full"] = job.get("user_interest_full", "")
         if "item_feature" in job:
             row["item_feature"] = job.get("item_feature", "")
+        if "selector_prompt" in job:
+            row["selector_prompt"] = job.get("selector_prompt", "")
         if "user_interest_sources" in job:
             row["user_interest_sources"] = job.get("user_interest_sources", {})
         if "item_feature_sources" in job:
@@ -792,6 +846,170 @@ def _format_interest_entries(entries: List[str], max_chars: int) -> str:
         return ""
     text = "\n".join(f"{idx}. {entry}" for idx, entry in enumerate(cleaned, start=1))
     return _clip_text(text, max_chars)
+
+
+def _build_llm_interest_selector_prompt(
+    entries: List[str],
+    *,
+    item_title: str,
+    item_feature: str,
+    history: str,
+    topk: int,
+) -> str:
+    entry_text = format_interest_entries_shared(entries) or "N/A"
+    return render_interest_selector_prompt(
+        item_title=str(item_title or "").strip() or "N/A",
+        history=str(history or "").strip() or "N/A",
+        item_feature=str(item_feature or "").strip() or "N/A",
+        candidate_user_interest_points=entry_text,
+        topk=topk,
+    )
+
+
+def _parse_llm_selected_numbers(text: str, entries: List[str], topk: int) -> List[str]:
+    raw = str(text or "").strip()
+    if not raw:
+        return []
+    numbers: List[int] = []
+    match = re.search(r"\{[\s\S]*\}", raw)
+    candidates = [match.group(0)] if match else []
+    candidates.append(raw)
+    for candidate in candidates:
+        try:
+            parsed = json.loads(candidate)
+            nums = parsed.get("selected_numbers", [])
+            if isinstance(nums, list):
+                numbers = [int(x) for x in nums if str(x).strip().isdigit()]
+                break
+        except Exception:
+            pass
+        m = re.search(r"selected_numbers\s*[:=]\s*\[([^\]]*)\]", candidate, flags=re.I)
+        if m:
+            numbers = [int(x) for x in re.findall(r"\d+", m.group(1))]
+            break
+    if not numbers:
+        numbers = [int(x) for x in re.findall(r"\d+", raw)]
+
+    selected = []
+    seen = set()
+    for num in numbers:
+        if num < 1 or num > len(entries) or num in seen:
+            continue
+        seen.add(num)
+        selected.append(entries[num - 1])
+        if len(selected) >= max(1, int(topk)):
+            break
+    return selected
+
+
+def _build_selector_request(
+    user_interest_text: str,
+    *,
+    item_title: str,
+    item_feature: str,
+    history: str,
+    selector_name: str,
+    selector_topk: int,
+    embedding_candidate_pool: int,
+    embedding_model_path: str,
+    embedding_device: str,
+    selector_min_score: float,
+    selector_idf: Dict[str, float],
+):
+    if selector_name == "llm":
+        entries = extract_interest_entries_shared(user_interest_text)
+        if not entries:
+            return None
+        prompt = _build_llm_interest_selector_prompt(
+            entries,
+            item_title=item_title,
+            item_feature=item_feature,
+            history=history,
+            topk=selector_topk,
+        )
+        fallback_entries = select_interest_entries(
+            user_interest_text,
+            item_title=item_title,
+            item_feature=item_feature,
+            history=history,
+            idf_map=selector_idf,
+            topk=selector_topk,
+            min_score=selector_min_score,
+        )
+        return {"entries": entries, "prompt": prompt, "fallback_entries": fallback_entries}
+
+    if selector_name == "embedding_llm":
+        candidate_topk = max(int(embedding_candidate_pool), int(selector_topk))
+        entries = select_interest_entries_embedding(
+            user_interest_text,
+            item_title=item_title,
+            item_feature=item_feature,
+            history=history,
+            embedding_model_path=embedding_model_path,
+            embedding_device=embedding_device,
+            topk=candidate_topk,
+            min_score=selector_min_score,
+        )
+        if not entries:
+            return None
+        prompt = _build_llm_interest_selector_prompt(
+            entries,
+            item_title=item_title,
+            item_feature=item_feature,
+            history=history,
+            topk=selector_topk,
+        )
+        return {
+            "entries": entries,
+            "prompt": prompt,
+            "fallback_entries": entries[: max(1, int(selector_topk))],
+        }
+    return None
+
+
+def _select_user_interest_text(
+    user_interest_text: str,
+    *,
+    item_title: str,
+    item_feature: str,
+    history: str,
+    selector_name: str,
+    selector_topk: int,
+    embedding_candidate_pool: int,
+    embedding_model_path: str,
+    embedding_device: str,
+    selector_min_score: float,
+    selector_idf: Dict[str, float],
+    max_chars: int,
+) -> tuple[str, str]:
+    if selector_name == "none":
+        return user_interest_text, ""
+
+    if selector_name == "embedding":
+        selected_entries = select_interest_entries_embedding(
+            user_interest_text,
+            item_title=item_title,
+            item_feature=item_feature,
+            history=history,
+            embedding_model_path=embedding_model_path,
+            embedding_device=embedding_device,
+            topk=selector_topk,
+            min_score=selector_min_score,
+        )
+        selected_text = format_interest_entries_shared(selected_entries, max_chars=max_chars)
+        return selected_text or user_interest_text, ""
+
+    selected_entries = select_interest_entries(
+        user_interest_text,
+        item_title=item_title,
+        item_feature=item_feature,
+        history=history,
+        idf_map=selector_idf,
+        topk=selector_topk,
+        min_score=selector_min_score,
+    )
+    selected_text = format_interest_entries_shared(selected_entries, max_chars=max_chars)
+    return selected_text or user_interest_text, ""
 
 
 def _read_user_history(path: str) -> Dict[int, List[int]]:
@@ -1361,6 +1579,127 @@ def _build_joint_input(item_title: str, history_str: str, user_interest: str, it
     return _build_basic_input(item_title, history_str)
 
 
+def _append_jobs_for_item(
+    *,
+    target_kinds: set,
+    history_only_jobs: List[Dict],
+    user_interest_jobs: List[Dict],
+    item_feature_jobs: List[Dict],
+    joint_jobs: List[Dict],
+    item_title: str,
+    history_str: str,
+    user_interest: str,
+    user_interest_full: str,
+    item_feature: str,
+    user_interest_sources: Dict[str, str],
+    item_feature_sources: Dict[str, str],
+    selector_prompt: str,
+    prompt_style: str,
+):
+    has_user_interest = _has_usable_text(user_interest)
+    has_item_feature = _has_usable_text(item_feature)
+
+    if "history_only" in target_kinds:
+        prompt = _build_history_only_prompt(
+            item_title,
+            history_str,
+            prompt_style=prompt_style,
+        )
+        sft_fields = _prompt_to_sft_fields(prompt)
+        history_only_jobs.append(
+            {
+                "kind": "history",
+                "instruction": sft_fields["instruction"],
+                "system": sft_fields["system"],
+                "input": sft_fields["input"],
+                "item_title": item_title,
+                "history_str": history_str,
+                "prompt": prompt,
+            }
+        )
+
+    if ("user_interest" in target_kinds) and has_user_interest:
+        prompt = _build_user_interest_prompt(
+            item_title,
+            history_str,
+            user_interest,
+            prompt_style=prompt_style,
+        )
+        sft_fields = _prompt_to_sft_fields(prompt)
+        user_interest_jobs.append(
+            {
+                "kind": "user",
+                "instruction": sft_fields["instruction"],
+                "system": sft_fields["system"],
+                "input": sft_fields["input"],
+                "item_title": item_title,
+                "history_str": history_str,
+                "user_interest": user_interest,
+                "user_interest_full": user_interest_full,
+                "user_interest_sources": user_interest_sources,
+                "selector_prompt": selector_prompt,
+                "prompt": prompt,
+            }
+        )
+
+    if ("item_feature" in target_kinds) and has_item_feature:
+        prompt = _build_item_feature_prompt(
+            item_title,
+            history_str,
+            item_feature,
+            prompt_style=prompt_style,
+        )
+        sft_fields = _prompt_to_sft_fields(prompt)
+        item_feature_jobs.append(
+            {
+                "kind": "item",
+                "instruction": sft_fields["instruction"],
+                "system": sft_fields["system"],
+                "input": sft_fields["input"],
+                "item_title": item_title,
+                "history_str": history_str,
+                "item_feature": item_feature,
+                "item_feature_sources": item_feature_sources,
+                "prompt": prompt,
+            }
+        )
+
+    if ("joint" in target_kinds) and has_user_interest and has_item_feature:
+        prompt = _build_joint_prompt(
+            item_title,
+            history_str,
+            user_interest,
+            item_feature,
+            prompt_style=prompt_style,
+        )
+        sft_fields = _prompt_to_sft_fields(prompt)
+        joint_jobs.append(
+            {
+                "kind": "joint",
+                "instruction": sft_fields["instruction"],
+                "system": sft_fields["system"],
+                "input": sft_fields["input"],
+                "item_title": item_title,
+                "history_str": history_str,
+                "user_interest": user_interest,
+                "user_interest_full": user_interest_full,
+                "item_feature": item_feature,
+                "user_interest_sources": user_interest_sources,
+                "item_feature_sources": item_feature_sources,
+                "selector_prompt": selector_prompt,
+                "prompt": prompt,
+            }
+        )
+
+
+def _save_generated_artifacts(kind: str, examples: List[Dict], jobs: List[Dict], paths: Dict[str, str], prompt_paths: Dict[str, str]):
+    with open(paths[kind], "w", encoding="utf-8") as f:
+        json.dump(examples, f, ensure_ascii=False, indent=2)
+    with open(prompt_paths[kind], "w", encoding="utf-8") as f:
+        json.dump(_convert_jobs_to_prompt_dump(jobs), f, ensure_ascii=False, indent=2)
+    print(f"[Saved] {kind}={len(examples)} -> {paths[kind]}")
+
+
 def build_datasets(args):
     target_kinds = set(_resolve_target_kinds(args.target_kinds))
     meta_item_df = pd.read_csv(args.meta_item_file)
@@ -1425,6 +1764,13 @@ def build_datasets(args):
     item_feature_source_map = _load_item_feature_source_maps(item_feature_paths, 0)
     print(f"[Loaded] user_interest_map={len(user_interest_map)} from {len(user_interest_paths)} file(s)")
     print(f"[Loaded] item_feature_map={len(item_feature_map)} from {len(item_feature_paths)} file(s)")
+    need_selector = ("user_interest" in target_kinds) or ("joint" in target_kinds)
+    if need_selector and args.interest_selector != "none":
+        print(
+            f"[Selector] mode={args.interest_selector}, topk={args.selected_interest_topk}, "
+            f"candidate_pool={args.embedding_candidate_pool}, min_score={args.selected_interest_min_score}"
+        )
+    selector_idf = build_interest_idf(user_interest_map.values()) if (need_selector and args.interest_selector != "none") else {}
 
     user_interest_supervision_paths = _resolve_globbed_paths(args.user_interest_explain_patterns)
     item_feature_supervision_paths = _resolve_globbed_paths(args.item_feature_explain_patterns)
@@ -1433,13 +1779,17 @@ def build_datasets(args):
     item_feature_supervision_rows = _load_explain_rows(item_feature_supervision_paths)
     joint_supervision_rows = _load_explain_rows(joint_supervision_paths)
 
+    history_only_examples = []
     user_interest_examples = []
     item_feature_examples = []
     joint_examples = []
 
+    history_only_jobs = []
     user_interest_jobs = []
     item_feature_jobs = []
     joint_jobs = []
+    selector_pending_specs = []
+    selector_pending_requests = []
     for user_id in tqdm(sorted(kept_users), total=len(kept_users), desc="[Build Jobs]", unit="user"):
         items = user_hist.get(user_id, [])
         if not items:
@@ -1461,89 +1811,234 @@ def build_datasets(args):
                 args.max_history_items,
                 args.keep_full_history,
             )
-            user_interest = user_interest_map.get(user_id, "")
+            user_interest_full = user_interest_map.get(user_id, "")
             item_feature = item_feature_map.get(item_id, "")
-            if ("user_interest" in target_kinds) and user_interest:
-                prompt = _build_user_interest_prompt(
-                    item_title,
-                    history_str,
-                    user_interest,
-                    prompt_style=args.sft_prompt_style,
+            has_user_interest_full = _has_usable_text(user_interest_full)
+            if need_selector and has_user_interest_full and args.interest_selector in {"llm", "embedding_llm"}:
+                request = _build_selector_request(
+                    user_interest_full,
+                    item_title=item_title,
+                    item_feature=item_feature,
+                    history=history_str,
+                    selector_name=args.interest_selector,
+                    selector_topk=args.selected_interest_topk,
+                    embedding_candidate_pool=args.embedding_candidate_pool,
+                    embedding_model_path=args.embedding_model_path,
+                    embedding_device=args.embedding_device,
+                    selector_min_score=args.selected_interest_min_score,
+                    selector_idf=selector_idf,
                 )
-                sft_fields = _prompt_to_sft_fields(prompt)
-                user_interest_jobs.append(
+                selector_pending_specs.append(
                     {
-                        "kind": "user",
-                        "instruction": sft_fields["instruction"],
-                        "system": sft_fields["system"],
-                        "input": sft_fields["input"],
                         "item_title": item_title,
                         "history_str": history_str,
-                        "user_interest": user_interest,
-                        "user_interest_sources": user_interest_source_map.get(user_id, {}),
-                        "prompt": prompt,
-                    }
-                )
-            if ("item_feature" in target_kinds) and item_feature:
-                prompt = _build_item_feature_prompt(
-                    item_title,
-                    history_str,
-                    item_feature,
-                    prompt_style=args.sft_prompt_style,
-                )
-                sft_fields = _prompt_to_sft_fields(prompt)
-                item_feature_jobs.append(
-                    {
-                        "kind": "item",
-                        "instruction": sft_fields["instruction"],
-                        "system": sft_fields["system"],
-                        "input": sft_fields["input"],
-                        "item_title": item_title,
-                        "history_str": history_str,
-                        "item_feature": item_feature,
-                        "item_feature_sources": item_feature_source_map.get(item_id, {}),
-                        "prompt": prompt,
-                    }
-                )
-            if ("joint" in target_kinds) and user_interest and item_feature:
-                prompt = _build_joint_prompt(
-                    item_title,
-                    history_str,
-                    user_interest,
-                    item_feature,
-                    prompt_style=args.sft_prompt_style,
-                )
-                sft_fields = _prompt_to_sft_fields(prompt)
-                joint_jobs.append(
-                    {
-                        "kind": "joint",
-                        "instruction": sft_fields["instruction"],
-                        "system": sft_fields["system"],
-                        "input": sft_fields["input"],
-                        "item_title": item_title,
-                        "history_str": history_str,
-                        "user_interest": user_interest,
+                        "user_interest_full": user_interest_full,
                         "item_feature": item_feature,
                         "user_interest_sources": user_interest_source_map.get(user_id, {}),
                         "item_feature_sources": item_feature_source_map.get(item_id, {}),
-                        "prompt": prompt,
                     }
                 )
+                selector_pending_requests.append(request)
+                continue
+
+            user_interest = user_interest_full
+            selector_prompt = ""
+            if need_selector and has_user_interest_full and args.interest_selector != "none":
+                user_interest, selector_prompt = _select_user_interest_text(
+                    user_interest_full,
+                    item_title=item_title,
+                    item_feature=item_feature,
+                    history=history_str,
+                    selector_name=args.interest_selector,
+                    selector_topk=args.selected_interest_topk,
+                    embedding_candidate_pool=args.embedding_candidate_pool,
+                    embedding_model_path=args.embedding_model_path,
+                    embedding_device=args.embedding_device,
+                    selector_min_score=args.selected_interest_min_score,
+                    selector_idf=selector_idf,
+                    max_chars=args.max_user_interest_chars,
+                )
+            _append_jobs_for_item(
+                target_kinds=target_kinds,
+                history_only_jobs=history_only_jobs,
+                user_interest_jobs=user_interest_jobs,
+                item_feature_jobs=item_feature_jobs,
+                joint_jobs=joint_jobs,
+                item_title=item_title,
+                history_str=history_str,
+                user_interest=user_interest,
+                user_interest_full=user_interest_full,
+                item_feature=item_feature,
+                user_interest_sources=user_interest_source_map.get(user_id, {}),
+                item_feature_sources=item_feature_source_map.get(item_id, {}),
+                selector_prompt=selector_prompt,
+                prompt_style=args.sft_prompt_style,
+            )
+
+    selector_uses_llm = need_selector and args.interest_selector in {"llm", "embedding_llm"}
+    if is_local_vllm_enabled(args.text_infer_backend) and selector_uses_llm:
+        selector_model_path = str(args.selector_vllm_model_path or args.vllm_model_path).strip()
+        print(
+            f"[Stage] selector runtime: model_path={selector_model_path}, "
+            f"batch_size={max(1, int(args.selector_vllm_batch_size or args.llm_batch_size))}, "
+            f"max_new_tokens={int(args.selector_vllm_max_new_tokens or args.vllm_max_new_tokens)}"
+        )
+        configure_local_vllm(
+            enabled=True,
+            model_path=selector_model_path,
+            tensor_parallel_size=args.vllm_tensor_parallel_size,
+            gpu_memory_utilization=args.vllm_gpu_memory_utilization,
+            max_model_len=args.vllm_max_model_len,
+            max_num_seqs=args.vllm_max_num_seqs,
+            dtype=args.vllm_dtype,
+            max_new_tokens=int(args.selector_vllm_max_new_tokens or args.vllm_max_new_tokens),
+        )
+        warmup_local_vllm()
+
+    if selector_pending_requests:
+        prompts = [req["prompt"] for req in selector_pending_requests if req is not None]
+        raw_outputs = []
+        if prompts:
+            selector_batch_size = max(1, int(args.selector_vllm_batch_size or args.llm_batch_size))
+            total_batches = (len(prompts) + selector_batch_size - 1) // selector_batch_size
+            progress = tqdm(
+                range(0, len(prompts), selector_batch_size),
+                total=total_batches,
+                desc="[Selector] batched",
+                unit="batch",
+            )
+            for start in progress:
+                batch_prompts = prompts[start:start + selector_batch_size]
+                batch_outputs = call_llm_no_image_batch(
+                    batch_prompts,
+                    args.joint_api_port,
+                    args.joint_api_model_name,
+                    infer_backend=args.text_infer_backend,
+                )
+                raw_outputs.extend(batch_outputs)
+                if is_local_vllm_enabled(args.text_infer_backend):
+                    stats = get_local_vllm_last_stats()
+                    if stats:
+                        progress.set_postfix_str(
+                            f"tok/s in={stats.get('prompt_tok_s', 0.0):.0f} "
+                            f"out={stats.get('output_tok_s', 0.0):.0f} "
+                            f"total={stats.get('total_tok_s', 0.0):.0f} "
+                            f"cum={stats.get('cum_total_tok_s', 0.0):.0f}"
+                        )
+
+        output_idx = 0
+        for spec, request in zip(selector_pending_specs, selector_pending_requests):
+            user_interest = spec["user_interest_full"]
+            selector_prompt = ""
+            if request is not None:
+                selector_prompt = request["prompt"]
+                raw = raw_outputs[output_idx] if output_idx < len(raw_outputs) else ""
+                output_idx += 1
+                selected_entries = _parse_llm_selected_numbers(
+                    raw, request["entries"], args.selected_interest_topk
+                )
+                if not selected_entries:
+                    selected_entries = request["fallback_entries"]
+                user_interest = (
+                    format_interest_entries_shared(
+                        selected_entries, max_chars=args.max_user_interest_chars
+                    )
+                    or spec["user_interest_full"]
+                )
+            _append_jobs_for_item(
+                target_kinds=target_kinds,
+                history_only_jobs=history_only_jobs,
+                user_interest_jobs=user_interest_jobs,
+                item_feature_jobs=item_feature_jobs,
+                joint_jobs=joint_jobs,
+                item_title=spec["item_title"],
+                history_str=spec["history_str"],
+                user_interest=user_interest,
+                user_interest_full=spec["user_interest_full"],
+                item_feature=spec["item_feature"],
+                user_interest_sources=spec["user_interest_sources"],
+                item_feature_sources=spec["item_feature_sources"],
+                selector_prompt=selector_prompt,
+                prompt_style=args.sft_prompt_style,
+            )
 
     print(
-        f"[Jobs] user_interest={len(user_interest_jobs)} "
+        f"[Jobs] history_only={len(history_only_jobs)} "
+        f"user_interest={len(user_interest_jobs)} "
         f"item_feature={len(item_feature_jobs)} joint={len(joint_jobs)}"
     )
 
+    if is_local_vllm_enabled(args.text_infer_backend):
+        if selector_uses_llm:
+            close_local_vllm()
+        print(
+            f"[Stage] generation runtime: model_path={args.vllm_model_path}, "
+            f"batch_size={args.llm_batch_size}, max_new_tokens={args.vllm_max_new_tokens}"
+        )
+        configure_local_vllm(
+            enabled=True,
+            model_path=args.vllm_model_path,
+            tensor_parallel_size=args.vllm_tensor_parallel_size,
+            gpu_memory_utilization=args.vllm_gpu_memory_utilization,
+            max_model_len=args.vllm_max_model_len,
+            max_num_seqs=args.vllm_max_num_seqs,
+            dtype=args.vllm_dtype,
+            max_new_tokens=args.vllm_max_new_tokens,
+        )
+        warmup_local_vllm()
+
+    os.makedirs(args.output_dir, exist_ok=True)
+    slug = _dataset_slug(args.dataset)
+    paths = {
+        "history_only": os.path.join(args.output_dir, f"explain_history_only_{slug}.json"),
+        "user_interest": os.path.join(args.output_dir, f"explain_user_interest_{slug}.json"),
+        "item_feature": os.path.join(args.output_dir, f"explain_item_feature_{slug}.json"),
+        "joint": os.path.join(args.output_dir, f"explain_user_interest_and_item_feature_{slug}.json"),
+    }
+    prompt_paths = {
+        "history_only": os.path.join(args.output_dir, f"explain_history_only_{slug}_prompts.json"),
+        "user_interest": os.path.join(args.output_dir, f"explain_user_interest_{slug}_prompts.json"),
+        "item_feature": os.path.join(args.output_dir, f"explain_item_feature_{slug}_prompts.json"),
+        "joint": os.path.join(args.output_dir, f"explain_user_interest_and_item_feature_{slug}_prompts.json"),
+    }
+
     if args.input_only:
+        history_only_examples = _convert_jobs_to_input_only(history_only_jobs, "history_only")
+        if "history_only" in target_kinds:
+            _save_generated_artifacts("history_only", history_only_examples, history_only_jobs, paths, prompt_paths)
         user_interest_examples = _convert_jobs_to_input_only(user_interest_jobs, "user_interest")
+        if "user_interest" in target_kinds:
+            _save_generated_artifacts("user_interest", user_interest_examples, user_interest_jobs, paths, prompt_paths)
         item_feature_examples = _convert_jobs_to_input_only(item_feature_jobs, "item_feature")
+        if "item_feature" in target_kinds:
+            _save_generated_artifacts("item_feature", item_feature_examples, item_feature_jobs, paths, prompt_paths)
         joint_examples = _convert_jobs_to_input_only(joint_jobs, "joint")
+        if "joint" in target_kinds:
+            _save_generated_artifacts("joint", joint_examples, joint_jobs, paths, prompt_paths)
     elif args.text_infer_backend == "template":
+        history_only_examples = _generate_outputs_with_templates(history_only_jobs, "history_only")
+        if "history_only" in target_kinds:
+            _save_generated_artifacts("history_only", history_only_examples, history_only_jobs, paths, prompt_paths)
         user_interest_examples = _generate_outputs_with_templates(user_interest_jobs, "user_interest")
+        if "user_interest" in target_kinds:
+            _save_generated_artifacts("user_interest", user_interest_examples, user_interest_jobs, paths, prompt_paths)
         item_feature_examples = _generate_outputs_with_templates(item_feature_jobs, "item_feature")
+        if "item_feature" in target_kinds:
+            _save_generated_artifacts("item_feature", item_feature_examples, item_feature_jobs, paths, prompt_paths)
         joint_examples = _generate_outputs_with_templates(joint_jobs, "joint")
+        if "joint" in target_kinds:
+            _save_generated_artifacts("joint", joint_examples, joint_jobs, paths, prompt_paths)
     else:
+        history_only_examples = _generate_outputs_with_llm(
+            history_only_jobs,
+            args.joint_api_port,
+            args.joint_api_model_name,
+            args.text_infer_backend,
+            args.llm_batch_size,
+            "history_only",
+        )
+        if "history_only" in target_kinds:
+            _save_generated_artifacts("history_only", history_only_examples, history_only_jobs, paths, prompt_paths)
         user_interest_examples = _generate_outputs_with_llm(
             user_interest_jobs,
             args.user_interest_api_port,
@@ -1552,6 +2047,8 @@ def build_datasets(args):
             args.llm_batch_size,
             "user_interest",
         )
+        if "user_interest" in target_kinds:
+            _save_generated_artifacts("user_interest", user_interest_examples, user_interest_jobs, paths, prompt_paths)
         item_feature_examples = _generate_outputs_with_llm(
             item_feature_jobs,
             args.item_feature_api_port,
@@ -1560,6 +2057,8 @@ def build_datasets(args):
             args.llm_batch_size,
             "item_feature",
         )
+        if "item_feature" in target_kinds:
+            _save_generated_artifacts("item_feature", item_feature_examples, item_feature_jobs, paths, prompt_paths)
         joint_examples = _generate_outputs_with_llm(
             joint_jobs,
             args.joint_api_port,
@@ -1568,37 +2067,8 @@ def build_datasets(args):
             args.llm_batch_size,
             "joint",
         )
-
-    os.makedirs(args.output_dir, exist_ok=True)
-    slug = _dataset_slug(args.dataset)
-    paths = {
-        "user_interest": os.path.join(args.output_dir, f"explain_user_interest_{slug}.json"),
-        "item_feature": os.path.join(args.output_dir, f"explain_item_feature_{slug}.json"),
-        "joint": os.path.join(args.output_dir, f"explain_user_interest_and_item_feature_{slug}.json"),
-    }
-    prompt_paths = {
-        "user_interest": os.path.join(args.output_dir, f"explain_user_interest_{slug}_prompts.json"),
-        "item_feature": os.path.join(args.output_dir, f"explain_item_feature_{slug}_prompts.json"),
-        "joint": os.path.join(args.output_dir, f"explain_user_interest_and_item_feature_{slug}_prompts.json"),
-    }
-    if "user_interest" in target_kinds:
-        with open(paths["user_interest"], "w", encoding="utf-8") as f:
-            json.dump(user_interest_examples, f, ensure_ascii=False, indent=2)
-        with open(prompt_paths["user_interest"], "w", encoding="utf-8") as f:
-            json.dump(_convert_jobs_to_prompt_dump(user_interest_jobs), f, ensure_ascii=False, indent=2)
-        print(f"[Saved] user_interest={len(user_interest_examples)} -> {paths['user_interest']}")
-    if "item_feature" in target_kinds:
-        with open(paths["item_feature"], "w", encoding="utf-8") as f:
-            json.dump(item_feature_examples, f, ensure_ascii=False, indent=2)
-        with open(prompt_paths["item_feature"], "w", encoding="utf-8") as f:
-            json.dump(_convert_jobs_to_prompt_dump(item_feature_jobs), f, ensure_ascii=False, indent=2)
-        print(f"[Saved] item_feature={len(item_feature_examples)} -> {paths['item_feature']}")
-    if "joint" in target_kinds:
-        with open(paths["joint"], "w", encoding="utf-8") as f:
-            json.dump(joint_examples, f, ensure_ascii=False, indent=2)
-        with open(prompt_paths["joint"], "w", encoding="utf-8") as f:
-            json.dump(_convert_jobs_to_prompt_dump(joint_jobs), f, ensure_ascii=False, indent=2)
-        print(f"[Saved] joint={len(joint_examples)} -> {paths['joint']}")
+        if "joint" in target_kinds:
+            _save_generated_artifacts("joint", joint_examples, joint_jobs, paths, prompt_paths)
 
 
 if __name__ == "__main__":
@@ -1607,8 +2077,8 @@ if __name__ == "__main__":
     parser.add_argument(
         "--target_kinds",
         nargs="+",
-        default=["user_interest", "item_feature", "joint"],
-        help="Choose which SFT data to generate: user_interest, item_feature, joint",
+        default=["history_only", "user_interest", "item_feature", "joint"],
+        help="Choose which SFT data to generate: history_only, user_interest, item_feature, joint",
     )
     parser.add_argument("--user_top_pct", type=float, default=100.0)
     parser.add_argument("--recommended_item_topk", type=int, default=10)
@@ -1700,6 +2170,18 @@ if __name__ == "__main__":
     )
     parser.add_argument("--llm_batch_size", type=int, default=64)
     parser.add_argument("--input_only", action="store_true", default=False)
+    parser.add_argument(
+        "--interest_selector",
+        type=str,
+        default="embedding_llm",
+        choices=["none", "llm", "embedding", "embedding_llm"],
+    )
+    parser.add_argument("--selected_interest_topk", type=int, default=5)
+    parser.add_argument("--embedding_candidate_pool", type=int, default=3)
+    parser.add_argument("--embedding_model_path", type=str, default="")
+    parser.add_argument("--embedding_device", type=str, default="cpu", choices=["cpu", "cuda"])
+    parser.add_argument("--selected_interest_min_score", type=float, default=0.0)
+    parser.add_argument("--max_user_interest_chars", type=int, default=1024)
     parser.add_argument("--vllm_model_path", type=str, default="")
     parser.add_argument("--vllm_tensor_parallel_size", type=int, default=1)
     parser.add_argument("--vllm_gpu_memory_utilization", type=float, default=0.85)
@@ -1707,6 +2189,9 @@ if __name__ == "__main__":
     parser.add_argument("--vllm_max_num_seqs", type=int, default=128)
     parser.add_argument("--vllm_dtype", type=str, default="auto")
     parser.add_argument("--vllm_max_new_tokens", type=int, default=512)
+    parser.add_argument("--selector_vllm_model_path", type=str, default="")
+    parser.add_argument("--selector_vllm_max_new_tokens", type=int, default=64)
+    parser.add_argument("--selector_vllm_batch_size", type=int, default=64)
     parser.add_argument("--user_interest_api_port", type=int, default=6012)
     parser.add_argument("--user_interest_api_model_name", type=str, default="explain_user_interest")
     parser.add_argument("--item_feature_api_port", type=int, default=6011)
@@ -1722,6 +2207,13 @@ if __name__ == "__main__":
     parser.add_argument("--keep_full_history", action="store_true", default=False)
     args = parser.parse_args()
     _apply_dataset_paths(args)
+    if args.text_infer_backend == "template" and args.interest_selector in {"llm", "embedding_llm"}:
+        fallback_selector = "embedding" if args.interest_selector == "embedding_llm" else "none"
+        print(
+            f"[WARN] text_infer_backend=template does not support LLM-based selector. "
+            f"Fallback: {args.interest_selector} -> {fallback_selector}"
+        )
+        args.interest_selector = fallback_selector
     configure_local_vllm(
         enabled=is_local_vllm_enabled(args.text_infer_backend),
         model_path=args.vllm_model_path,
@@ -1737,4 +2229,5 @@ if __name__ == "__main__":
             warmup_local_vllm()
         build_datasets(args)
     finally:
+        close_hf_embedding_runtime(args.embedding_model_path, args.embedding_device)
         close_local_vllm()

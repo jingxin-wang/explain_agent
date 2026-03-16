@@ -487,6 +487,374 @@ Explain why the recommended item matches or fails to match the user, using only 
 {item_title}
 """,
     ],
+    "pseudo_gold_history_only": [
+        """[Task]
+Write a high-quality recommendation explanation using the provided evidence.
+
+[Constraints]
+- Use only the evidence below. Do not invent details.
+- Ignore empty, missing, or uninformative fields.
+- Treat user history as the primary evidence.
+- Write a detailed English explanation of why this item does or does not match the user.
+- Refer to the user directly as "the user".
+- When the history is informative, explicitly connect the recommendation to concrete history cues.
+- If the available history is weak, partial, or loosely related, keep the explanation cautious instead of overstating the fit.
+- If the history does not support the recommendation well, it is acceptable to say that the item is not a strong match.
+- When the evidence is limited, still provide a short grounded explanation rather than refusing.
+- Avoid generic praise, unsupported analogies, unsupported traits, and repetition.
+
+[Recommended Item]
+{item_title}
+
+[User History]
+{history}
+
+[Output]
+Return only:
+answer: <explanation>""",
+        """[Task]
+Write a grounded recommendation explanation using only the provided evidence.
+
+[Constraints]
+- Do not invent details. Ignore empty, missing, or uninformative fields.
+- User history is the key evidence in this explanation.
+- Explain why the recommended item does or does not fit the user.
+- Refer to the user as "the user".
+- When the history is informative, explicitly connect the recommendation to at least one concrete history cue.
+- If the history provides only weak support, say so directly instead of forcing a strong match.
+- If the evidence is limited, give a brief but grounded explanation rather than a refusal-style answer.
+- Avoid generic recommendation language, unsupported praise, and repetition.
+
+[Recommended Item]
+{item_title}
+
+[User History]
+{history}
+
+[Output]
+Return only:
+answer: <explanation>""",
+        """[Task]
+Produce a detailed English explanation for the recommendation.
+
+[Constraints]
+- Use only the provided evidence. Do not add unsupported details.
+- Ignore missing or uninformative fields.
+- The most important evidence is the user's history.
+- Ground the explanation in that history whenever it is useful.
+- Mention at least one concrete history cue when possible, and explain why it supports or weakens the recommendation.
+- If the available history suggests only a partial match, make that limitation explicit.
+- Do not reduce the answer to generic praise or a generic item description.
+- Keep the wording concrete, natural, and non-repetitive.
+
+[Recommended Item]
+{item_title}
+
+[User History]
+{history}
+
+[Output]
+Return only:
+answer: <explanation>""",
+        """[Task]
+Write a recommendation explanation that stays strictly grounded in the provided evidence.
+
+[Constraints]
+- You are given a recommended item and the user's history.
+- Do not invent details, and ignore empty or uninformative fields.
+- The explanation should focus primarily on the user's history.
+- When the history is informative, connect it explicitly to the recommendation with concrete details.
+- When the history is weak, missing, or not very informative, acknowledge that limitation rather than forcing the explanation.
+- If the evidence does not support a strong match, it is acceptable to say that directly.
+- Avoid boilerplate, unsupported praise, and repetition.
+- Multiple paragraphs are allowed if they improve clarity.
+
+[Recommended Item]
+{item_title}
+
+[User History]
+{history}
+
+[Output]
+Return only:
+answer: <explanation>""",
+        """[Task]
+Explain why the recommended item matches or fails to match the user, using only the provided evidence.
+
+[Constraints]
+- Do not invent details. Ignore missing, empty, or uninformative evidence.
+- Treat the user's history as the primary evidence.
+- If that history is informative, ground the explanation in it and make the connection explicit.
+- If the available history provides weak support, keep the explanation modest rather than overstating the fit.
+- If the evidence suggests a poor fit, say that directly instead of forcing a favorable rationale.
+- Use concrete wording and avoid boilerplate, unsupported traits, and repetitive phrasing.
+
+[Recommended Item]
+{item_title}
+
+[User History]
+{history}
+
+[Output]
+Return only:
+answer: <explanation>""",
+    ],
+    "pseudo_gold_user_interest": [
+        """[Task]
+Write a high-quality recommendation explanation using the provided evidence.
+
+[Constraints]
+- Use only the evidence below. Do not invent details.
+- Ignore empty, missing, or uninformative fields.
+- User preference evidence is the most important evidence in this explanation.
+- Write a detailed English explanation of why this item does or does not match the user.
+- Refer to the user directly as "the user".
+- When user preference evidence is informative, explicitly connect the recommendation to concrete user-side cues.
+- Do not rely mainly on generic history patterns when clear user-side evidence is available.
+- If the user-side evidence is weak, partial, or mismatched, keep the explanation cautious instead of forcing a positive match.
+- When the evidence is limited, still provide a short grounded explanation rather than refusing.
+- Avoid generic praise, unsupported analogies, unsupported traits, and repetition.
+
+[Recommended Item]
+{item_title}
+
+[User History]
+{history}
+
+[User Preference Evidence]
+{user_interest}
+
+[Output]
+Return only:
+answer: <explanation>""",
+        """[Task]
+Write a grounded recommendation explanation using only the provided evidence.
+
+[Constraints]
+- Do not invent details. Ignore empty, missing, or uninformative fields.
+- User-side evidence is the key evidence in this explanation.
+- Explain why the recommended item does or does not fit the user.
+- Refer to the user as "the user".
+- When user preference evidence is informative, explicitly connect the recommendation to at least one concrete cue from that evidence.
+- Do not lean mainly on generic history patterns when the user-side evidence is clear.
+- If the user-side evidence is weak or mismatched, say so directly instead of forcing a strong fit.
+- If the evidence is limited, give a brief but grounded explanation rather than a refusal-style answer.
+- Avoid generic recommendation language, unsupported praise, and repetition.
+
+[Recommended Item]
+{item_title}
+
+[User History]
+{history}
+
+[User Preference Evidence]
+{user_interest}
+
+[Output]
+Return only:
+answer: <explanation>""",
+        """[Task]
+Produce a detailed English explanation for the recommendation.
+
+[Constraints]
+- Use only the provided evidence. Do not add unsupported details.
+- Ignore missing or uninformative fields.
+- The most important evidence is the user preference evidence.
+- Ground the explanation in that evidence whenever it is useful.
+- Mention at least one concrete user-side cue when possible, and explain why it supports or weakens the recommendation.
+- If the user-side evidence is unavailable, weak, or inconsistent with the item, make that limitation explicit.
+- Do not reduce the answer to generic praise or a generic item description.
+- Keep the wording concrete, natural, and non-repetitive.
+
+[Recommended Item]
+{item_title}
+
+[User History]
+{history}
+
+[User Preference Evidence]
+{user_interest}
+
+[Output]
+Return only:
+answer: <explanation>""",
+        """[Task]
+Write a recommendation explanation that stays strictly grounded in the provided evidence.
+
+[Constraints]
+- You are given a recommended item, the user's history, and user preference evidence.
+- Do not invent details, and ignore empty or uninformative fields.
+- The explanation should focus primarily on the user preference evidence.
+- When that evidence is informative, connect it explicitly to the recommendation with concrete details.
+- When the user-side evidence is weak, missing, or mismatched, acknowledge that limitation rather than forcing the explanation.
+- If the evidence does not support a strong match, it is acceptable to say that directly.
+- Avoid boilerplate, unsupported praise, and repetition.
+- Multiple paragraphs are allowed if they improve clarity.
+
+[Recommended Item]
+{item_title}
+
+[User History]
+{history}
+
+[User Preference Evidence]
+{user_interest}
+
+[Output]
+Return only:
+answer: <explanation>""",
+        """[Task]
+Explain why the recommended item matches or fails to match the user, using only the provided evidence.
+
+[Constraints]
+- Do not invent details. Ignore missing, empty, or uninformative evidence.
+- Treat user preference evidence as the primary evidence.
+- If that evidence is informative, ground the explanation in it and make the connection explicit.
+- If the available user-side evidence provides weak or mismatched support, keep the explanation modest rather than overstating the fit.
+- If the evidence suggests a poor fit, say that directly instead of forcing a favorable rationale.
+- Use concrete wording and avoid boilerplate, unsupported traits, and repetitive phrasing.
+
+[Recommended Item]
+{item_title}
+
+[User History]
+{history}
+
+[User Preference Evidence]
+{user_interest}
+
+[Output]
+Return only:
+answer: <explanation>""",
+    ],
+    "pseudo_gold_item_feature": [
+        """[Task]
+Write a high-quality recommendation explanation using the provided evidence.
+
+[Constraints]
+- Use only the evidence below. Do not invent details.
+- Ignore empty, missing, or uninformative fields.
+- Item feature evidence is the most important evidence in this explanation.
+- Write a detailed English explanation of why this item does or does not match the user.
+- Refer to the user directly as "the user".
+- When item feature evidence is informative, explicitly connect the recommendation to concrete item-side cues.
+- Do not turn the answer into a generic product introduction.
+- If the available user history provides only weak support, keep the explanation cautious instead of overstating the fit.
+- When the evidence is limited, still provide a short grounded explanation rather than refusing.
+- Avoid generic praise, unsupported analogies, unsupported traits, and repetition.
+
+[Recommended Item]
+{item_title}
+
+[User History]
+{history}
+
+[Item Feature Evidence]
+{item_feature}
+
+[Output]
+Return only:
+answer: <explanation>""",
+        """[Task]
+Write a grounded recommendation explanation using only the provided evidence.
+
+[Constraints]
+- Do not invent details. Ignore empty, missing, or uninformative fields.
+- Item-side evidence is the key evidence in this explanation.
+- Explain why the recommended item does or does not fit the user.
+- Refer to the user as "the user".
+- When item feature evidence is informative, explicitly connect the recommendation to at least one concrete item-side cue.
+- Do not rewrite the answer as a generic product summary.
+- If the available history provides only weak support, say so directly instead of forcing a strong fit.
+- If the evidence is limited, give a brief but grounded explanation rather than a refusal-style answer.
+- Avoid generic recommendation language, unsupported praise, and repetition.
+
+[Recommended Item]
+{item_title}
+
+[User History]
+{history}
+
+[Item Feature Evidence]
+{item_feature}
+
+[Output]
+Return only:
+answer: <explanation>""",
+        """[Task]
+Produce a detailed English explanation for the recommendation.
+
+[Constraints]
+- Use only the provided evidence. Do not add unsupported details.
+- Ignore missing or uninformative fields.
+- The most important evidence is the item feature evidence.
+- Ground the explanation in that evidence whenever it is useful.
+- Mention at least one concrete item-side cue when possible, and explain why it supports or weakens the recommendation.
+- If the available history offers only weak support, make that limitation explicit.
+- Do not reduce the answer to generic praise or a generic item description.
+- Keep the wording concrete, natural, and non-repetitive.
+
+[Recommended Item]
+{item_title}
+
+[User History]
+{history}
+
+[Item Feature Evidence]
+{item_feature}
+
+[Output]
+Return only:
+answer: <explanation>""",
+        """[Task]
+Write a recommendation explanation that stays strictly grounded in the provided evidence.
+
+[Constraints]
+- You are given a recommended item, the user's history, and item feature evidence.
+- Do not invent details, and ignore empty or uninformative fields.
+- The explanation should focus primarily on the item feature evidence.
+- When that evidence is informative, connect it explicitly to the recommendation with concrete details.
+- When the available history is weak, missing, or not very informative, acknowledge that limitation rather than forcing the explanation.
+- If the evidence does not support a strong match, it is acceptable to say that directly.
+- Avoid boilerplate, unsupported praise, and repetition.
+- Multiple paragraphs are allowed if they improve clarity.
+
+[Recommended Item]
+{item_title}
+
+[User History]
+{history}
+
+[Item Feature Evidence]
+{item_feature}
+
+[Output]
+Return only:
+answer: <explanation>""",
+        """[Task]
+Explain why the recommended item matches or fails to match the user, using only the provided evidence.
+
+[Constraints]
+- Do not invent details. Ignore missing, empty, or uninformative evidence.
+- Treat item feature evidence as the primary evidence.
+- If that evidence is informative, ground the explanation in it and make the connection explicit.
+- If the available history provides weak support, keep the explanation modest rather than overstating the fit.
+- If the evidence suggests a poor fit, say that directly instead of forcing a favorable rationale.
+- Use concrete wording and avoid boilerplate, unsupported traits, and repetitive phrasing.
+
+[Recommended Item]
+{item_title}
+
+[User History]
+{history}
+
+[Item Feature Evidence]
+{item_feature}
+
+[Output]
+Return only:
+answer: <explanation>""",
+    ],
     "pseudo_gold_joint": [
         """[Task]
 Write a high-quality recommendation explanation using the provided evidence.
@@ -663,6 +1031,124 @@ Explain why the recommended item matches or fails to match the user, using only 
 
 [Item Feature Evidence]
 {item_feature}
+
+[Output]
+Return only:
+answer: <explanation>""",
+    ],
+    "sft_history_only": [
+        """[Task]
+Write a high-quality recommendation explanation using the provided evidence.
+
+[Constraints]
+- Use only the evidence below. Do not invent details.
+- Ignore empty, missing, or uninformative fields.
+- Write a detailed English explanation of why this item matches the user.
+- Refer to the user directly as "the user".
+- Treat user history as the primary evidence in this explanation.
+- When the history is informative, explicitly connect the recommendation to concrete history cues.
+- If the available history is weak, partial, or loosely related, keep the explanation cautious instead of overstating the fit.
+- It is acceptable to explicitly say that the item is not a strong match for the user when the history does not support the recommendation.
+- Do not turn a weak match into a positive recommendation by using generic praise such as high-quality, versatile, useful, or excellent choice unless the history clearly supports that fit.
+- Integrate the matching analysis naturally into the explanation.
+- You may use more than one paragraph when it makes the explanation clearer.
+- Use concrete wording, reuse supported evidence terms, and avoid boilerplate, unsupported analogies, unsupported traits, and repetition.
+
+[Recommended Item]
+{item_title}
+
+[User History]
+{history}
+
+[Output]
+Return only:
+answer: <explanation>""",
+        """[Task]
+Write a grounded recommendation explanation using only the provided evidence.
+
+[Constraints]
+- Do not invent details. Ignore empty, missing, or uninformative fields.
+- Explain why the recommended item does or does not match the user.
+- Refer to the user as "the user".
+- Use user history as the primary evidence in this explanation.
+- When the history is informative, explicitly connect the recommendation to at least one concrete past interaction cue.
+- If the history provides only weak, limited, or mismatched support, say so directly and keep the explanation conservative.
+- If the evidence does not support a strong fit, it is acceptable to say that the item is a weak match.
+- Avoid generic praise, unsupported analogies, and repetition.
+- You may use multiple paragraphs if that makes the explanation clearer.
+
+[Recommended Item]
+{item_title}
+
+[User History]
+{history}
+
+[Output]
+Return only:
+answer: <explanation>""",
+        """[Task]
+Produce a detailed English explanation for the recommendation.
+
+[Constraints]
+- Use only the provided evidence. Do not add unsupported details.
+- Ignore missing or uninformative fields.
+- The most important evidence is the user's history.
+- Ground the explanation in that history whenever it is useful.
+- Mention at least one concrete history cue when possible, and explain why it supports or weakens the recommendation.
+- If the history is unavailable, weak, or inconsistent with the recommendation, make that limitation explicit.
+- If the evidence suggests a poor fit, say that directly instead of forcing a favorable recommendation.
+- Do not reduce the answer to generic praise or a generic item description.
+- Keep the wording concrete, natural, and non-repetitive.
+
+[Recommended Item]
+{item_title}
+
+[User History]
+{history}
+
+[Output]
+Return only:
+answer: <explanation>""",
+        """[Task]
+Write a recommendation explanation that stays strictly grounded in the provided evidence.
+
+[Constraints]
+- You are given a recommended item and the user's history.
+- Do not invent details, and ignore empty or uninformative fields.
+- The explanation should focus primarily on the user history.
+- When that history is informative, connect it explicitly to the recommendation with concrete details.
+- When the available history is weak, missing, or mismatched, acknowledge that limitation rather than forcing the explanation.
+- If the available evidence does not support a strong match, it is acceptable to say that the item is not a strong fit for the user.
+- Do not turn the answer into a generic product summary.
+- Avoid boilerplate, unsupported praise, and repetition.
+- Multiple paragraphs are allowed if they improve clarity.
+
+[Recommended Item]
+{item_title}
+
+[User History]
+{history}
+
+[Output]
+Return only:
+answer: <explanation>""",
+        """[Task]
+Explain why the recommended item matches or fails to match the user, using only the provided evidence.
+
+[Constraints]
+- Do not invent details. Ignore missing, empty, or uninformative evidence.
+- Treat user history as the primary evidence.
+- If that history is informative, ground the explanation in it and make the connection explicit.
+- If the history is weak or does not align well with the item, say that directly instead of overstating the match.
+- If the evidence does not provide convincing support, it is acceptable to state that the item is not a strong match.
+- Do not use unsupported claims about the user's preferences unless those claims are clearly supported by the history.
+- Use concrete wording and avoid boilerplate, unsupported traits, and repetitive phrasing.
+
+[Recommended Item]
+{item_title}
+
+[User History]
+{history}
 
 [Output]
 Return only:
