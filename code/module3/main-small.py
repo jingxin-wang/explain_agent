@@ -11,6 +11,7 @@ import math
 import glob
 import re
 import hashlib
+from urllib.parse import urlparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -36,7 +37,7 @@ def _format_experiment_tag(user_top_pct, recommended_item_topk) -> str:
         topk_tag = str(int(recommended_item_topk))
     except Exception:
         topk_tag = "10"
-    return f"{pct_tag}+{topk_tag}"
+    return f"{pct_tag}+top{topk_tag}"
 
 
 def _with_dataset_subdir(path: str, dataset: str, user_top_pct=None, recommended_item_topk=None) -> str:
@@ -788,6 +789,15 @@ def _cache_path_for_url(image_url: str, cache_dir: str) -> str:
 
 
 def _download_image_to_cache(image_url: str, cache_dir: str, timeout: int):
+    image_url = str(image_url or "").strip()
+    if not image_url:
+        return image_url, None, False, ValueError("empty image path")
+
+    parsed = urlparse(image_url)
+    is_remote_url = parsed.scheme in {"http", "https"}
+    if (not is_remote_url) and os.path.exists(image_url):
+        return image_url, image_url, True, None
+
     try:
         import requests
     except ImportError as exc:
@@ -1753,17 +1763,13 @@ def combine_attribute_feature_file(args, type, expected_total=None):
         df['item_id'] = pd.to_numeric(df['item_id'], errors='coerce')
         df = df[df['item_id'].notna()]
         df['item_id'] = df['item_id'].astype(int)
-        if 'price' in df.columns:
-            price_values = df['price'].fillna('').astype(str).str.strip().str.lower()
-            df = df[~price_values.isin({'', 'nan', 'none', 'null'})]
-        else:
-            value_cols = [c for c in df.columns if c != 'item_id']
-            if value_cols:
-                keep_mask = pd.Series(False, index=df.index)
-                for col in value_cols:
-                    col_values = df[col].fillna('').astype(str).str.strip().str.lower()
-                    keep_mask = keep_mask | (~col_values.isin({'', 'nan', 'none', 'null'}))
-                df = df[keep_mask]
+        value_cols = [c for c in df.columns if c != 'item_id']
+        if value_cols:
+            keep_mask = pd.Series(False, index=df.index)
+            for col in value_cols:
+                col_values = df[col].fillna('').astype(str).str.strip().str.lower()
+                keep_mask = keep_mask | (~col_values.isin({'', 'nan', 'none', 'null'}))
+            df = df[keep_mask]
         df = df.drop_duplicates(subset=['item_id'], keep='first').sort_values(by='item_id').reset_index(drop=True)
         end_idx = max(0, int(expected_total)) if expected_total is not None else len(df)
         save_path = os.path.join(

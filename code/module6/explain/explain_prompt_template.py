@@ -1284,4 +1284,156 @@ plausibility: <integer 0-10>
 helpfulness: <integer 0-10>
 overall: <integer 0-10>""",
     ],
+    "interest_selector_llm": [
+        """[Task]
+Select the most relevant user interest points for explaining the recommended item.
+
+[Selection Goal]
+- Choose the interest points that are most useful for explaining why the recommended item matches or does not match the user.
+- Prefer stable, specific preferences over generic or weak statements.
+- Do not select interests that only weakly connect to the item.
+- If the evidence is weak, choose the least-bad supported options instead of inventing new support.
+
+[Recommended Item]
+{item_title}
+
+[User History]
+{history}
+
+[Recommended Item Feature Evidence]
+{item_feature}
+
+[Candidate User Interest Points]
+{candidate_user_interest_points}
+
+[Output]
+Return only valid JSON in this format:
+{{"selected_numbers": [1, 2, 3]}}
+
+Rules:
+- Select at most {topk} numbers.
+- Use only numbers that appear in the candidate list.
+- Keep the order from most relevant to less relevant.
+""",
+        """[Task]
+Act as an evidence selector for recommendation explanation.
+
+[Selection Goal]
+- From the candidate user interest points, choose the ones that best support explaining the recommended item.
+- Prioritize concrete and discriminative interests.
+- Avoid broad, generic, or weakly connected interests.
+- If only limited evidence exists, keep the selection conservative.
+
+[Recommended Item]
+{item_title}
+
+[User History]
+{history}
+
+[Recommended Item Feature Evidence]
+{item_feature}
+
+[Candidate User Interest Points]
+{candidate_user_interest_points}
+
+[Output]
+Return only valid JSON in this format:
+{{"selected_numbers": [1, 2, 3]}}
+
+Rules:
+- Select at most {topk} numbers.
+- Use only numbers that appear in the candidate list.
+- Keep the order from most relevant to less relevant.
+""",
+        """[Task]
+Identify the best user interest evidence for the recommendation.
+
+[Selection Goal]
+- Select the candidate interest points that are most relevant for explaining why the item fits or does not fit the user.
+- Prefer strong, stable, and item-relevant preferences.
+- Do not select interests that merely sound plausible without clear support from the item-side evidence or history.
+- If support is weak, return only the most defensible options.
+
+[Recommended Item]
+{item_title}
+
+[User History]
+{history}
+
+[Recommended Item Feature Evidence]
+{item_feature}
+
+[Candidate User Interest Points]
+{candidate_user_interest_points}
+
+[Output]
+Return only valid JSON in this format:
+{{"selected_numbers": [1, 2, 3]}}
+
+Rules:
+- Select at most {topk} numbers.
+- Use only numbers that appear in the candidate list.
+- Keep the order from most relevant to less relevant.
+""",
+        """[Task]
+Choose user interest points that should be used as evidence in a recommendation explanation.
+
+[Selection Goal]
+- Select only the candidate interests that meaningfully help explain the recommendation.
+- Favor specific and informative preferences over generic preferences.
+- Avoid selecting interests that have only a loose or superficial connection to the item.
+- If the evidence is mixed, prefer precision over coverage.
+
+[Recommended Item]
+{item_title}
+
+[User History]
+{history}
+
+[Recommended Item Feature Evidence]
+{item_feature}
+
+[Candidate User Interest Points]
+{candidate_user_interest_points}
+
+[Output]
+Return only valid JSON in this format:
+{{"selected_numbers": [1, 2, 3]}}
+
+Rules:
+- Select at most {topk} numbers.
+- Use only numbers that appear in the candidate list.
+- Keep the order from most relevant to less relevant.
+""",
+        """[Task]
+Select the most useful user preference evidence for the recommended item.
+
+[Selection Goal]
+- Choose the candidate interest points that provide the strongest support for the explanation.
+- Prefer item-relevant, non-generic, stable user preferences.
+- Exclude weak, overly broad, or poorly grounded interests.
+- If the match is weak, return only the best-supported candidates rather than forcing a larger set.
+
+[Recommended Item]
+{item_title}
+
+[User History]
+{history}
+
+[Recommended Item Feature Evidence]
+{item_feature}
+
+[Candidate User Interest Points]
+{candidate_user_interest_points}
+
+[Output]
+Return only valid JSON in this format:
+{{"selected_numbers": [1, 2, 3]}}
+
+Rules:
+- Select at most {topk} numbers.
+- Use only numbers that appear in the candidate list.
+- Keep the order from most relevant to less relevant.
+""",
+    ],
 }

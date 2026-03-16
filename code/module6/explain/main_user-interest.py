@@ -1,4 +1,5 @@
 import argparse
+import json
 import math
 import os
 import re
@@ -18,9 +19,16 @@ from call_llm_local import (
     is_local_vllm_enabled,
     warmup_local_vllm,
 )
-from explain_prompt_renderer import render_explain_prompt
-from artifact_locator import module2_review_interest_candidates
-from summary_utils import format_user_preference_summary, polish_explanation_for_lexical
+from explain_prompt_renderer import render_explain_prompt, render_interest_selector_prompt
+from artifact_locator import module2_review_interest_candidates, module3_item_feature_candidates
+from summary_utils import format_item_feature_summary, format_user_preference_summary, polish_explanation_for_lexical
+from interest_selector import (
+    build_interest_idf,
+    extract_interest_entries,
+    format_interest_entries,
+    select_interest_entries,
+    select_interest_entries_embedding,
+)
 
 DEFAULT_DATASET = "amazon_industrial_and_scientific"
 MODULE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -103,6 +111,19 @@ def _auto_fill_user_interest_files(args) -> None:
     args.user_interest_files = [path for path in candidates if path]
 
 
+def _auto_fill_item_feature_files(args) -> None:
+    if args.item_feature_file or args.item_feature_files:
+        return
+    if args.interest_selector == "none":
+        return
+
+    base_dir = os.path.normpath(
+        os.path.join(os.path.dirname(__file__), "..", "..", "module3", "output", args.dataset)
+    )
+    candidates = module3_item_feature_candidates(base_dir, args.user_top_pct, args.recommended_item_topk)
+    args.item_feature_files = [path for path in candidates if path]
+
+
 def _apply_dataset_paths(args):
     keys = ["meta_item_file", "history_file", "output_dir"]
     for key in keys:
@@ -116,6 +137,13 @@ def _apply_dataset_paths(args):
         args.user_interest_files = [
             _resolve_external_output_path(path, args.dataset)
             for path in args.user_interest_files
+        ]
+    if hasattr(args, "item_feature_file"):
+        args.item_feature_file = _resolve_external_output_path(args.item_feature_file, args.dataset)
+    if hasattr(args, "item_feature_files") and args.item_feature_files:
+        args.item_feature_files = [
+            _resolve_external_output_path(path, args.dataset)
+            for path in args.item_feature_files
         ]
 
 def extract_answer(text: str) -> str:
@@ -224,39 +252,6 @@ def _format_user_profile_text(text: str, max_chars: int) -> str:
     return _clip_text(cleaned, max_chars)
 
 
-def _extract_interest_entries(text: str) -> List[str]:
-    raw_text = str(text or "").replace("\\n", "\n").replace("\r", "\n").strip()
-    if not raw_text or raw_text.lower() == "nan":
-        return []
-    entries: List[str] = []
-    for raw_line in raw_text.split("\n"):
-        line = str(raw_line).strip()
-        if not line:
-            continue
-        line = re.sub(r"(?im)^\s*(user_interest|review_interest|history_interest)\s*:\s*", "", line).strip()
-        line = re.sub(r"(?im)^\s*interest[_ -]*\d+\s*:\s*", "", line).strip()
-        line = re.sub(r"\s+", " ", line).strip(" \"'")
-        if line and line.lower() != "nan":
-            entries.append(line)
-    return entries
-
-
-def _format_interest_entries(entries: List[str], max_chars: int) -> str:
-    seen = set()
-    cleaned = []
-    for entry in entries:
-        norm = re.sub(r"\s+", " ", str(entry or "")).strip()
-        key = norm.lower()
-        if not norm or key in seen:
-            continue
-        seen.add(key)
-        cleaned.append(norm)
-    if not cleaned:
-        return ""
-    text = "\n".join(f"{idx}. {entry}" for idx, entry in enumerate(cleaned, start=1))
-    return _clip_text(text, max_chars)
-
-
 def _load_user_interest_map(path: str, max_chars: int) -> Dict[int, str]:
     if not path:
         return {}
@@ -292,19 +287,19 @@ def _load_user_interest_map(path: str, max_chars: int) -> Dict[int, str]:
         except Exception:
             continue
         if "interest" in df.columns:
-            entries = _extract_interest_entries(row.get("interest", ""))
+            entries = extract_interest_entries(row.get("interest", ""))
             if entries:
                 grouped_entries.setdefault(uid, []).extend(entries)
                 continue
         if "user_interest" in df.columns:
-            entries = _extract_interest_entries(row.get("user_interest", ""))
+            entries = extract_interest_entries(row.get("user_interest", ""))
             if entries:
                 grouped_entries.setdefault(uid, []).extend(entries)
                 continue
 
         review_interest = _clean_user_profile_text(row.get("review_interest", ""))
         if review_interest:
-            entries = _extract_interest_entries(review_interest)
+            entries = extract_interest_entries(review_interest)
             if entries:
                 grouped_entries.setdefault(uid, []).extend(entries)
                 continue
@@ -318,7 +313,7 @@ def _load_user_interest_map(path: str, max_chars: int) -> Dict[int, str]:
                     break
     out: Dict[int, str] = {}
     for uid, entries in grouped_entries.items():
-        formatted = _format_interest_entries(entries, max_chars)
+        formatted = format_interest_entries(entries, max_chars)
         if formatted:
             out[uid] = formatted
     for uid, text in fallback_texts.items():
@@ -336,13 +331,240 @@ def _load_user_interest_maps(paths: List[str], max_chars: int) -> Dict[int, str]
             if not prev:
                 merged[uid] = text
                 continue
-            prev_entries = _extract_interest_entries(prev)
-            cur_entries = _extract_interest_entries(text)
+            prev_entries = extract_interest_entries(prev)
+            cur_entries = extract_interest_entries(text)
             if prev_entries or cur_entries:
                 merged[uid] = text or prev
                 continue
             merged[uid] = text
     return merged
+
+
+def _load_item_feature_map(path: str, max_chars: int) -> Dict[int, str]:
+    if not path:
+        return {}
+    if not os.path.exists(path):
+        print(f"[WARN] item_feature_file not found, skip: {path}")
+        return {}
+
+    df = pd.read_csv(path)
+    if "item_id" not in df.columns:
+        print(f"[WARN] item_feature_file missing item_id, skip: {path}")
+        return {}
+
+    value_cols = [c for c in ["feature", "text_feature", "item_feature", "summary", "explain"] if c in df.columns]
+    if not value_cols:
+        print(f"[WARN] item_feature_file has no usable text column, skip: {path}")
+        return {}
+
+    value_col = value_cols[0]
+    out = {}
+    for _, row in df.iterrows():
+        try:
+            item_id = int(row["item_id"])
+        except Exception:
+            continue
+        text = str(row.get(value_col, "")).strip()
+        if text and text.lower() != "nan":
+            out[item_id] = format_item_feature_summary(text, max_chars_per_source=0)
+    return out
+
+
+def _merge_item_feature_maps(paths: List[str], max_chars: int) -> Dict[int, str]:
+    merged: Dict[int, List[str]] = {}
+    for path in paths:
+        single_map = _load_item_feature_map(path, 0)
+        for item_id, text in single_map.items():
+            merged.setdefault(item_id, [])
+            merged[item_id].append(format_item_feature_summary(text, max_chars_per_source=0))
+
+    out: Dict[int, str] = {}
+    for item_id, parts in merged.items():
+        cleaned_parts = []
+        seen = set()
+        for part in parts:
+            key = re.sub(r"\s+", " ", str(part or "")).strip().lower()
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            cleaned_parts.append(part)
+        if cleaned_parts:
+            merged_text = "\n".join(cleaned_parts)
+            out[item_id] = _clip_text(merged_text, max_chars)
+    return out
+
+
+def _build_llm_interest_selector_prompt(
+    entries: List[str],
+    *,
+    item_title: str,
+    item_feature: str,
+    history: str,
+    topk: int,
+) -> str:
+    entry_text = format_interest_entries(entries) or "N/A"
+    return render_interest_selector_prompt(
+        item_title=str(item_title or "").strip() or "N/A",
+        history=str(history or "").strip() or "N/A",
+        item_feature=str(item_feature or "").strip() or "N/A",
+        candidate_user_interest_points=entry_text,
+        topk=topk,
+    )
+
+
+def _parse_llm_selected_numbers(text: str, entries: List[str], topk: int) -> List[str]:
+    raw = str(text or "").strip()
+    if not raw:
+        return []
+
+    numbers: List[int] = []
+    match = re.search(r"\{[\s\S]*\}", raw)
+    candidates = [match.group(0)] if match else []
+    candidates.append(raw)
+
+    for candidate in candidates:
+        try:
+            parsed = json.loads(candidate)
+            nums = parsed.get("selected_numbers", [])
+            if isinstance(nums, list):
+                numbers = [int(x) for x in nums if str(x).strip().isdigit()]
+                break
+        except Exception:
+            pass
+        m = re.search(r"selected_numbers\s*[:=]\s*\[([^\]]*)\]", candidate, flags=re.I)
+        if m:
+            numbers = [int(x) for x in re.findall(r"\d+", m.group(1))]
+            break
+
+    if not numbers:
+        numbers = [int(x) for x in re.findall(r"\d+", raw)]
+
+    seen = set()
+    selected: List[str] = []
+    for num in numbers:
+        if num < 1 or num > len(entries) or num in seen:
+            continue
+        seen.add(num)
+        selected.append(entries[num - 1])
+        if len(selected) >= max(1, int(topk)):
+            break
+    return selected
+
+
+def _select_user_interest_text(
+    user_interest_text: str,
+    *,
+    item_title: str,
+    item_feature: str,
+    history: str,
+    selector_name: str,
+    selector_topk: int,
+    embedding_candidate_pool: int,
+    embedding_model_path: str,
+    selector_min_score: float,
+    selector_idf: Dict[str, float],
+    max_chars: int,
+    llm_infer_backend: str,
+    api_port: int,
+    api_model_name: str,
+) -> str:
+    if selector_name == "none":
+        return user_interest_text
+
+    if selector_name == "llm":
+        entries = extract_interest_entries(user_interest_text)
+        if not entries:
+            return user_interest_text
+        prompt = _build_llm_interest_selector_prompt(
+            entries,
+            item_title=item_title,
+            item_feature=item_feature,
+            history=history,
+            topk=selector_topk,
+        )
+        try:
+            raw = call_llm_no_image(
+                prompt,
+                api_port,
+                api_model_name,
+                infer_backend=llm_infer_backend,
+            )
+            selected_entries = _parse_llm_selected_numbers(raw, entries, selector_topk)
+            if not selected_entries:
+                selected_entries = select_interest_entries(
+                    user_interest_text,
+                    item_title=item_title,
+                    item_feature=item_feature,
+                    history=history,
+                    idf_map=selector_idf,
+                    topk=selector_topk,
+                    min_score=selector_min_score,
+                )
+            selected_text = format_interest_entries(selected_entries, max_chars=max_chars)
+            return selected_text or user_interest_text
+        except Exception:
+            pass
+
+    if selector_name == "embedding_llm":
+        candidate_topk = max(int(embedding_candidate_pool), int(selector_topk))
+        entries = select_interest_entries_embedding(
+            user_interest_text,
+            item_title=item_title,
+            item_feature=item_feature,
+            history=history,
+            embedding_model_path=embedding_model_path,
+            topk=candidate_topk,
+            min_score=selector_min_score,
+        )
+        if not entries:
+            return user_interest_text
+        prompt = _build_llm_interest_selector_prompt(
+            entries,
+            item_title=item_title,
+            item_feature=item_feature,
+            history=history,
+            topk=selector_topk,
+        )
+        try:
+            raw = call_llm_no_image(
+                prompt,
+                api_port,
+                api_model_name,
+                infer_backend=llm_infer_backend,
+            )
+            selected_entries = _parse_llm_selected_numbers(raw, entries, selector_topk)
+            if selected_entries:
+                selected_text = format_interest_entries(selected_entries, max_chars=max_chars)
+                return selected_text or user_interest_text
+        except Exception:
+            pass
+        fallback_text = format_interest_entries(entries[: max(1, int(selector_topk))], max_chars=max_chars)
+        return fallback_text or user_interest_text
+
+    if selector_name == "embedding":
+        selected_entries = select_interest_entries_embedding(
+            user_interest_text,
+            item_title=item_title,
+            item_feature=item_feature,
+            history=history,
+            embedding_model_path=embedding_model_path,
+            topk=selector_topk,
+            min_score=selector_min_score,
+        )
+        selected_text = format_interest_entries(selected_entries, max_chars=max_chars)
+        return selected_text or user_interest_text
+
+    selected_entries = select_interest_entries(
+        user_interest_text,
+        item_title=item_title,
+        item_feature=item_feature,
+        history=history,
+        idf_map=selector_idf,
+        topk=selector_topk,
+        min_score=selector_min_score,
+    )
+    selected_text = format_interest_entries(selected_entries, max_chars=max_chars)
+    return selected_text or user_interest_text
 
 
 def _load_recommendation_map(path: str) -> Dict[int, List[int]]:
@@ -384,6 +606,9 @@ def _write_prompt_dump(csv_path: str, jobs: List[Dict], header_cols: List[str]):
             "item_title": job["item_title"],
             "history": job["history"],
             "user_interest": job["user_interest"],
+            "user_interest_full": job.get("user_interest_full", ""),
+            "item_feature_for_selection": job.get("item_feature_for_selection", ""),
+            "selector_prompt": job.get("selector_prompt", ""),
             "prompt": job["prompt"],
         })
     df = pd.DataFrame(rows, columns=header_cols)
@@ -403,9 +628,20 @@ def _build_jobs(
     user_recommend_items: Dict[int, List[int]],
     meta_items: Dict[int, Dict],
     user_interest_map: Dict[int, str],
+    item_feature_map: Dict[int, str],
+    selector_name: str,
+    selector_topk: int,
+    embedding_candidate_pool: int,
+    embedding_model_path: str,
+    selector_min_score: float,
+    selector_idf: Dict[str, float],
+    max_user_interest_chars: int,
     max_history_items: int,
     recommended_item_topk: int,
     keep_full_history: bool,
+    llm_infer_backend: str,
+    api_port: int,
+    api_model_name: str,
 ) -> Iterable[Dict]:
     topk = max(1, min(10, int(recommended_item_topk)))
     for user_id in kept_users_sorted:
@@ -429,9 +665,50 @@ def _build_jobs(
 
         history_titles = user_hist_no_last_titles[-max_history_items:] if max_history_items > 0 else user_hist_no_last_titles
         history_str = _format_history_titles(history_titles)
-        user_interest = user_interest_map.get(user_id, "N/A")
+        user_interest_full = user_interest_map.get(user_id, "N/A")
         for item_id in candidates:
             item_title = meta_items[item_id]["title"]
+            item_feature_for_selection = item_feature_map.get(item_id, "")
+            selector_prompt = ""
+            if selector_name in {"llm", "embedding_llm"}:
+                selector_entries = []
+                if selector_name == "llm":
+                    selector_entries = extract_interest_entries(user_interest_full)
+                else:
+                    candidate_topk = max(int(embedding_candidate_pool), int(selector_topk))
+                    selector_entries = select_interest_entries_embedding(
+                        user_interest_full,
+                        item_title=item_title,
+                        item_feature=item_feature_for_selection,
+                        history=history_str,
+                        embedding_model_path=embedding_model_path,
+                        topk=candidate_topk,
+                        min_score=selector_min_score,
+                    )
+                if selector_entries:
+                    selector_prompt = _build_llm_interest_selector_prompt(
+                        selector_entries,
+                        item_title=item_title,
+                        item_feature=item_feature_for_selection,
+                        history=history_str,
+                        topk=selector_topk,
+                    )
+            user_interest = _select_user_interest_text(
+                user_interest_full,
+                item_title=item_title,
+                item_feature=item_feature_for_selection,
+                history=history_str,
+                selector_name=selector_name,
+                selector_topk=selector_topk,
+                embedding_candidate_pool=embedding_candidate_pool,
+                embedding_model_path=embedding_model_path,
+                selector_min_score=selector_min_score,
+                selector_idf=selector_idf,
+                max_chars=max_user_interest_chars,
+                llm_infer_backend=llm_infer_backend,
+                api_port=api_port,
+                api_model_name=api_model_name,
+            )
             prompt = render_explain_prompt(
                 "user-interest",
                 args.prompt_type,
@@ -446,6 +723,9 @@ def _build_jobs(
                 "history": history_str,
                 "item_title": item_title,
                 "user_interest": user_interest,
+                "user_interest_full": user_interest_full,
+                "item_feature_for_selection": item_feature_for_selection,
+                "selector_prompt": selector_prompt,
                 "prompt": prompt,
             }
 
@@ -547,6 +827,21 @@ def get_explain(args):
         user_interest_map = {}
     print(f"[Extra Input] user_interest_users={len(user_interest_map)}, user_interest_files={len(interest_paths)}")
 
+    item_feature_paths = list(args.item_feature_files or [])
+    if args.item_feature_file:
+        item_feature_paths.append(args.item_feature_file)
+    item_feature_paths = [path for path in item_feature_paths if path]
+    if item_feature_paths:
+        item_feature_map = _merge_item_feature_maps(item_feature_paths, args.max_item_feature_chars)
+    else:
+        item_feature_map = {}
+    if args.interest_selector != "none":
+        print(
+            f"[Selector] mode={args.interest_selector}, topk={args.selected_interest_topk}, "
+            f"user_interest_users={len(user_interest_map)}, item_feature_items={len(item_feature_map)}"
+        )
+    selector_idf = build_interest_idf(user_interest_map.values()) if args.interest_selector != "none" else {}
+
     user_activity = {user_id: len(items) for user_id, items in user_hist.items()}
     print("[Top Filter] users:", end=" ")
     kept_user_ids = top_ids_by_pct(all_user_ids, args.user_top_pct, activity_map=user_activity, strategy=args.subset_strategy)
@@ -560,7 +855,10 @@ def get_explain(args):
         request_count += sum(1 for it in rec_list if it in meta_items)
 
     cols = ["user_id", "item_id", "item_title", "history", "explain"]
-    prompt_cols = ["user_id", "item_id", "item_title", "history", "user_interest", "prompt"]
+    prompt_cols = [
+        "user_id", "item_id", "item_title", "history", "user_interest",
+        "user_interest_full", "item_feature_for_selection", "selector_prompt", "prompt",
+    ]
     if is_local_vllm_enabled(args.text_infer_backend):
         print(
             f"[vLLM] model_path={args.vllm_model_path}, batch_size={args.vllm_batch_size}, "
@@ -595,9 +893,20 @@ def get_explain(args):
                 user_recommend_items,
                 meta_items,
                 user_interest_map,
+                item_feature_map,
+                args.interest_selector,
+                args.selected_interest_topk,
+                args.embedding_candidate_pool,
+                args.embedding_model_path,
+                args.selected_interest_min_score,
+                selector_idf,
+                args.max_user_interest_chars,
                 args.max_history_items,
                 args.recommended_item_topk,
                 args.keep_full_history,
+                args.text_infer_backend,
+                args.api_port,
+                args.api_model_name,
             )
         )
         _write_prompt_dump(prompt_file, jobs, prompt_cols)
@@ -697,8 +1006,16 @@ if __name__ == "__main__":
     )
     parser.add_argument("--user_cot_file", type=str, default="", help=argparse.SUPPRESS)
     parser.add_argument("--max_history_items", type=int, default=16)
-    parser.add_argument("--keep_full_history", action="store_true", default=False)
+    parser.add_argument("--keep_full_history", action="store_true", default=True)
     parser.add_argument("--max_user_interest_chars", type=int, default=1024)
+    parser.add_argument("--interest_selector", type=str, default="embedding_llm", choices=["none", "llm", "embedding", "embedding_llm"])
+    parser.add_argument("--selected_interest_topk", type=int, default=5)
+    parser.add_argument("--embedding_candidate_pool", type=int, default=3)
+    parser.add_argument("--embedding_model_path", type=str, default="")
+    parser.add_argument("--selected_interest_min_score", type=float, default=0.0)
+    parser.add_argument("--item_feature_file", type=str, default="")
+    parser.add_argument("--item_feature_files", type=str, nargs="*", default=[])
+    parser.add_argument("--max_item_feature_chars", type=int, default=1024)
     parser.add_argument("--max_user_cot_chars", type=int, default=None, help=argparse.SUPPRESS)
     parser.add_argument("--meta_item_file", type=str, default="data/meta_item.csv")
     parser.add_argument("--history_file", type=str, default="data/history.csv")
@@ -711,6 +1028,7 @@ if __name__ == "__main__":
         args.max_user_interest_chars = args.max_user_cot_chars
     _apply_dataset_paths(args)
     _auto_fill_user_interest_files(args)
+    _auto_fill_item_feature_files(args)
     configure_local_vllm(
         enabled=is_local_vllm_enabled(args.text_infer_backend),
         model_path=args.vllm_model_path,

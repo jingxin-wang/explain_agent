@@ -7,6 +7,7 @@ from explain_prompt_template import en_prompt_template
 
 SPECIALIZED_TEMPLATES = en_prompt_template["explain_specialized"]
 CONTROLLED_SHARED_PREFIX = en_prompt_template["explain_controlled_shared_prefix"]
+INTEREST_SELECTOR_TEMPLATES = en_prompt_template["interest_selector_llm"]
 CONTROLLED_SECTION_LABELS = {
     "history": "User history",
     "user_interest": "User preference evidence",
@@ -53,6 +54,33 @@ def _render_block_prompt(prefix: str, mode: str, values: dict) -> str:
         parts.extend(["", f"[{label}]", str(values[key]).strip()])
     parts.extend(["", "[Output]", "Return only:", "answer: <explanation>"])
     return "\n".join(parts)
+
+
+def render_interest_selector_prompt(
+    *,
+    item_title: str,
+    history: str,
+    item_feature: str,
+    candidate_user_interest_points: str,
+    topk: int,
+) -> str:
+    values = {
+        "item_title": item_title,
+        "history": history,
+        "item_feature": item_feature,
+        "candidate_user_interest_points": candidate_user_interest_points,
+        "topk": max(1, int(topk)),
+    }
+    index = _template_index(
+        item_title,
+        history,
+        item_feature,
+        candidate_user_interest_points,
+        str(topk),
+        "interest_selector_llm",
+        size=len(INTEREST_SELECTOR_TEMPLATES),
+    )
+    return INTEREST_SELECTOR_TEMPLATES[index].format(**values)
 
 
 def render_explain_prompt(

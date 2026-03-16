@@ -15,7 +15,7 @@ def format_experiment_tag(user_top_pct, recommended_item_topk) -> str:
         topk_tag = str(int(recommended_item_topk))
     except Exception:
         topk_tag = "10"
-    return f"{format_user_top_pct_tag(user_top_pct)}+{topk_tag}"
+    return f"{format_user_top_pct_tag(user_top_pct)}+top{topk_tag}"
 
 
 def _sort_key(path: str, preferred_subdir: str):

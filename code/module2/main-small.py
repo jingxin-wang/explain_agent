@@ -580,6 +580,47 @@ def _filter_user_payloads_for_save(user_payloads, kept_user_ids):
     return [payload for payload in user_payloads if int(payload['user_id']) in kept_user_ids]
 
 
+def _rebalance_payloads_for_chunking(user_payloads, save_step):
+    """
+    Distribute heavy users across chunks more evenly.
+
+    Chunk runtime is dominated by the number of sampled review prompts rather than
+    the raw number of users. If we keep user_id order directly, high-activity users
+    may cluster in the first chunk and make progress bars look wildly unbalanced.
+    """
+    payloads = list(user_payloads or [])
+    if not payloads or save_step <= 0 or len(payloads) <= save_step:
+        return payloads
+
+    chunk_n = max(1, math.ceil(len(payloads) / save_step))
+    ranked = sorted(
+        payloads,
+        key=lambda payload: (
+            -len(payload.get('review_samples', [])),
+            int(payload.get('user_id', 0)),
+        ),
+    )
+
+    buckets = [[] for _ in range(chunk_n)]
+    bucket_loads = [0] * chunk_n
+    for payload in ranked:
+        target_idx = min(range(chunk_n), key=lambda idx: (bucket_loads[idx], len(buckets[idx]), idx))
+        buckets[target_idx].append(payload)
+        bucket_loads[target_idx] += len(payload.get('review_samples', []))
+
+    rebalanced = []
+    for bucket in buckets:
+        bucket.sort(key=lambda payload: int(payload.get('user_id', 0)))
+        rebalanced.extend(bucket)
+
+    if chunk_n > 1:
+        load_preview = ", ".join(str(load) for load in bucket_loads[:10])
+        if len(bucket_loads) > 10:
+            load_preview += ", ..."
+        print(f"[REVIEW-BASE] rebalanced chunk loads (sampled reviews): {load_preview}")
+    return rebalanced
+
+
 def _apply_review_sampling_to_payloads(user_payloads, args):
     sampled_payloads = []
     truncated_users = 0
@@ -709,6 +750,7 @@ def get_and_save_review_base_stage(review_df, user_inters, item_titles, args):
     user_payloads = _build_user_payloads_from_review_rows(review_rows)
     user_payloads = _filter_user_payloads_for_save(user_payloads, getattr(args, 'kept_user_ids', None))
     user_payloads = _apply_review_sampling_to_payloads(user_payloads, args)
+    user_payloads = _rebalance_payloads_for_chunking(user_payloads, args.save_step)
     start_idx = args.review_start_idx
     end_idx = len(user_payloads)
     save_step = args.save_step

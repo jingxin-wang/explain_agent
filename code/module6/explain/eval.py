@@ -120,6 +120,21 @@ def _clean_evidence_text(text: str) -> str:
     return re.sub(r"\s+", " ", s).strip()
 
 
+def _clean_multiline_evidence_text(text: str) -> str:
+    s = str(text or "")
+    if not s:
+        return ""
+    s = s.replace("\\n", "\n").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not s or s.lower() == "nan":
+        return ""
+    lines = []
+    for raw_line in s.split("\n"):
+        line = re.sub(r"[ \t]+", " ", str(raw_line or "")).strip()
+        if line:
+            lines.append(line)
+    return "\n".join(lines)
+
+
 def _clip_evidence_text(text: str, max_chars: int) -> str:
     s = str(text or "").strip()
     if max_chars <= 0 or len(s) <= max_chars:
@@ -193,6 +208,55 @@ def _feature_source_name(path: str) -> str:
 
 def _feature_source_label(source: str) -> str:
     return str(source or "feature").replace("_", " ")
+
+
+def _companion_prompt_file(explain_file: str) -> str:
+    base, ext = os.path.splitext(str(explain_file or ""))
+    return f"{base}_prompts{ext}"
+
+
+def _load_prompt_evidence_df(explain_file: str) -> pd.DataFrame:
+    prompt_file = _companion_prompt_file(explain_file)
+    if not prompt_file or not os.path.exists(prompt_file):
+        return pd.DataFrame()
+    try:
+        df = pd.read_csv(prompt_file)
+    except Exception:
+        return pd.DataFrame()
+    if "user_id" not in df.columns or "item_id" not in df.columns:
+        return pd.DataFrame()
+    keep_cols = [
+        c for c in [
+            "user_id",
+            "item_id",
+            "item_title",
+            "history",
+            "user_interest",
+            "user_interest_full",
+            "item_feature",
+        ]
+        if c in df.columns
+    ]
+    if not keep_cols:
+        return pd.DataFrame()
+    df = df[keep_cols].copy()
+    df = df.drop_duplicates(subset=["user_id", "item_id"], keep="last")
+    rename_map = {
+        c: f"{c}_prompt"
+        for c in keep_cols
+        if c not in {"user_id", "item_id"}
+    }
+    return df.rename(columns=rename_map)
+
+
+def _prefer_row_value(row: pd.Series, prompt_col: str, fallback_col: str = "") -> str:
+    if prompt_col and prompt_col in row.index:
+        prompt_val = _clean_multiline_evidence_text(row.get(prompt_col, ""))
+        if prompt_val:
+            return prompt_val
+    if fallback_col and fallback_col in row.index:
+        return _clean_evidence_text(row.get(fallback_col, ""))
+    return ""
 
 
 def _load_user_interest_map(paths: List[str], max_chars: int = 1024) -> Dict[int, str]:
@@ -1288,19 +1352,35 @@ def evaluate_one_file(
     print(f"\n========== Evaluating: {explain_file} ==========")
 
     explains = pd.read_csv(explain_file)
-    reviews = pd.read_csv(review_file)
 
     if "user_id" not in explains.columns or "item_id" not in explains.columns or "explain" not in explains.columns:
         raise ValueError(f"explain_file missing required columns: user_id,item_id,explain => {explain_file}")
-    if "user_id" not in reviews.columns or "item_id" not in reviews.columns:
-        raise ValueError(f"reference_file missing required columns: user_id,item_id => {review_file}")
-    ref_col = _resolve_reference_column(reviews, reference_col)
-
-    df = explains.merge(
-        reviews[["user_id", "item_id", ref_col]].rename(columns={ref_col: "reviewText"}),
-        on=["user_id", "item_id"],
-        how="left",
-    )
+    has_reference = bool(str(review_file or "").strip()) and os.path.exists(str(review_file))
+    if has_reference:
+        reviews = pd.read_csv(review_file)
+        if "user_id" not in reviews.columns or "item_id" not in reviews.columns:
+            raise ValueError(f"reference_file missing required columns: user_id,item_id => {review_file}")
+        ref_col = _resolve_reference_column(reviews, reference_col)
+        df = explains.merge(
+            reviews[["user_id", "item_id", ref_col]].rename(columns={ref_col: "reviewText"}),
+            on=["user_id", "item_id"],
+            how="left",
+        )
+    else:
+        if not use_llm_score:
+            raise ValueError("reference_file is required for non-llm metrics")
+        df = explains.copy()
+        df["reviewText"] = np.nan
+        print("[Eval Evidence] no reference file provided; skipping reference-based metrics and using llm-only evaluation")
+    prompt_evidence_df = _load_prompt_evidence_df(explain_file)
+    if not prompt_evidence_df.empty:
+        df = df.merge(prompt_evidence_df, on=["user_id", "item_id"], how="left")
+        print(
+            f"[Eval Evidence] prompt evidence loaded from companion file: "
+            f"{_companion_prompt_file(explain_file)} | rows={len(prompt_evidence_df)}"
+        )
+    else:
+        print("[Eval Evidence] no companion prompt evidence found; falling back to auto evidence maps")
 
     user_interest_paths = [
         _resolve_external_output_path(path, dataset)
@@ -1392,11 +1472,15 @@ def evaluate_one_file(
         expl = str(row["explain"])
         review = row["reviewText"]
         has_review = pd.notna(review) and str(review).strip() != ""
-        item_title = str(row["item_title"]) if "item_title" in df.columns and pd.notna(row["item_title"]) else ""
-        history = str(row["history"]) if "history" in df.columns and pd.notna(row["history"]) else ""
+        item_title = _prefer_row_value(row, "item_title_prompt", "item_title")
+        history = _prefer_row_value(row, "history_prompt", "history")
         history = _truncate_history_text(history, max_history_items)
-        user_interest = user_interest_map.get(int(row["user_id"]), "")
-        item_feature = item_feature_map.get(int(row["item_id"]), "")
+        user_interest = _prefer_row_value(row, "user_interest_prompt", "")
+        if not user_interest:
+            user_interest = user_interest_map.get(int(row["user_id"]), "")
+        item_feature = _prefer_row_value(row, "item_feature_prompt", "")
+        if not item_feature:
+            item_feature = item_feature_map.get(int(row["item_id"]), "")
 
         if has_review:
             count_with_review += 1

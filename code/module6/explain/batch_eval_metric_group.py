@@ -201,7 +201,7 @@ def main() -> None:
     parser.add_argument("--out_root", required=True)
     parser.add_argument("--eval_root", required=True)
     parser.add_argument("--subset_tag", required=True, help="Example: 1+1 or 10+10")
-    parser.add_argument("--reference_file", required=True)
+    parser.add_argument("--reference_file", default="")
     parser.add_argument("--reference_col", default="auto")
     parser.add_argument("--metric_group", required=True, choices=["lexical", "llm", "semantic_core", "bleurt", "gptscore", "other"])
     parser.add_argument("--models", default=",".join(DEFAULT_MODELS), help="Comma-separated model directory names.")
@@ -237,7 +237,9 @@ def main() -> None:
 
     args.out_root = _with_dataset_subdir(args.out_root, args.dataset)
     args.eval_root = _with_dataset_subdir(args.eval_root, args.dataset)
-    args.reference_file = _with_dataset_subdir(args.reference_file, args.dataset)
+    args.reference_file = _with_dataset_subdir(args.reference_file, args.dataset) if args.reference_file else ""
+    if args.metric_group != "llm" and not args.reference_file:
+        raise ValueError("--reference_file is required unless --metric_group llm is used")
     os.makedirs(args.eval_root, exist_ok=True)
 
     models = _resolve_models(args.models)

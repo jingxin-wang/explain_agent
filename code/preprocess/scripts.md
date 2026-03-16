@@ -62,3 +62,37 @@ cp /home/jingxin-wang/paper/explain_agent/code/preprocess/outputs/TripAdvisor/me
 
 cp /home/jingxin-wang/paper/explain_agent/code/preprocess/outputs/TripAdvisor/all_review_no_line.csv \
    /home/jingxin-wang/paper/explain_agent/code/module6/explain/data/TripAdvisor/review.csv
+
+## Yelp
+
+cd /home/jingxin-wang/paper/explain_agent/code/preprocess
+
+python yelp_prepare_data.py
+
+mkdir -p /home/jingxin-wang/paper/explain_agent/code/module2/data/Yelp
+mkdir -p /home/jingxin-wang/paper/explain_agent/code/module3/data/Yelp
+mkdir -p /home/jingxin-wang/paper/explain_agent/code/module6/explain/data/Yelp
+
+cp /home/jingxin-wang/paper/explain_agent/code/preprocess/outputs/Yelp/history.csv \
+   /home/jingxin-wang/paper/explain_agent/code/module2/data/Yelp/history.csv
+
+cp /home/jingxin-wang/paper/explain_agent/code/preprocess/outputs/Yelp/meta_item.csv \
+   /home/jingxin-wang/paper/explain_agent/code/module2/data/Yelp/meta_item.csv
+
+cp /home/jingxin-wang/paper/explain_agent/code/preprocess/outputs/Yelp/all_review_no_line.csv \
+   /home/jingxin-wang/paper/explain_agent/code/module2/data/Yelp/review.csv
+
+cp /home/jingxin-wang/paper/explain_agent/code/preprocess/outputs/Yelp/meta_item.csv \
+   /home/jingxin-wang/paper/explain_agent/code/module3/data/Yelp/meta_item.csv
+
+cp /home/jingxin-wang/paper/explain_agent/code/preprocess/outputs/Yelp/all_review_no_line.csv \
+   /home/jingxin-wang/paper/explain_agent/code/module3/data/Yelp/review.csv
+
+cp /home/jingxin-wang/paper/explain_agent/code/preprocess/outputs/Yelp/history.csv \
+   /home/jingxin-wang/paper/explain_agent/code/module6/explain/data/Yelp/history.csv
+
+cp /home/jingxin-wang/paper/explain_agent/code/preprocess/outputs/Yelp/meta_item.csv \
+   /home/jingxin-wang/paper/explain_agent/code/module6/explain/data/Yelp/meta_item.csv
+
+cp /home/jingxin-wang/paper/explain_agent/code/preprocess/outputs/Yelp/all_review_no_line.csv \
+   /home/jingxin-wang/paper/explain_agent/code/module6/explain/data/Yelp/review.csv
