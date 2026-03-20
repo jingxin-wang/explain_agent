@@ -1,5 +1,1 @@
 stage_name	status	start_time	end_time	duration_ms	duration_seconds	duration_hms	throughput_note	log_file
-module1:data-transfer	success	2026-03-20 00:32:28	2026-03-20 00:32:29	813	0.813	00:00:00.813	-	/home/jingxin-wang/paper/explain_agent/code/module1/output/Office_Products/sasrec/analysis/stage_logs/20260320_003228/module1_data-transfer.log
-module1:train	success	2026-03-20 00:32:29	2026-03-20 00:46:36	847402	847.402	00:14:07.402	-	/home/jingxin-wang/paper/explain_agent/code/module1/output/Office_Products/sasrec/analysis/stage_logs/20260320_003228/module1_train.log
-module1:recommend	success	2026-03-20 00:46:36	2026-03-20 00:48:10	93533	93.533	00:01:33.533	-	/home/jingxin-wang/paper/explain_agent/code/module1/output/Office_Products/sasrec/analysis/stage_logs/20260320_003228/module1_recommend.log
-module1:publish	success	2026-03-20 00:48:10	2026-03-20 00:48:10	19	0.019	00:00:00.019	-	/home/jingxin-wang/paper/explain_agent/code/module1/output/Office_Products/sasrec/analysis/stage_logs/20260320_003228/module1_publish.log

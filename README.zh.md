@@ -24,6 +24,7 @@
 
 - `shell/preprocess.sh`
 - `shell/module1.sh`
+- `shell/module1-rerank.sh`
 - `shell/module2.sh`
 - `shell/module3.sh`
 - `shell/module6-finetune.sh`
@@ -46,10 +47,49 @@
 
 - `preprocess`：统一整理底层数据
 - `module1`：训练推荐模型并生成推荐结果
+- `module1-rerank`：结合用户兴趣与物品特征，对候选推荐做解释感知重排
 - `module2` 和 `module3`：生成解释证据
 - `module6-finetune`：构造伪 gold、SFT 数据并训练解释模型
 - `module6-explain`：用微调后的模型生成解释
 - `module6-evaluate`：对解释结果做评估
+
+## 解释感知重排
+
+如果希望把“推荐”和“解释”更紧密地耦合起来，而不是只在推荐完成后单独生成解释，可以在 `module1` 和 `module6` 之间插入解释感知重排阶段：
+
+- 第 1 步：先用 `SASRec` 生成较大的候选集合，例如 `top50`
+- 第 2 步：用 `module2` 提取用户兴趣，用 `module3` 为这批候选物品提取特征
+- 第 3 步：运行 `shell/module1-rerank.sh`，把原始排序分和“用户兴趣-物品特征匹配分”融合，输出最终 `top10`
+- 第 4 步：`module6-explain` 读取重排后的推荐结果生成解释
+
+这种做法的关键点是：解释证据不再只是事后描述，而是会反过来影响最终排序结果。
+
+一个典型流程如下：
+
+```bash
+DATASET=Office_Products TOPK=50 bash shell/module1.sh
+
+DATASET=Office_Products USER_TOP_PCT=1 bash shell/module2.sh
+
+DATASET=Office_Products USER_TOP_PCT=1 RECOMMENDED_ITEM_TOPK=50 \
+RECOMMENDATION_FILE=code/module6/explain/data/Office_Products/Office_Products_top50.txt \
+bash shell/module3.sh
+
+DATASET=Office_Products USER_TOP_PCT=1 RECOMMENDED_ITEM_TOPK=50 FINAL_TOPK=10 \
+RECOMMENDATION_FILE=code/module6/explain/data/Office_Products/Office_Products_top50.txt \
+bash shell/module1-rerank.sh
+
+DATASET=Office_Products USER_TOP_PCT=1 RECOMMENDED_ITEM_TOPK=10 \
+RECOMMENDATION_FILE=code/module6/explain/data/Office_Products/Office_Products_top10.txt \
+bash shell/module6-explain.sh
+```
+
+说明：
+
+- 为了让重排真正改变推荐指标，建议先召回更大的候选集合，例如 `top50 -> top10`，而不是直接对 `top10` 内部换序。
+- `shell/module1-rerank.sh` 会同时输出重排明细和一个简单的推荐指标摘要，便于论文中同时报告推荐指标和解释指标。
+- `module1` 现在会额外生成 `*_scores.csv`，保存每个候选 item 的原始推荐分；`module1-rerank` 会优先读取这个文件融合真实推荐分，如果找不到才回退到基于原始名次的近似分数。
+- 当前重排分采用 `lambda_base * 原始排序分 + (1 - lambda_base) * 解释证据匹配分` 的形式，其中 `lambda_base` 默认是 `0.65`。
 
 ## 数据集规模
 

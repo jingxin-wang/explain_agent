@@ -72,7 +72,16 @@ if [[ -z "${RECOMMEND_OUTPUT_FILE:-}" ]]; then
   fi
 fi
 
+if [[ -z "${RECOMMEND_SCORE_OUTPUT_FILE:-}" ]]; then
+  if [[ "$REC_MODEL" == "sasrec" ]]; then
+    RECOMMEND_SCORE_OUTPUT_FILE="$PYTHON_DIR/${DATASET}_top${TOPK}_scores.csv"
+  else
+    RECOMMEND_SCORE_OUTPUT_FILE=""
+  fi
+fi
+
 MODEL_SPECIFIC_OUTPUT_FILE="${MODEL_SPECIFIC_OUTPUT_FILE:-$PYTHON_DIR/${DATASET}_${REC_MODEL}_top${TOPK}.txt}"
+MODEL_SPECIFIC_SCORE_OUTPUT_FILE="${MODEL_SPECIFIC_SCORE_OUTPUT_FILE:-$PYTHON_DIR/${DATASET}_${REC_MODEL}_top${TOPK}_scores.csv}"
 MODULE1_ANALYSIS_DIR="${MODULE1_ANALYSIS_DIR:-$MODULE1_ROOT/output/$DATASET/$REC_MODEL/analysis}"
 
 # shellcheck source=/dev/null
@@ -86,6 +95,7 @@ stage_efficiency_add_metadata "train_dir" "$TRAIN_DIR"
 stage_efficiency_add_metadata "recommend_topk" "$TOPK"
 stage_efficiency_add_metadata "state_dict_path" "$STATE_DICT_PATH"
 stage_efficiency_add_metadata "recommend_output_file" "$RECOMMEND_OUTPUT_FILE"
+stage_efficiency_add_metadata "recommend_score_output_file" "$RECOMMEND_SCORE_OUTPUT_FILE"
 stage_efficiency_add_metadata "publish_as_default" "$PUBLISH_AS_DEFAULT"
 
 contains_stage() {
@@ -165,6 +175,7 @@ run_recommend() {
       --topk "$TOPK"
       --state_dict_path "$STATE_DICT_PATH"
       --output_file "$RECOMMEND_OUTPUT_FILE"
+      --score_output_file "$RECOMMEND_SCORE_OUTPUT_FILE"
       --maxlen "$MAXLEN"
       --hidden_units "$HIDDEN_UNITS"
       --num_blocks "$NUM_BLOCKS"
@@ -203,6 +214,11 @@ run_publish_impl() {
     cp "$source_file" "$MODEL_SPECIFIC_OUTPUT_FILE"
     echo "[publish] copied model-specific output: $MODEL_SPECIFIC_OUTPUT_FILE"
   fi
+  if [[ -n "$RECOMMEND_SCORE_OUTPUT_FILE" && -f "$RECOMMEND_SCORE_OUTPUT_FILE" && "$RECOMMEND_SCORE_OUTPUT_FILE" != "$MODEL_SPECIFIC_SCORE_OUTPUT_FILE" ]]; then
+    mkdir -p "$(dirname "$MODEL_SPECIFIC_SCORE_OUTPUT_FILE")"
+    cp "$RECOMMEND_SCORE_OUTPUT_FILE" "$MODEL_SPECIFIC_SCORE_OUTPUT_FILE"
+    echo "[publish] copied model-specific score output: $MODEL_SPECIFIC_SCORE_OUTPUT_FILE"
+  fi
 
   local publish_default="$PUBLISH_AS_DEFAULT"
   if [[ "$publish_default" == "auto" ]]; then
@@ -217,9 +233,17 @@ run_publish_impl() {
     mkdir -p "$MODULE3_DATA_DIR"
     cp "$source_file" "$MODULE3_DATA_DIR/${DATASET}_${REC_MODEL}_top${TOPK}.txt"
     echo "[publish] copied to module3: $MODULE3_DATA_DIR/${DATASET}_${REC_MODEL}_top${TOPK}.txt"
+    if [[ -n "$RECOMMEND_SCORE_OUTPUT_FILE" && -f "$RECOMMEND_SCORE_OUTPUT_FILE" ]]; then
+      cp "$RECOMMEND_SCORE_OUTPUT_FILE" "$MODULE3_DATA_DIR/${DATASET}_${REC_MODEL}_top${TOPK}_scores.csv"
+      echo "[publish] copied score file to module3: $MODULE3_DATA_DIR/${DATASET}_${REC_MODEL}_top${TOPK}_scores.csv"
+    fi
     if [[ "$publish_default" == "1" ]]; then
       cp "$source_file" "$MODULE3_DATA_DIR/${DATASET}_top${TOPK}.txt"
       echo "[publish] copied default alias to module3: $MODULE3_DATA_DIR/${DATASET}_top${TOPK}.txt"
+      if [[ -n "$RECOMMEND_SCORE_OUTPUT_FILE" && -f "$RECOMMEND_SCORE_OUTPUT_FILE" ]]; then
+        cp "$RECOMMEND_SCORE_OUTPUT_FILE" "$MODULE3_DATA_DIR/${DATASET}_top${TOPK}_scores.csv"
+        echo "[publish] copied default score alias to module3: $MODULE3_DATA_DIR/${DATASET}_top${TOPK}_scores.csv"
+      fi
     fi
   fi
 
@@ -227,9 +251,17 @@ run_publish_impl() {
     mkdir -p "$MODULE6_DATA_DIR"
     cp "$source_file" "$MODULE6_DATA_DIR/${DATASET}_${REC_MODEL}_top${TOPK}.txt"
     echo "[publish] copied to module6: $MODULE6_DATA_DIR/${DATASET}_${REC_MODEL}_top${TOPK}.txt"
+    if [[ -n "$RECOMMEND_SCORE_OUTPUT_FILE" && -f "$RECOMMEND_SCORE_OUTPUT_FILE" ]]; then
+      cp "$RECOMMEND_SCORE_OUTPUT_FILE" "$MODULE6_DATA_DIR/${DATASET}_${REC_MODEL}_top${TOPK}_scores.csv"
+      echo "[publish] copied score file to module6: $MODULE6_DATA_DIR/${DATASET}_${REC_MODEL}_top${TOPK}_scores.csv"
+    fi
     if [[ "$publish_default" == "1" ]]; then
       cp "$source_file" "$MODULE6_DATA_DIR/${DATASET}_top${TOPK}.txt"
       echo "[publish] copied default alias to module6: $MODULE6_DATA_DIR/${DATASET}_top${TOPK}.txt"
+      if [[ -n "$RECOMMEND_SCORE_OUTPUT_FILE" && -f "$RECOMMEND_SCORE_OUTPUT_FILE" ]]; then
+        cp "$RECOMMEND_SCORE_OUTPUT_FILE" "$MODULE6_DATA_DIR/${DATASET}_top${TOPK}_scores.csv"
+        echo "[publish] copied default score alias to module6: $MODULE6_DATA_DIR/${DATASET}_top${TOPK}_scores.csv"
+      fi
     fi
   fi
 }

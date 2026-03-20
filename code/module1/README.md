@@ -7,6 +7,26 @@
 
 ## 3. 当前脚本入口
 - 根目录脚本：`shell/module1.sh`
+- 解释感知重排：`shell/module1-rerank.sh`
 - 通过 `REC_MODEL=sasrec` 或 `REC_MODEL=mf` 切换推荐器
 - 发布阶段会额外生成推荐器专属文件，例如 `Video_Games_sasrec_top10.txt`、`Video_Games_mf_top10.txt`
 - 默认别名 `Video_Games_top10.txt` 仍保留给 `SASRec`；如果希望 `MF` 也覆盖默认别名，可设置 `PUBLISH_AS_DEFAULT=1`
+
+## 4. 解释感知重排
+
+`shell/module1-rerank.sh` 用于把推荐候选与解释证据结合起来重排。它会读取：
+
+- `module1` 产生的候选推荐列表
+- `module2` 产生的用户兴趣
+- `module3` 产生的物品特征
+
+然后计算融合分：
+
+`final_score = lambda_base * base_rank_score + (1 - lambda_base) * evidence_match_score`
+
+其中：
+
+- `base_rank_score` 优先来自推荐模型输出的原始分数归一化；如果分数文件不存在，则退回到原始推荐顺序
+- `evidence_match_score` 来自用户兴趣和物品特征的词项匹配强度
+
+建议使用更大的候选集合做重排，例如先召回 `top50`，再重排出最终 `top10`。如果直接在 `top10` 内部重排，`HR@10` 往往不会变化，只会影响位置相关指标。

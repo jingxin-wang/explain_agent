@@ -21,6 +21,7 @@ class VLLMConfig:
     dtype: str = "auto"
     max_images_per_prompt: int = 4
     prompt_keep_ratios: tuple[float, ...] = (1.0, 0.8, 0.6, 0.4, 0.25)
+    prompt_token_margin: int = 128
     vision_image_max_side: int = 1280
     vision_image_max_pixels: int = 1024 * 1024
 
@@ -118,6 +119,16 @@ class OfflineTextLLM:
                 pass
         return prompt
 
+    def _fit_text_prompt_to_budget(self, prompt: str, max_new_tokens: int) -> str:
+        max_input_tokens = max(
+            1,
+            int(self._config.max_model_len) - int(max_new_tokens) - int(self._config.prompt_token_margin),
+        )
+        token_ids = self._tokenizer.encode(prompt, add_special_tokens=False)
+        if len(token_ids) <= max_input_tokens:
+            return prompt
+        return self._tokenizer.decode(token_ids[:max_input_tokens], skip_special_tokens=False)
+
     def generate_texts(
         self,
         prompts: Sequence[str],
@@ -172,10 +183,14 @@ class OfflineTextLLM:
             max_tokens=max_new_tokens,
             skip_special_tokens=True,
         )
+        last_exc: Exception | None = None
         for keep_ratio in self._config.prompt_keep_ratios:
             try:
                 chat_prompts = [
-                    self._to_chat_prompt(self._truncate_text(prompt, keep_ratio))
+                    self._fit_text_prompt_to_budget(
+                        self._to_chat_prompt(self._truncate_text(prompt, keep_ratio)),
+                        max_new_tokens,
+                    )
                     for prompt in prompts
                 ]
                 prompt_token_count = sum(
@@ -218,13 +233,55 @@ class OfflineTextLLM:
                 }
                 return outputs
             except Exception as exc:
+                last_exc = exc
                 if self._is_context_too_long_error(exc):
                     continue
                 raise
-        raise RuntimeError(
-            "Prompt is still too long after applying all configured keep ratios: "
-            f"{self._config.prompt_keep_ratios}"
+        print(
+            "[WARN] Text batch still fails after all keep ratios. "
+            "Falling back to per-sample retry and skipping only the problematic samples."
         )
+        return self._generate_individual_with_retry(prompts, params, max_new_tokens, last_exc)
+
+    def _generate_individual_with_retry(
+        self,
+        prompts: Sequence[str],
+        params,
+        max_new_tokens: int,
+        last_exc: Exception | None = None,
+    ) -> List[str]:
+        outputs: List[str] = []
+        skipped = 0
+        for prompt in prompts:
+            text = self._generate_single_with_retry(prompt, params, max_new_tokens)
+            if text is None:
+                skipped += 1
+                outputs.append("")
+            else:
+                outputs.append(text)
+        if skipped:
+            print(f"[WARN] skipped {skipped} text sample(s) due to persistent overlength. last_batch_error={last_exc}")
+        return outputs
+
+    def _generate_single_with_retry(self, prompt: str, params, max_new_tokens: int) -> str | None:
+        last_exc: Exception | None = None
+        for keep_ratio in self._config.prompt_keep_ratios:
+            try:
+                prompt_text = self._fit_text_prompt_to_budget(
+                    self._to_chat_prompt(self._truncate_text(prompt, keep_ratio)),
+                    max_new_tokens,
+                )
+                generated = self._llm.generate([prompt_text], params, use_tqdm=False)
+                if generated and getattr(generated[0], "outputs", None):
+                    return generated[0].outputs[0].text.strip()
+                return ""
+            except Exception as exc:
+                last_exc = exc
+                if self._is_context_too_long_error(exc):
+                    continue
+                raise
+        print(f"[WARN] skip one text sample after retry exhaustion: {last_exc}")
+        return None
 
 
 class OfflineVisionLLM:
@@ -330,6 +387,16 @@ class OfflineVisionLLM:
             except Exception:
                 pass
         return prompt
+
+    def _fit_vision_prompt_to_budget(self, prompt: str, max_new_tokens: int) -> str:
+        max_input_tokens = max(
+            1,
+            int(self._config.max_model_len) - int(max_new_tokens) - int(self._config.prompt_token_margin),
+        )
+        token_ids = self._processor.tokenizer.encode(prompt, add_special_tokens=False)
+        if len(token_ids) <= max_input_tokens:
+            return prompt
+        return self._processor.tokenizer.decode(token_ids[:max_input_tokens], skip_special_tokens=False)
 
     def _load_image(self, image_url: str):
         try:
@@ -456,7 +523,10 @@ class OfflineVisionLLM:
                     if not images:
                         inputs.append(None)
                         continue
-                    prompt_text = self._to_chat_prompt(self._truncate_text(prompt, keep_ratio), len(images))
+                    prompt_text = self._fit_vision_prompt_to_budget(
+                        self._to_chat_prompt(self._truncate_text(prompt, keep_ratio), len(images)),
+                        max_new_tokens,
+                    )
                     mm_data = images[0] if len(images) == 1 else images
                     inputs.append(
                         {
@@ -547,7 +617,10 @@ class OfflineVisionLLM:
         last_exc: Exception | None = None
         for keep_ratio in self._config.prompt_keep_ratios:
             try:
-                prompt_text = self._to_chat_prompt(self._truncate_text(prompt, keep_ratio), len(images))
+                prompt_text = self._fit_vision_prompt_to_budget(
+                    self._to_chat_prompt(self._truncate_text(prompt, keep_ratio), len(images)),
+                    params.max_tokens,
+                )
                 generated = self._llm.generate(
                     [
                         {
