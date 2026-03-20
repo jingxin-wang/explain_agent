@@ -506,7 +506,7 @@ VAR1=value VAR2=value bash shell/module6-explain.sh
 | 变量 | 默认值 | 作用 |
 | --- | --- | --- |
 | `PUBLISH_TO_MODULE2` | `1` | 是否复制到 module2 数据目录 |
-| `PUBLISH_TO_MODULE3` | `1` | 是否复制到 module3 数据目录 |
+| `PUBLISH_TO_MODULE3` | `0` | 是否复制到 module3 数据目录 |
 | `PUBLISH_TO_MODULE6` | `1` | 是否复制到 module6 数据目录 |
 | `MODULE2_DATA_DIR` | `code/module2/data/$DATASET` | module2 目标目录 |
 | `MODULE3_DATA_DIR` | `code/module3/data/$DATASET` | module3 目标目录 |
@@ -553,7 +553,7 @@ VAR1=value VAR2=value bash shell/module6-explain.sh
 
 | 变量 | 默认值 | 作用 |
 | --- | --- | --- |
-| `PUBLISH_TO_MODULE3` | `1` | 是否复制推荐结果到 module3 数据目录 |
+| `PUBLISH_TO_MODULE3` | `0` | 是否复制推荐结果到 module3 数据目录 |
 | `PUBLISH_TO_MODULE6` | `1` | 是否复制推荐结果到 module6 explain 数据目录 |
 | `MODULE3_DATA_DIR` | `code/module3/data/$DATASET` | module3 目标目录 |
 | `MODULE6_DATA_DIR` | `code/module6/explain/data/$DATASET` | module6 目标目录 |

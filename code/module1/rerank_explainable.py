@@ -7,6 +7,7 @@ import re
 import sys
 from collections import Counter
 from typing import Dict, Iterable, List, Optional, Tuple
+from tqdm import tqdm
 
 
 MODULE1_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -20,6 +21,13 @@ if SASREC_PYTHON_DIR not in sys.path:
     sys.path.append(SASREC_PYTHON_DIR)
 
 from artifact_locator import format_experiment_tag, module2_review_interest_candidates, module3_item_feature_candidates
+from call_llm_local import (
+    call_llm_no_image_batch,
+    close_local_vllm,
+    configure_local_vllm,
+    is_local_vllm_enabled,
+    warmup_local_vllm,
+)
 from summary_utils import format_item_feature_summary, format_user_preference_summary, normalize_text
 
 
@@ -309,6 +317,147 @@ def _normalize_user_scores(item_ids: List[int], user_score_map: Optional[Dict[in
     }
 
 
+def _resolve_stage_keep_count(total: int, abs_topk: int, ratio: float) -> int:
+    if total <= 0:
+        return 0
+    if ratio and ratio > 0:
+        return min(total, max(1, int(math.ceil(total * ratio))))
+    if abs_topk and abs_topk > 0:
+        return min(total, max(1, int(abs_topk)))
+    return total
+
+
+def _build_pointwise_prompt(
+    user_id: int,
+    item_id: int,
+    user_interest: str,
+    item_feature: str,
+    base_score: float,
+    evidence_score: float,
+    orig_rank: int,
+) -> str:
+    user_block = normalize_text(user_interest) or "N/A"
+    item_block = normalize_text(item_feature) or "N/A"
+    return (
+        "You are scoring recommendation relevance for reranking.\n"
+        "Given a user's interests and an item's extracted features, estimate how suitable this item is for the user.\n"
+        "This is a recommendation task, not exact category matching.\n"
+        "An item can still be relevant if it matches the user's preferred use case, function, style, quality, or purchase intent, even when wording differs.\n"
+        "Do not over-penalize an item only because it is not the exact same noun as one interest phrase.\n"
+        "Use only the evidence provided. Do not assume missing facts.\n\n"
+        "Scoring guide:\n"
+        "0-20: clearly irrelevant or contradictory to the user's interests\n"
+        "21-40: weak relevance, only slight overlap\n"
+        "41-60: moderate relevance, some useful match signals\n"
+        "61-80: strong relevance, multiple convincing match signals\n"
+        "81-100: extremely strong relevance, highly likely to satisfy the user's interests\n\n"
+        "Focus on:\n"
+        "- functional fit\n"
+        "- use-case fit\n"
+        "- quality/style/material/preferences fit\n"
+        "- whether the item seems plausibly useful or attractive to the user\n\n"
+        "Avoid:\n"
+        "- rejecting an item only because the product category wording is different\n"
+        "- acting like a strict taxonomy classifier\n"
+        "- using outside knowledge beyond the given text\n\n"
+        "Return exactly two lines:\n"
+        "score: <integer 0-100>\n"
+        "reason: <short phrase under 12 words>\n\n"
+        f"user_id: {user_id}\n"
+        f"item_id: {item_id}\n"
+        f"original_rank: {orig_rank}\n"
+        f"base_score: {base_score:.6f}\n"
+        f"cheap_evidence_score: {evidence_score:.6f}\n"
+        f"user_interest: {user_block}\n"
+        f"item_feature: {item_block}\n"
+    )
+
+
+def _parse_pointwise_response(text: str) -> Tuple[float, str]:
+    raw = str(text or "").strip()
+    if not raw:
+        return 0.0, ""
+    score_match = re.search(r"(?im)^\s*score\s*:\s*([0-9]{1,3}(?:\.[0-9]+)?)\s*$", raw)
+    if not score_match:
+        score_match = re.search(r"([0-9]{1,3}(?:\.[0-9]+)?)", raw)
+    try:
+        score = float(score_match.group(1)) if score_match else 0.0
+    except Exception:
+        score = 0.0
+    score = max(0.0, min(100.0, score)) / 100.0
+    reason_match = re.search(r"(?im)^\s*reason\s*:\s*(.+?)\s*$", raw)
+    reason = reason_match.group(1).strip() if reason_match else raw.splitlines()[0].strip()
+    reason = re.sub(r"\s+", " ", reason).strip()
+    return score, reason[:160]
+
+
+def _apply_pointwise_llm_refine(
+    user_id: int,
+    scored_rows: List[dict],
+    user_interest: str,
+    llm_weight: float,
+    llm_port: int,
+    llm_model_name: str,
+    llm_infer_backend: str,
+    llm_batch_size: int,
+) -> List[dict]:
+    if not user_interest or not scored_rows:
+        return scored_rows
+
+    llm_rows = list(scored_rows)
+    prompts = []
+    active_rows = []
+    for row in llm_rows:
+        item_feature = row.get("_item_feature", "")
+        if not item_feature:
+            continue
+        prompts.append(
+            _build_pointwise_prompt(
+                user_id=user_id,
+                item_id=row["item_id"],
+                user_interest=user_interest,
+                item_feature=item_feature,
+                base_score=float(row["_sort_base"]),
+                evidence_score=float(row.get("_cheap_evidence", 0.0)),
+                orig_rank=int(row["orig_rank"]),
+            )
+        )
+        active_rows.append(row)
+
+    if not prompts:
+        return scored_rows
+
+    outputs: List[str] = []
+    batch_size = max(1, llm_batch_size)
+    total_batches = (len(prompts) + batch_size - 1) // batch_size
+    for start in tqdm(
+        range(0, len(prompts), batch_size),
+        total=total_batches,
+        desc=f"llm_refine user={user_id}",
+        unit="batch",
+    ):
+        batch_prompts = prompts[start:start + batch_size]
+        outputs.extend(
+            call_llm_no_image_batch(
+                batch_prompts,
+                llm_port,
+                model_name=llm_model_name,
+                infer_backend=llm_infer_backend,
+            )
+        )
+
+    for row, output in zip(active_rows, outputs):
+        llm_score, llm_reason = _parse_pointwise_response(output)
+        cheap_score = float(row["_sort_final"])
+        refined_score = (1.0 - llm_weight) * cheap_score + llm_weight * llm_score
+        row["llm_score"] = round(llm_score, 6)
+        row["llm_reason"] = llm_reason
+        row["final_score"] = round(refined_score, 6)
+        row["_sort_final"] = refined_score
+
+    return scored_rows
+
+
 def _rerank_for_user(
     user_id: int,
     item_ids: List[int],
@@ -317,6 +466,12 @@ def _rerank_for_user(
     recommendation_score_map: Dict[int, Dict[int, float]],
     final_topk: int,
     lambda_base: float,
+    llm_refine_topk: int,
+    llm_weight: float,
+    llm_port: int,
+    llm_model_name: str,
+    llm_infer_backend: str,
+    llm_batch_size: int,
 ) -> Tuple[List[int], List[dict]]:
     scored_rows = []
     total = len(item_ids)
@@ -334,17 +489,41 @@ def _rerank_for_user(
             "raw_rec_score": "" if raw_score is None else round(float(raw_score), 6),
             "base_score": round(base_score, 6),
             "evidence_score": round(evidence_score, 6),
+            "cheap_score": round(final_score, 6),
+            "llm_score": "",
+            "llm_reason": "",
             "final_score": round(final_score, 6),
             "matched_terms": " ".join(matched_terms),
+            "_cheap_evidence": evidence_score,
+            "_item_feature": item_feature,
             "_sort_final": final_score,
             "_sort_base": base_score,
         })
 
     scored_rows.sort(key=lambda row: (-row["_sort_final"], -row["_sort_base"], row["orig_rank"], row["item_id"]))
-    kept = scored_rows[: max(1, final_topk if final_topk > 0 else len(scored_rows))]
+    llm_candidate_count = _resolve_stage_keep_count(len(scored_rows), llm_refine_topk, 0.0)
+    final_keep_count = min(llm_candidate_count, max(1, final_topk if final_topk > 0 else llm_candidate_count))
+    stage_rows = scored_rows[:llm_candidate_count]
+
+    if llm_weight > 0:
+        stage_rows = _apply_pointwise_llm_refine(
+            user_id=user_id,
+            scored_rows=stage_rows,
+            user_interest=user_interest,
+            llm_weight=llm_weight,
+            llm_port=llm_port,
+            llm_model_name=llm_model_name,
+            llm_infer_backend=llm_infer_backend,
+            llm_batch_size=llm_batch_size,
+        )
+
+    stage_rows.sort(key=lambda row: (-row["_sort_final"], -row["_sort_base"], row["orig_rank"], row["item_id"]))
+    kept = stage_rows[: max(1, final_keep_count if final_keep_count > 0 else len(stage_rows))]
     for new_rank, row in enumerate(kept, start=1):
         row["new_rank"] = new_rank
     for row in kept:
+        row.pop("_cheap_evidence", None)
+        row.pop("_item_feature", None)
         row.pop("_sort_final", None)
         row.pop("_sort_base", None)
     return [row["item_id"] for row in kept], kept
@@ -433,6 +612,19 @@ def main() -> None:
     parser.add_argument("--item_feature_file", type=str, default="")
     parser.add_argument("--item_feature_files", type=str, nargs="*", default=[])
     parser.add_argument("--limit_to_interest_users", action="store_true", default=False)
+    parser.add_argument("--llm_refine_topk", type=int, default=0)
+    parser.add_argument("--llm_weight", type=float, default=0.4)
+    parser.add_argument("--llm_infer_backend", type=str, default="api", choices=["api", "vllm"])
+    parser.add_argument("--llm_port", type=int, default=8016)
+    parser.add_argument("--llm_model_name", type=str, default="review_summary_agent")
+    parser.add_argument("--llm_model_path", type=str, default="")
+    parser.add_argument("--llm_tensor_parallel_size", type=int, default=1)
+    parser.add_argument("--llm_gpu_memory_utilization", type=float, default=0.85)
+    parser.add_argument("--llm_max_model_len", type=int, default=4096)
+    parser.add_argument("--llm_max_num_seqs", type=int, default=64)
+    parser.add_argument("--llm_dtype", type=str, default="auto")
+    parser.add_argument("--llm_max_new_tokens", type=int, default=32)
+    parser.add_argument("--llm_batch_size", type=int, default=16)
     args = parser.parse_args()
 
     user_interest_paths = list(args.user_interest_files or [])
@@ -467,25 +659,59 @@ def main() -> None:
     print(f"[Input] user_interest_users={len(user_interest_map)}, item_feature_items={len(item_feature_map)}")
     print(f"[Config] limit_to_interest_users={args.limit_to_interest_users}")
     print(f"[Config] experiment_tag={format_experiment_tag(args.user_top_pct, args.recommended_item_topk)}, final_topk={args.final_topk}, lambda_base={args.lambda_base:.2f}")
+    print(
+        f"[Config] llm_refine_topk={args.llm_refine_topk}, "
+        f"llm_weight={args.llm_weight:.2f}, "
+        f"llm_backend={args.llm_infer_backend}"
+    )
+
+    llm_enabled = args.llm_weight > 0 and args.llm_refine_topk > 0
+    if llm_enabled and is_local_vllm_enabled(args.llm_infer_backend):
+        configure_local_vllm(
+            enabled=True,
+            model_path=args.llm_model_path,
+            tensor_parallel_size=args.llm_tensor_parallel_size,
+            gpu_memory_utilization=args.llm_gpu_memory_utilization,
+            max_model_len=args.llm_max_model_len,
+            max_num_seqs=args.llm_max_num_seqs,
+            dtype=args.llm_dtype,
+            max_new_tokens=args.llm_max_new_tokens,
+        )
+        warmup_local_vllm()
 
     reranked_map: Dict[int, List[int]] = {}
     detail_rows: List[dict] = []
     matched_users = 0
-    for user_id, item_ids in sorted(input_rec_map.items()):
-        user_interest = user_interest_map.get(user_id, "")
-        if user_interest:
-            matched_users += 1
-        reranked_items, rows = _rerank_for_user(
-            user_id=user_id,
-            item_ids=item_ids,
-            user_interest=user_interest,
-            item_feature_map=item_feature_map,
-            recommendation_score_map=recommendation_score_map,
-            final_topk=args.final_topk,
-            lambda_base=args.lambda_base,
-        )
-        reranked_map[user_id] = reranked_items
-        detail_rows.extend(rows)
+    try:
+        for user_id, item_ids in tqdm(
+            sorted(input_rec_map.items()),
+            total=len(input_rec_map),
+            desc="rerank_users",
+            unit="user",
+        ):
+            user_interest = user_interest_map.get(user_id, "")
+            if user_interest:
+                matched_users += 1
+            reranked_items, rows = _rerank_for_user(
+                user_id=user_id,
+                item_ids=item_ids,
+                user_interest=user_interest,
+                item_feature_map=item_feature_map,
+                recommendation_score_map=recommendation_score_map,
+                final_topk=args.final_topk,
+                lambda_base=args.lambda_base,
+                llm_refine_topk=max(0, int(args.llm_refine_topk)),
+                llm_weight=max(0.0, min(1.0, args.llm_weight)),
+                llm_port=args.llm_port,
+                llm_model_name=args.llm_model_name,
+                llm_infer_backend=args.llm_infer_backend,
+                llm_batch_size=args.llm_batch_size,
+            )
+            reranked_map[user_id] = reranked_items
+            detail_rows.extend(rows)
+    finally:
+        if llm_enabled and is_local_vllm_enabled(args.llm_infer_backend):
+            close_local_vllm()
 
     _write_recommendation_map(args.output_file, reranked_map)
     print(f"[Output] reranked recommendation saved to {args.output_file}")
@@ -498,7 +724,8 @@ def main() -> None:
                 f,
                 fieldnames=[
                     "user_id", "item_id", "orig_rank", "new_rank", "raw_rec_score",
-                    "base_score", "evidence_score", "final_score", "matched_terms",
+                    "base_score", "evidence_score", "cheap_score", "llm_score",
+                    "final_score", "matched_terms", "llm_reason",
                 ],
             )
             writer.writeheader()

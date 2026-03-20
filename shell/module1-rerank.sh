@@ -15,6 +15,19 @@ LAMBDA_BASE="${LAMBDA_BASE:-0.65}"
 RERANK_NAME="${RERANK_NAME:-evidence}"
 STAGES="${STAGES:-rerank publish}"
 LIMIT_TO_INTEREST_USERS="${LIMIT_TO_INTEREST_USERS:-0}"
+LLM_REFINE_TOPK="${LLM_REFINE_TOPK:-0}"
+LLM_WEIGHT="${LLM_WEIGHT:-0.4}"
+LLM_INFER_BACKEND="${LLM_INFER_BACKEND:-api}"
+LLM_PORT="${LLM_PORT:-8016}"
+LLM_MODEL_NAME="${LLM_MODEL_NAME:-review_summary_agent}"
+LLM_MODEL_PATH="${LLM_MODEL_PATH:-}"
+LLM_TENSOR_PARALLEL_SIZE="${LLM_TENSOR_PARALLEL_SIZE:-1}"
+LLM_GPU_MEMORY_UTILIZATION="${LLM_GPU_MEMORY_UTILIZATION:-0.85}"
+LLM_MAX_MODEL_LEN="${LLM_MAX_MODEL_LEN:-4096}"
+LLM_MAX_NUM_SEQS="${LLM_MAX_NUM_SEQS:-64}"
+LLM_DTYPE="${LLM_DTYPE:-auto}"
+LLM_MAX_NEW_TOKENS="${LLM_MAX_NEW_TOKENS:-32}"
+LLM_BATCH_SIZE="${LLM_BATCH_SIZE:-16}"
 
 RECOMMENDATION_FILE="${RECOMMENDATION_FILE:-$ROOT_DIR/code/module6/explain/data/$DATASET/${DATASET}_top${RECOMMENDED_ITEM_TOPK}.txt}"
 RECOMMENDATION_SCORE_FILE="${RECOMMENDATION_SCORE_FILE:-$ROOT_DIR/code/module6/explain/data/$DATASET/${DATASET}_top${RECOMMENDED_ITEM_TOPK}_scores.csv}"
@@ -23,7 +36,7 @@ RERANK_OUTPUT_FILE="${RERANK_OUTPUT_FILE:-$RERANK_OUTPUT_DIR/${DATASET}_${RERANK
 DETAILS_OUTPUT_FILE="${DETAILS_OUTPUT_FILE:-$RERANK_OUTPUT_DIR/${DATASET}_${RERANK_NAME}_top${FINAL_TOPK}_details.csv}"
 METRICS_OUTPUT_FILE="${METRICS_OUTPUT_FILE:-$RERANK_OUTPUT_DIR/${DATASET}_${RERANK_NAME}_top${FINAL_TOPK}_metrics.json}"
 
-PUBLISH_TO_MODULE3="${PUBLISH_TO_MODULE3:-1}"
+PUBLISH_TO_MODULE3="${PUBLISH_TO_MODULE3:-0}"
 PUBLISH_TO_MODULE6="${PUBLISH_TO_MODULE6:-1}"
 PUBLISH_AS_DEFAULT="${PUBLISH_AS_DEFAULT:-1}"
 MODULE3_DATA_DIR="${MODULE3_DATA_DIR:-$ROOT_DIR/code/module3/data/$DATASET}"
@@ -42,6 +55,9 @@ stage_efficiency_add_metadata "recommended_item_topk" "$RECOMMENDED_ITEM_TOPK"
 stage_efficiency_add_metadata "final_topk" "$FINAL_TOPK"
 stage_efficiency_add_metadata "lambda_base" "$LAMBDA_BASE"
 stage_efficiency_add_metadata "limit_to_interest_users" "$LIMIT_TO_INTEREST_USERS"
+stage_efficiency_add_metadata "llm_refine_topk" "$LLM_REFINE_TOPK"
+stage_efficiency_add_metadata "llm_weight" "$LLM_WEIGHT"
+stage_efficiency_add_metadata "llm_infer_backend" "$LLM_INFER_BACKEND"
 stage_efficiency_add_metadata "rerank_output_file" "$RERANK_OUTPUT_FILE"
 stage_efficiency_add_metadata "publish_as_default" "$PUBLISH_AS_DEFAULT"
 
@@ -76,6 +92,19 @@ run_rerank() {
       --recommended_item_topk "$RECOMMENDED_ITEM_TOPK" \
       --final_topk "$FINAL_TOPK" \
       --lambda_base "$LAMBDA_BASE" \
+      --llm_refine_topk "$LLM_REFINE_TOPK" \
+      --llm_weight "$LLM_WEIGHT" \
+      --llm_infer_backend "$LLM_INFER_BACKEND" \
+      --llm_port "$LLM_PORT" \
+      --llm_model_name "$LLM_MODEL_NAME" \
+      --llm_model_path "$LLM_MODEL_PATH" \
+      --llm_tensor_parallel_size "$LLM_TENSOR_PARALLEL_SIZE" \
+      --llm_gpu_memory_utilization "$LLM_GPU_MEMORY_UTILIZATION" \
+      --llm_max_model_len "$LLM_MAX_MODEL_LEN" \
+      --llm_max_num_seqs "$LLM_MAX_NUM_SEQS" \
+      --llm_dtype "$LLM_DTYPE" \
+      --llm_max_new_tokens "$LLM_MAX_NEW_TOKENS" \
+      --llm_batch_size "$LLM_BATCH_SIZE" \
       $([[ "$LIMIT_TO_INTEREST_USERS" == "1" ]] && printf '%s' "--limit_to_interest_users")
 }
 

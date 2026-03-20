@@ -1,18 +1,18 @@
 # Stage Efficiency
 
 - pipeline: `module1`
-- run_id: `20260320_132137`
-- status: `running`
+- run_id: `20260320_180532`
+- status: `completed`
 - analysis_dir: `/home/jingxin-wang/paper/explain_agent/code/module1/output/Office_Products/sasrec/analysis`
-- log_dir: `/home/jingxin-wang/paper/explain_agent/code/module1/output/Office_Products/sasrec/analysis/stage_logs/20260320_132137`
-- started_at: `2026-03-20 13:21:37`
-- updated_at: `2026-03-20 13:21:38`
-- pipeline_elapsed_seconds: `0.814`
-- pipeline_elapsed: `00:00:00.814`
-- summed_stage_seconds: `0.798`
-- summed_stage_time: `00:00:00.798`
+- log_dir: `/home/jingxin-wang/paper/explain_agent/code/module1/output/Office_Products/sasrec/analysis/stage_logs/20260320_180532`
+- started_at: `2026-03-20 18:05:32`
+- updated_at: `2026-03-20 18:07:46`
+- pipeline_elapsed_seconds: `133.133`
+- pipeline_elapsed: `00:02:13.133`
+- summed_stage_seconds: `133.089`
+- summed_stage_time: `00:02:13.089`
 - dataset: `Office_Products`
-- stages: `transfer train recommend publish`
+- stages: `recommend publish`
 - rec_model: `sasrec`
 - input_csv: `/home/jingxin-wang/paper/explain_agent/code/preprocess/outputs/Office_Products/interact.csv`
 - train_dir: `lr0.0005`
@@ -26,4 +26,5 @@
 
 | stage | status | duration (s) | duration | share | observed throughput | log |
 | --- | --- | ---: | --- | ---: | --- | --- |
-| `module1:data-transfer` | `success` | 0.798 | `00:00:00.798` | 100.00% | `-` | `/home/jingxin-wang/paper/explain_agent/code/module1/output/Office_Products/sasrec/analysis/stage_logs/20260320_132137/module1_data-transfer.log` |
+| `module1:recommend` | `success` | 132.879 | `00:02:12.879` | 99.84% | `-` | `/home/jingxin-wang/paper/explain_agent/code/module1/output/Office_Products/sasrec/analysis/stage_logs/20260320_180532/module1_recommend.log` |
+| `module1:publish` | `success` | 0.210 | `00:00:00.210` | 0.16% | `-` | `/home/jingxin-wang/paper/explain_agent/code/module1/output/Office_Products/sasrec/analysis/stage_logs/20260320_180532/module1_publish.log` |

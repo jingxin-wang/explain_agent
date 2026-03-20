@@ -279,7 +279,7 @@ def filter_review_df_by_sets(review_df, kept_user_ids, kept_item_ids):
 def build_recommended_item_ids(rec_by_user, kept_user_ids, meta_items, recommended_item_topk):
     if not rec_by_user:
         return []
-    topk = min(10, max(1, int(recommended_item_topk)))
+    topk = max(1, int(recommended_item_topk))
     allowed_users = set(int(x) for x in kept_user_ids) if kept_user_ids else set(rec_by_user.keys())
     counter = Counter()
     first_seen = {}
@@ -298,7 +298,7 @@ def build_recommended_item_ids(rec_by_user, kept_user_ids, meta_items, recommend
 
 def log_recommended_item_range(rec_by_user, kept_user_ids, recommended_item_topk, recommended_item_ids):
     kept_users = sorted(int(x) for x in kept_user_ids) if kept_user_ids else sorted(int(x) for x in rec_by_user.keys())
-    topk = min(10, max(1, int(recommended_item_topk)))
+    topk = max(1, int(recommended_item_topk))
     user_count = len(kept_users)
     theoretical_max = user_count * topk
     unique_count = len(recommended_item_ids or [])
@@ -2035,8 +2035,6 @@ if __name__ == '__main__':
             args.recommended_item_topk,
         )
         if recommended_item_ids:
-            if args.recommended_item_topk > 10:
-                raise ValueError('--recommended_item_topk must be <= 10')
             log_recommended_item_range(
                 rec_by_user,
                 kept_user_ids,

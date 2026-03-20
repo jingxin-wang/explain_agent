@@ -446,7 +446,7 @@ VAR1=value VAR2=value bash shell/module6-explain.sh
 | Variable | Default | Description |
 | --- | --- | --- |
 | `PUBLISH_TO_MODULE2` | `1` | Copy outputs to module2 data directory |
-| `PUBLISH_TO_MODULE3` | `1` | Copy outputs to module3 data directory |
+| `PUBLISH_TO_MODULE3` | `0` | Copy outputs to module3 data directory |
 | `PUBLISH_TO_MODULE6` | `1` | Copy outputs to module6 data directory |
 | `MODULE2_DATA_DIR` | `code/module2/data/$DATASET` | Publish destination for module2 |
 | `MODULE3_DATA_DIR` | `code/module3/data/$DATASET` | Publish destination for module3 |
@@ -493,7 +493,7 @@ VAR1=value VAR2=value bash shell/module6-explain.sh
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `PUBLISH_TO_MODULE3` | `1` | Copy recommendation file to module3 data directory |
+| `PUBLISH_TO_MODULE3` | `0` | Copy recommendation file to module3 data directory |
 | `PUBLISH_TO_MODULE6` | `1` | Copy recommendation file to module6 explain data directory |
 | `MODULE3_DATA_DIR` | `code/module3/data/$DATASET` | Publish destination for module3 |
 | `MODULE6_DATA_DIR` | `code/module6/explain/data/$DATASET` | Publish destination for module6 |

@@ -1,4 +1,0 @@
-[data_transfer] input:  /home/jingxin-wang/paper/explain_agent/code/preprocess/outputs/Office_Products/interact.csv
-[data_transfer] output: /home/jingxin-wang/paper/explain_agent/code/module1/SASRec/SASRec.pytorch/python/data/Office_Products.txt
-data_transfer:   0%|          | 0/800357 [00:00<?, ?rows/s]data_transfer:  13%|█▎        | 103270/800357 [00:00<00:00, 1032691.14rows/s]data_transfer:  27%|██▋       | 212551/800357 [00:00<00:00, 1068051.15rows/s]data_transfer:  40%|████      | 322771/800357 [00:00<00:00, 1083639.93rows/s]data_transfer:  54%|█████▍    | 433185/800357 [00:00<00:00, 1091728.36rows/s]data_transfer:  68%|██████▊   | 543432/800357 [00:00<00:00, 1095601.29rows/s]data_transfer:  82%|████████▏ | 653220/800357 [00:00<00:00, 1096375.51rows/s]data_transfer:  95%|█████████▌| 763623/800357 [00:00<00:00, 1098876.57rows/s]data_transfer: 100%|██████████| 800357/800357 [00:00<00:00, 1091362.53rows/s]
-[data_transfer] done
