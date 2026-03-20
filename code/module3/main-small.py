@@ -338,6 +338,101 @@ def build_items_from_recommendations(meta_items, recommended_item_ids, review_df
     return [(item_id, meta_items[item_id]) for item_id in selected_ids]
 
 
+def _item_review_count_map(review_df):
+    if review_df is None or review_df.empty or 'item_id' not in review_df.columns:
+        return Counter()
+    item_ids = pd.to_numeric(review_df['item_id'], errors='coerce').dropna().astype(int).tolist()
+    return Counter(item_ids)
+
+
+def _cap_load(raw_count, max_samples):
+    raw_count = max(0, int(raw_count or 0))
+    max_samples = int(max_samples or 0)
+    if max_samples > 0:
+        return min(raw_count, max_samples)
+    return raw_count
+
+
+def _estimate_item_review_chunk_load(item_id, review_count_map, max_review_samples):
+    return _cap_load(review_count_map.get(int(item_id), 0), max_review_samples)
+
+
+def _estimate_item_image_chunk_load(meta_item, item_image_max_num):
+    image_count = len(_safe_item_image_urls(meta_item.get('imageURL', '')))
+    return _cap_load(image_count, item_image_max_num)
+
+
+def _rebalance_items_for_chunking(items, save_step, load_fn, stage_name, load_label):
+    """
+    Spread heavy items across saved chunks more evenly.
+
+    Module3 chunk runtime is dominated by sampled reviews or image counts rather
+    than by the raw number of items. If high-load items cluster early, the first
+    chunk can take much longer than later chunks.
+    """
+    pairs = list(items or [])
+    if not pairs or save_step <= 0 or len(pairs) <= save_step:
+        return pairs
+
+    chunk_n = max(1, math.ceil(len(pairs) / save_step))
+    chunk_sizes = [save_step] * chunk_n
+    chunk_sizes[-1] = len(pairs) - save_step * (chunk_n - 1)
+
+    ranked = sorted(
+        pairs,
+        key=lambda pair: (-int(load_fn(pair)), int(pair[0])),
+    )
+
+    buckets = [[] for _ in range(chunk_n)]
+    bucket_loads = [0] * chunk_n
+    for pair in ranked:
+        available = [idx for idx in range(chunk_n) if len(buckets[idx]) < chunk_sizes[idx]]
+        target_idx = min(
+            available,
+            key=lambda idx: (bucket_loads[idx], len(buckets[idx]), idx),
+        )
+        buckets[target_idx].append(pair)
+        bucket_loads[target_idx] += max(0, int(load_fn(pair)))
+
+    rebalanced = []
+    for bucket in buckets:
+        bucket.sort(key=lambda pair: int(pair[0]))
+        rebalanced.extend(bucket)
+
+    if chunk_n > 1:
+        load_preview = ", ".join(str(load) for load in bucket_loads[:10])
+        if len(bucket_loads) > 10:
+            load_preview += ", ..."
+        print(f"[{stage_name}] rebalanced chunk loads ({load_label}): {load_preview}")
+    return rebalanced
+
+
+def _maybe_rebalance_items_for_chunking(
+    items,
+    save_step,
+    start_idx,
+    save_path_prefix,
+    save_path_suffix,
+    load_fn,
+    stage_name,
+    load_label,
+):
+    pairs = list(items or [])
+    if not pairs:
+        return pairs
+
+    if start_idx > 0:
+        print(f"[{stage_name}] resume detected from index {start_idx + 1}, keep original item order")
+        return pairs
+
+    existing_chunks = _discover_chunks(save_path_prefix, save_path_suffix)
+    if existing_chunks:
+        print(f"[{stage_name}] existing chunk files detected ({len(existing_chunks)}), keep original item order")
+        return pairs
+
+    return _rebalance_items_for_chunking(pairs, save_step, load_fn, stage_name, load_label)
+
+
 def compute_top_user_ids(review_df, user_top_pct, strategy='hybrid'):
     all_user_ids = sorted(int(x) for x in review_df['user_id'].dropna().unique().tolist()) if 'user_id' in review_df.columns else []
     user_activity = Counter(int(x) for x in review_df['user_id'].tolist()) if 'user_id' in review_df.columns else Counter()
@@ -377,11 +472,20 @@ def rewrite_attribute_features(meta_items, text_features, args, ordered_item_ids
     if not ordered_item_ids:
         ordered_item_ids = sorted(text_features.keys())
 
+    start_idx = max(0, int(getattr(args, 'item_attribute_start_idx', 0) or 0))
+    if start_idx >= len(ordered_item_ids):
+        print(f"[Warning] attribute items size={len(ordered_item_ids)}, start_idx={start_idx} out of range, skip rewrite.")
+        return rewritten
+
     step = max(1, int(args.save_step or len(ordered_item_ids) or 1))
     path_prefix = _attribute_feature_path_prefix(save_path, args.feature_save_path_suffix) if save_path else None
     llm = _get_offline_text_llm(args) if args.text_infer_backend == 'vllm' else None
 
-    for start in range(0, len(ordered_item_ids), step):
+    total_to_run = len(ordered_item_ids) - start_idx
+    total_chunks = math.ceil(total_to_run / step)
+    print(f"[ATTRIBUTE] run plan: total_items={total_to_run}, save_step={step}, total_chunks={total_chunks}, range=[{start_idx+1},{len(ordered_item_ids)}]")
+
+    for start in range(start_idx, len(ordered_item_ids), step):
         end = min(start + step, len(ordered_item_ids))
         chunk_ids = ordered_item_ids[start:end]
         prompts = []
@@ -1244,8 +1348,23 @@ def get_and_save_review_base_stage(top_items, review_df, args):
     - 仅记录有图评论候选，供阶段2 vision 使用
     """
     start_idx = args.item_review_start_idx
-    end_idx_total = len(top_items)
     save_step = args.save_step
+    review_count_map = _item_review_count_map(review_df)
+    top_items = _maybe_rebalance_items_for_chunking(
+        top_items,
+        save_step=save_step,
+        start_idx=start_idx,
+        save_path_prefix=args.review_base_mid_save_path_prefix,
+        save_path_suffix=args.feature_save_path_suffix,
+        load_fn=lambda pair: _estimate_item_review_chunk_load(
+            pair[0],
+            review_count_map,
+            args.item_review_max_samples,
+        ),
+        stage_name="REVIEW-BASE",
+        load_label="sampled reviews",
+    )
+    end_idx_total = len(top_items)
     if start_idx >= end_idx_total:
         print(f"[Warning] top_items size={end_idx_total}, review start_idx={start_idx} out of range, skip.")
         return
@@ -1452,8 +1571,21 @@ def get_and_save_image_vision_stage(top_items, args):
     - 对每张图做 image_understanding，保存 descriptions 列表
     """
     start_idx = args.item_image_start_idx
-    end_idx_total = len(top_items)
     save_step = args.save_step
+    top_items = _maybe_rebalance_items_for_chunking(
+        top_items,
+        save_step=save_step,
+        start_idx=start_idx,
+        save_path_prefix=args.image_vision_mid_save_path_prefix,
+        save_path_suffix=args.feature_save_path_suffix,
+        load_fn=lambda pair: _estimate_item_image_chunk_load(
+            pair[1],
+            args.item_image_max_num,
+        ),
+        stage_name="IMAGE-VISION",
+        load_label="sampled images",
+    )
+    end_idx_total = len(top_items)
     if start_idx >= end_idx_total:
         print(f"[Warning] top_items size={end_idx_total}, image start_idx={start_idx} out of range, skip.")
         return
@@ -1869,6 +2001,7 @@ if __name__ == '__main__':
     parser.add_argument('--feature_save_path_suffix', type=str, default='csv')  # 后缀
     parser.add_argument('--item_review_start_idx', type=int, default=0)  # 起始下标（相对于筛后 top 列表）
     parser.add_argument('--item_image_start_idx', type=int, default=0)   # 起始下标（相对于筛后 top 列表）
+    parser.add_argument('--item_attribute_start_idx', type=int, default=0)  # 起始下标（相对于筛后 top 列表）
     parser.add_argument('--save_step', type=int, default=1000)
 
     # 特征数据汇总

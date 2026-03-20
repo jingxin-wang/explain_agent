@@ -1,0 +1,5 @@
+[publish] copied model-specific output: /home/jingxin-wang/paper/explain_agent/code/module1/SASRec/SASRec.pytorch/python/Office_Products_sasrec_top10.txt
+[publish] copied to module3: /home/jingxin-wang/paper/explain_agent/code/module3/data/Office_Products/Office_Products_sasrec_top10.txt
+[publish] copied default alias to module3: /home/jingxin-wang/paper/explain_agent/code/module3/data/Office_Products/Office_Products_top10.txt
+[publish] copied to module6: /home/jingxin-wang/paper/explain_agent/code/module6/explain/data/Office_Products/Office_Products_sasrec_top10.txt
+[publish] copied default alias to module6: /home/jingxin-wang/paper/explain_agent/code/module6/explain/data/Office_Products/Office_Products_top10.txt

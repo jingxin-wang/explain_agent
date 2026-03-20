@@ -21,6 +21,10 @@ from eval import (
     is_local_vllm_enabled,
     warmup_local_vllm,
 )
+from evaluate_mismatch_ratio import (
+    evaluate_one_file as evaluate_mismatch_one_file,
+    write_summary_csv as write_mismatch_summary_csv,
+)
 
 DEFAULT_GPTSCORE_CHECKPOINT = "google/flan-t5-xl"
 
@@ -70,6 +74,8 @@ def _metric_save_dir(save_base: str, metric_group: str) -> str:
         return os.path.join(save_base, "semantic" if metric_group != "gptscore" else "gptscore")
     if metric_group == "other":
         return os.path.join(save_base, "other")
+    if metric_group == "mismatch":
+        return os.path.join(save_base, "mismatch")
     return os.path.join(save_base, metric_group)
 
 
@@ -87,6 +93,9 @@ def _write_group_summaries(
     group: str,
     rows_total: List[Dict[str, float]],
 ) -> None:
+    if group == "mismatch":
+        write_mismatch_summary_csv(os.path.join(save_dir, "summary_metrics_mismatch.csv"), rows_total)
+        return
     summary_total_df = _build_summary_df(rows_total)
 
     ensure_parent_dir(os.path.join(save_dir, "summary_metrics.csv"))
@@ -206,6 +215,30 @@ def _evaluate_gptscore(args, models: List[str]) -> None:
         _refresh_semantic_summary(semantic_dir)
 
 
+def _evaluate_mismatch(args, models: List[str]) -> None:
+    for model_name in models:
+        explain_files = _explain_files_for_model(args.out_root, model_name, args.subset_tag)
+        if not explain_files:
+            raise ValueError(f"No explain files found for model={model_name}")
+
+        save_base = _save_base_for_model(args.eval_root, model_name, args.subset_tag)
+        save_dir = _metric_save_dir(save_base, "mismatch")
+        rows_total: List[Dict[str, float]] = []
+
+        for explain_file in explain_files:
+            _, summary = evaluate_mismatch_one_file(
+                explain_file=explain_file,
+                save_dir=save_dir,
+                max_samples=args.max_samples,
+            )
+            base = os.path.splitext(os.path.basename(explain_file))[0]
+            row = {"name": base}
+            row.update(summary)
+            rows_total.append(row)
+
+        _write_group_summaries(save_dir, "mismatch", rows_total)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--dataset", required=True)
@@ -214,7 +247,7 @@ def main() -> None:
     parser.add_argument("--subset_tag", required=True, help="Example: 1+1 or 10+10")
     parser.add_argument("--reference_file", default="")
     parser.add_argument("--reference_col", default="auto")
-    parser.add_argument("--metric_group", required=True, choices=["lexical", "llm", "semantic_core", "bleurt", "gptscore", "other"])
+    parser.add_argument("--metric_group", required=True, choices=["lexical", "llm", "semantic_core", "bleurt", "gptscore", "other", "mismatch"])
     parser.add_argument("--models", default=",".join(DEFAULT_MODELS), help="Comma-separated model directory names.")
     parser.add_argument("--max_samples", type=int, default=0)
 
@@ -249,14 +282,16 @@ def main() -> None:
     args.out_root = _with_dataset_subdir(args.out_root, args.dataset)
     args.eval_root = _with_dataset_subdir(args.eval_root, args.dataset)
     args.reference_file = _with_dataset_subdir(args.reference_file, args.dataset) if args.reference_file else ""
-    if args.metric_group != "llm" and not args.reference_file:
-        raise ValueError("--reference_file is required unless --metric_group llm is used")
+    if args.metric_group not in {"llm", "mismatch"} and not args.reference_file:
+        raise ValueError("--reference_file is required unless --metric_group llm/mismatch is used")
     os.makedirs(args.eval_root, exist_ok=True)
 
     models = _resolve_models(args.models)
 
     if args.metric_group == "gptscore":
         _evaluate_gptscore(args, models)
+    elif args.metric_group == "mismatch":
+        _evaluate_mismatch(args, models)
     else:
         _evaluate_metric_group(args, models)
 

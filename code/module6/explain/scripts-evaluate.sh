@@ -21,8 +21,9 @@ PSEUDO_GOLD_OUTPUT_DIR="${PSEUDO_GOLD_OUTPUT_DIR:-$SCRIPT_DIR/outputs/$DATASET/p
 PSEUDO_GOLD_OUTPUT_FILE="${PSEUDO_GOLD_OUTPUT_FILE:-pseudo_gold_joint_gen.csv}"
 REFERENCE_COL="${REFERENCE_COL:-pseudo_gold}"
 
-METRIC_GROUPS="${METRIC_GROUPS:-lexical llm semantic other}"
-COMPARE_GROUPS="${COMPARE_GROUPS:-lexical llm semantic other}"
+METRIC_GROUPS="${METRIC_GROUPS:-lexical llm semantic other mismatch}"
+COMPARE_GROUPS="${COMPARE_GROUPS:-lexical llm semantic other mismatch}"
+MODELS_CSV="${MODELS_CSV:-}"
 FAST_EVAL="${FAST_EVAL:-1}"
 
 LLM_MODEL_PATH="${LLM_MODEL_PATH:-Qwen/Qwen2.5-14B-Instruct-AWQ}"
@@ -153,6 +154,7 @@ echo "out_root=$OUT_ROOT"
 echo "eval_root=$EVAL_ROOT"
 echo "metric_groups=$METRIC_GROUPS"
 echo "compare_groups=$COMPARE_GROUPS"
+echo "models_csv=${MODELS_CSV:-<auto>}"
 echo "fast_eval=$FAST_EVAL"
 echo "llm_batch_size=$LLM_BATCH_SIZE"
 echo "llm_max_num_seqs=$VLLM_MAX_NUM_SEQS"
@@ -161,7 +163,9 @@ echo "gptscore_checkpoint=$GPTSCORE_CHECKPOINT"
 echo "gptscore_batch_size=$GPTSCORE_BATCH_SIZE"
 
 read -r -a target_kinds_args <<< "$TARGET_KINDS"
-MODELS_CSV="$(build_models_csv "$EVAL_LAYOUT" "${target_kinds_args[@]}")"
+if [[ -z "$MODELS_CSV" ]]; then
+  MODELS_CSV="$(build_models_csv "$EVAL_LAYOUT" "${target_kinds_args[@]}")"
+fi
 REFERENCE_FILE="${REFERENCE_FILE:-$PSEUDO_GOLD_OUTPUT_DIR/$TAG/$PSEUDO_GOLD_OUTPUT_FILE}"
 
 require_file "$REFERENCE_FILE"
@@ -270,6 +274,18 @@ if contains_metric_group "other"; then
       --max_samples "$MAX_SAMPLES"
 fi
 
+if contains_metric_group "mismatch"; then
+  run_stage "evaluate:mismatch" \
+    "$PYTHON_BIN" "$SCRIPT_DIR/batch_eval_metric_group.py" \
+      --dataset "$DATASET" \
+      --metric_group mismatch \
+      --models "$MODELS_CSV" \
+      --out_root "$OUT_ROOT" \
+      --eval_root "$EVAL_ROOT" \
+      --subset_tag "$TAG" \
+      --max_samples "$MAX_SAMPLES"
+fi
+
 if contains_compare_group "lexical"; then
   run_stage "compare:lexical" \
     "$PYTHON_BIN" "$SCRIPT_DIR/compare_model_quality.py" \
@@ -277,6 +293,7 @@ if contains_compare_group "lexical"; then
       --eval_root "$EVAL_ROOT" \
       --subset_tag "$TAG" \
       --metric_group lexical \
+      --models "$MODELS_CSV" \
       --output_csv "$EVAL_ROOT/$TAG/compare/lexical/model_quality_comparison.csv" \
       --output_plot_dir "$EVAL_ROOT/$TAG/compare/lexical"
 fi
@@ -288,6 +305,7 @@ if contains_compare_group "llm"; then
       --eval_root "$EVAL_ROOT" \
       --subset_tag "$TAG" \
       --metric_group llm \
+      --models "$MODELS_CSV" \
       --output_csv "$EVAL_ROOT/$TAG/compare/llm/model_quality_comparison.csv" \
       --output_plot_dir "$EVAL_ROOT/$TAG/compare/llm"
 fi
@@ -299,6 +317,7 @@ if contains_compare_group "semantic"; then
       --eval_root "$EVAL_ROOT" \
       --subset_tag "$TAG" \
       --metric_group semantic \
+      --models "$MODELS_CSV" \
       --output_csv "$EVAL_ROOT/$TAG/compare/semantic/model_quality_comparison.csv" \
       --output_plot_dir "$EVAL_ROOT/$TAG/compare/semantic"
 fi
@@ -310,8 +329,21 @@ if contains_compare_group "other"; then
       --eval_root "$EVAL_ROOT" \
       --subset_tag "$TAG" \
       --metric_group other \
+      --models "$MODELS_CSV" \
       --output_csv "$EVAL_ROOT/$TAG/compare/other/model_quality_comparison.csv" \
       --output_plot_dir "$EVAL_ROOT/$TAG/compare/other"
+fi
+
+if contains_compare_group "mismatch"; then
+  run_stage "compare:mismatch" \
+    "$PYTHON_BIN" "$SCRIPT_DIR/compare_model_quality.py" \
+      --dataset "$DATASET" \
+      --eval_root "$EVAL_ROOT" \
+      --subset_tag "$TAG" \
+      --metric_group mismatch \
+      --models "$MODELS_CSV" \
+      --output_csv "$EVAL_ROOT/$TAG/compare/mismatch/model_quality_comparison.csv" \
+      --output_plot_dir "$EVAL_ROOT/$TAG/compare/mismatch"
 fi
 
 echo

@@ -32,6 +32,60 @@ def _pct(part: int, total: int) -> str:
     return f"{part / total:.2%}"
 
 
+def _build_relationship_lines(counts: Dict[str, int]) -> List[str]:
+    history_only = counts.get("history_only", 0)
+    user_interest = counts.get("user_interest", 0)
+    item_feature = counts.get("item_feature", 0)
+    joint = counts.get("joint", 0)
+
+    lines = [
+        "",
+        "## Relationship Notes",
+        "",
+    ]
+
+    if item_feature == history_only:
+        lines.append(
+            f"- `item_feature` equals `history_only` ({item_feature}). This means every candidate sample has usable item-feature evidence, so the item side does not further filter the sample set."
+        )
+    else:
+        missing_item_feature = history_only - item_feature
+        lines.append(
+            f"- `item_feature` is smaller than `history_only` by {missing_item_feature}. These samples are dropped from the item-feature track because usable item-feature evidence is missing."
+        )
+
+    if user_interest == history_only:
+        lines.append(
+            f"- `user_interest` equals `history_only` ({user_interest}). This means every candidate sample has usable user-interest evidence."
+        )
+    else:
+        missing_user_interest = history_only - user_interest
+        lines.append(
+            f"- `user_interest` is smaller than `history_only` by {missing_user_interest}. These samples do not have usable user-interest evidence after preprocessing and selection."
+        )
+
+    if joint == user_interest == item_feature:
+        lines.append(
+            f"- `joint`, `user_interest`, and `item_feature` are all equal ({joint}). Both evidence sources fully cover the same candidate set."
+        )
+    elif joint == user_interest:
+        lines.append(
+            f"- `joint` equals `user_interest` ({joint}). In this run, item-feature coverage is not the bottleneck: once usable user-interest exists, usable item-feature is also available."
+        )
+    elif joint == item_feature:
+        lines.append(
+            f"- `joint` equals `item_feature` ({joint}). In this run, user-interest coverage is not the bottleneck: once usable item-feature exists, usable user-interest is also available."
+        )
+    else:
+        user_interest_gap = user_interest - joint
+        item_feature_gap = item_feature - joint
+        lines.append(
+            f"- `joint` is smaller than both single-source tracks. Relative to `user_interest`, it drops {user_interest_gap} samples; relative to `item_feature`, it drops {item_feature_gap} samples."
+        )
+
+    return lines
+
+
 def main():
     script_dir = os.path.dirname(os.path.abspath(__file__))
     dataset = os.environ.get("DATASET", "Movies_and_TV")
@@ -89,6 +143,7 @@ def main():
             f"- `joint`: {counts['joint']} samples. These keep only cases where both user-interest and item-feature evidence are available.",
         ]
     )
+    lines.extend(_build_relationship_lines(counts))
 
     readme_path = os.path.join(analysis_dir, "README.md")
     with open(readme_path, "w", encoding="utf-8") as f:

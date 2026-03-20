@@ -5,7 +5,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
-# ===================== 全局变量 =====================
+# ===================== Global Config =====================
 PYTHON_BIN="${PYTHON_BIN:-python}"
 
 DATASET="${DATASET:-Video_Games}"
@@ -36,6 +36,19 @@ BASE_SAVE_STEP="${BASE_SAVE_STEP:-200}"
 FINALIZE_SAVE_STEP="${FINALIZE_SAVE_STEP:-200}"
 
 
+format_user_top_pct() {
+  local value="$1"
+  if [[ "$value" =~ ^[0-9]+$ ]]; then
+    printf '%s.0' "$value"
+    return 0
+  fi
+  printf '%s' "$value"
+}
+
+
+USER_TOP_PCT_TAG="$(format_user_top_pct "$USER_TOP_PCT")"
+
+
 run_stage() {
   local stage_name="$1"
   shift
@@ -49,7 +62,7 @@ run_stage() {
 
 
 run_post_analysis() {
-  local analysis_dir="$SCRIPT_DIR/output/$DATASET/$USER_TOP_PCT/analysis"
+  local analysis_dir="$SCRIPT_DIR/output/$DATASET/$USER_TOP_PCT_TAG/analysis"
   echo
   echo "==================== post-analysis ===================="
   echo "analysis_dir=$analysis_dir"
@@ -66,7 +79,7 @@ echo "base_model=$BASE_MODEL_PATH"
 echo "vision_model=$VISION_MODEL_PATH"
 echo "vision_image_cache_dir=$VISION_IMAGE_CACHE_DIR"
 
-# 1. review 阶段1：从单评论文本中提取单用户兴趣
+# 1. review stage 1: extract user interests from single review text
 run_stage "review-base" \
   --dataset "$DATASET" \
   --get_review_base_stage \
@@ -84,7 +97,7 @@ run_stage "review-base" \
   --vllm_batch_size "$VLLM_BATCH_SIZE" \
   --save_step "$BASE_SAVE_STEP"
 
-# 2. review 阶段2：从评论图片中补充用户兴趣
+# 2. review stage 2: augment user interests with review images
 run_stage "review-vision" \
   --dataset "$DATASET" \
   --get_review_vision_stage \
@@ -105,7 +118,7 @@ run_stage "review-vision" \
   --vllm_max_num_seqs "$VLLM_MAX_NUM_SEQS" \
   --vllm_vision_batch_size "$VLLM_VISION_BATCH_SIZE"
 
-# 3. review 阶段3：总结多个单用户兴趣
+# 3. review stage 3: summarize multiple single-review interests
 run_stage "review-finalize" \
   --dataset "$DATASET" \
   --get_review_finalize_stage \
@@ -123,7 +136,7 @@ run_stage "review-finalize" \
   --vllm_batch_size "$VLLM_BATCH_SIZE" \
   --save_step "$FINALIZE_SAVE_STEP"
 
-# 4. combine：汇总兴趣点文件并拆分结果
+# 4. combine: merge interest point files and split final outputs
 run_stage "combine" \
   --dataset "$DATASET" \
   --user_top_pct "$USER_TOP_PCT" \

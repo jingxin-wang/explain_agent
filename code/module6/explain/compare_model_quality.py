@@ -31,7 +31,9 @@ DETAIL_FILE_PATTERNS = {
     "llm": "llm_detail_recommend_explain_gen*.csv",
     "semantic": "semantic_detail_recommend_explain_gen*.csv",
     "other": "other_detail_recommend_explain_gen*.csv",
+    "mismatch": "mismatch_detail_recommend_explain_gen*.csv",
 }
+METRIC_DIR_NAMES = {"lexical", "llm", "semantic", "other", "gptscore", "mismatch"}
 
 
 def _to_float(x: str) -> float:
@@ -68,6 +70,10 @@ def _discover_model_dirs(eval_root: str, detail_pattern: str) -> List[str]:
     return sorted(set(os.path.dirname(p) for p in files))
 
 
+def _resolve_models(models_arg: str) -> List[str]:
+    return [m.strip() for m in str(models_arg or "").split(",") if m.strip()]
+
+
 def _filter_model_dirs_by_subset(model_dirs: List[str], eval_root: str, subset_tag: str) -> List[str]:
     tag = str(subset_tag or "").strip()
     if not tag:
@@ -77,6 +83,25 @@ def _filter_model_dirs_by_subset(model_dirs: List[str], eval_root: str, subset_t
         rel = os.path.relpath(model_dir, eval_root).replace("\\", "/")
         parts = rel.split("/")
         if tag in parts:
+            keep.append(model_dir)
+    return keep
+
+
+def _model_name_from_dir(model_dir: str, eval_root: str) -> str:
+    rel = os.path.relpath(model_dir, eval_root).replace("\\", "/")
+    parts = [part for part in rel.split("/") if part and part not in METRIC_DIR_NAMES]
+    if not parts:
+        return ""
+    return parts[-1]
+
+
+def _filter_model_dirs_by_models(model_dirs: List[str], eval_root: str, models: List[str]) -> List[str]:
+    if not models:
+        return model_dirs
+    wanted = {name.strip() for name in models if name.strip()}
+    keep: List[str] = []
+    for model_dir in model_dirs:
+        if _model_name_from_dir(model_dir, eval_root) in wanted:
             keep.append(model_dir)
     return keep
 
@@ -208,7 +233,7 @@ def _plot_order_key(row: Dict[str, float]) -> Tuple[int, str]:
 
 def _display_label(source_dir: str) -> str:
     parts = [p for p in str(source_dir or "").replace("\\", "/").split("/") if p]
-    filtered = [p for p in parts if p not in {"lexical", "llm", "semantic", "other", "gptscore"}]
+    filtered = [p for p in parts if p not in METRIC_DIR_NAMES]
     if filtered:
         return filtered[-1]
     return str(source_dir or "")
@@ -313,8 +338,14 @@ def main():
         "--metric_group",
         type=str,
         default="all",
-        choices=["all", "lexical", "llm", "semantic", "other"],
+        choices=["all", "lexical", "llm", "semantic", "other", "mismatch"],
         help="Which metric group/detail files to aggregate and plot.",
+    )
+    parser.add_argument(
+        "--models",
+        type=str,
+        default="",
+        help="Optional comma-separated model directory names to keep, for example ours,sasrec,mf.",
     )
     parser.add_argument(
         "--subset_tag",
@@ -332,6 +363,7 @@ def main():
     detail_pattern = DETAIL_FILE_PATTERNS[args.metric_group]
     model_dirs = _discover_model_dirs(eval_root, detail_pattern)
     model_dirs = _filter_model_dirs_by_subset(model_dirs, eval_root, args.subset_tag)
+    model_dirs = _filter_model_dirs_by_models(model_dirs, eval_root, _resolve_models(args.models))
     if not model_dirs:
         print(f"[WARN] No {detail_pattern} found under: {eval_root}")
         return
@@ -403,6 +435,12 @@ def main():
             "fhr": "FHR",
             "d_fhr": "D-FHR",
         },
+        "mismatch": {
+            "mismatch_flag": "Mismatch Rate",
+            "match_flag": "Match Rate",
+            "explain_char_len": "Avg Explain Chars",
+            "explain_word_len": "Avg Explain Words",
+        },
     }
     detail_metric_map = detail_metric_maps[args.metric_group]
 
@@ -434,6 +472,10 @@ def main():
         "source_dir",
         "num_generations",
         "count_total",
+        "Mismatch Rate",
+        "Match Rate",
+        "Avg Explain Chars",
+        "Avg Explain Words",
         "BLEU-1",
         "BLEU-2",
         "BLEU-3",
@@ -494,6 +536,7 @@ def main():
             "GPTScore-RefHypo", "GPTScore-HypoRef", "GPTScore-AvgF", "GPTScore-HarmF",
         ],
         "other": ["Distinct-1", "Distinct-2", "USR", "FMR", "FCR", "DIV", "FP", "FR", "FHR", "D-FHR"],
+        "mismatch": ["Mismatch Rate", "Match Rate", "Avg Explain Chars", "Avg Explain Words"],
     }
     core_metrics = core_metrics_by_group[args.metric_group]
     core_metrics = [m for m in core_metrics if m in header]
@@ -564,12 +607,18 @@ def main():
     display_rows = rows[:10]
     if any(_has_value(r.get("Overall", math.nan)) for r in display_rows):
         print("Top by Overall:")
+    elif any(_has_value(r.get("Mismatch Rate", math.nan)) for r in display_rows):
+        print("Mismatch comparison:")
     else:
         print("Top models:")
     for i, r in enumerate(display_rows, start=1):
         parts = [f"{i:>2}. {r.get('source_dir', '')}"]
         if _has_value(r.get("Overall", math.nan)):
             parts.append(f"Overall={_fmt(r.get('Overall', math.nan))}")
+        if _has_value(r.get("Mismatch Rate", math.nan)):
+            parts.append(f"Mismatch Rate={_fmt(r.get('Mismatch Rate', math.nan))}")
+        if _has_value(r.get("Match Rate", math.nan)):
+            parts.append(f"Match Rate={_fmt(r.get('Match Rate', math.nan))}")
         if _has_value(r.get("BLEURT", math.nan)):
             parts.append(f"BLEURT={_fmt(r.get('BLEURT', math.nan))}")
         if _has_value(r.get("BERTScore-F1", math.nan)):

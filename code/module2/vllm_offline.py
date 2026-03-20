@@ -78,13 +78,24 @@ class OfflineTextLLM:
     @staticmethod
     def _is_context_too_long_error(exc: Exception) -> bool:
         msg = str(exc).lower()
+        cause_msg = str(getattr(exc, "__cause__", "") or "").lower()
+        full_msg = f"{msg}\n{cause_msg}"
         return (
-            "maximum model length" in msg
-            or "context length" in msg
-            or "input tokens" in msg
-            or "prompt_token_ids" in msg
-            or "resulting in a maximum input length" in msg
-            or "mismatch in `image` token count" in msg
+            "maximum model length" in full_msg
+            or "context length" in full_msg
+            or "input tokens" in full_msg
+            or "prompt_token_ids" in full_msg
+            or "resulting in a maximum input length" in full_msg
+            or "mismatch in `image` token count" in full_msg
+            or (
+                "failed to apply" in full_msg
+                and "processor" in full_msg
+                and (
+                    "truncation" in full_msg
+                    or "max_length" in full_msg
+                    or "image token count" in full_msg
+                )
+            )
         )
 
     def _to_chat_prompt(self, prompt: str) -> str:
@@ -301,13 +312,24 @@ class OfflineVisionLLM:
     @staticmethod
     def _is_context_too_long_error(exc: Exception) -> bool:
         msg = str(exc).lower()
+        cause_msg = str(getattr(exc, "__cause__", "") or "").lower()
+        full_msg = f"{msg}\n{cause_msg}"
         return (
-            "maximum model length" in msg
-            or "context length" in msg
-            or "input tokens" in msg
-            or "prompt_token_ids" in msg
-            or "resulting in a maximum input length" in msg
-            or "mismatch in `image` token count" in msg
+            "maximum model length" in full_msg
+            or "context length" in full_msg
+            or "input tokens" in full_msg
+            or "prompt_token_ids" in full_msg
+            or "resulting in a maximum input length" in full_msg
+            or "mismatch in `image` token count" in full_msg
+            or (
+                "failed to apply" in full_msg
+                and "processor" in full_msg
+                and (
+                    "truncation" in full_msg
+                    or "max_length" in full_msg
+                    or "image token count" in full_msg
+                )
+            )
         )
 
     def _to_chat_prompt(self, prompt: str, num_images: int) -> str:
@@ -514,7 +536,51 @@ class OfflineVisionLLM:
                 if self._is_context_too_long_error(exc):
                     continue
                 raise
-        raise RuntimeError(
-            "Multimodal prompt is still too long after applying all configured keep ratios: "
-            f"{self._config.prompt_keep_ratios}"
+        print(
+            "[WARN] Multimodal batch still fails after all keep ratios. "
+            "Falling back to per-sample retry and skipping only the problematic samples."
         )
+        return self._generate_individual_with_retry(preloaded, params)
+
+    def _generate_individual_with_retry(self, preloaded: Sequence[tuple[str, list]], params) -> List[str]:
+        outputs: List[str] = []
+        skipped = 0
+        for prompt, images in preloaded:
+            if not images:
+                outputs.append("")
+                continue
+            text = self._generate_single_with_retry(prompt, images, params)
+            if text is None:
+                skipped += 1
+                outputs.append("")
+            else:
+                outputs.append(text)
+        if skipped:
+            print(f"[WARN] skipped {skipped} multimodal sample(s) due to persistent prompt/image token mismatch or overlength.")
+        return outputs
+
+    def _generate_single_with_retry(self, prompt: str, images: list, params) -> str | None:
+        mm_data = images[0] if len(images) == 1 else images
+        last_exc: Exception | None = None
+        for keep_ratio in self._config.prompt_keep_ratios:
+            try:
+                generated = self._llm.generate(
+                    [
+                        {
+                            "prompt": self._to_chat_prompt(self._truncate_text(prompt, keep_ratio), len(images)),
+                            "multi_modal_data": {"image": mm_data},
+                        }
+                    ],
+                    params,
+                    use_tqdm=False,
+                )
+                if generated and getattr(generated[0], "outputs", None):
+                    return generated[0].outputs[0].text.strip()
+                return ""
+            except Exception as exc:
+                last_exc = exc
+                if self._is_context_too_long_error(exc):
+                    continue
+                raise
+        print(f"[WARN] skip one multimodal sample after retry exhaustion: {last_exc}")
+        return None
