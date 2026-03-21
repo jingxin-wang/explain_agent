@@ -16,9 +16,9 @@ This repository has five core pipelines:
 
 This repository is organized around three main ideas:
 
-- Innovation 1: generate explanations from both user-side evidence and item-side evidence, instead of relying on only one side
-- Innovation 2: use an LLM-based interest selector to shorten user-interest prompts, improve inference efficiency, and reduce the risk of forced or unsupported explanations
-- Innovation 3: use routing so that different cases are handled by different finetuned models, including user-interest models, item-feature models, and joint user-interest-plus-item-feature models
+- Innovation 1: construct explanation evidence from both user-side interests and item-side features, while also incorporating text extracted from user review text, user review images, item feature images, and item review images into a unified evidence space; further use an LLM-based interest selector to shorten long user-interest prompts, reduce noisy evidence, and improve evidence matching quality
+- Innovation 2: treat explanation evidence as part of the recommendation loop rather than as post-hoc text only, by feeding user-interest and item-feature evidence back into reranking so explanations can actively influence the final recommendation list
+- Innovation 3: use an evidence-aware routing mechanism at generation time so that different samples are handled by different finetuned models, including user-interest models, item-feature models, and joint models, enabling a tighter integration of recommendation, evidence, and explanation
 
 ## Shell Entrypoints
 
@@ -55,6 +55,46 @@ Recommended mental model:
 
 ## Dataset Scale
 
+## Plotting Recommendation Comparisons
+
+The repository includes a small plotting script for the three main recommendation comparisons:
+
+- `Direct-5`: the recommender directly outputs `top5`
+- `Recall50-Base5`: the recommender first outputs `top50`, then keeps the original top `5`
+- `Recall50-Rerank5`: explanation-aware reranking is applied on the `top50` candidates and the final `top5` is evaluated
+
+Script path:
+
+- `code/module1/plot_rerank_metric_compare.py`
+
+The script automatically:
+
+- computes `Direct-5` from `top5.txt`
+- computes `Recall50-Base5` from `top50.txt`
+- reads `Recall50-Rerank5` from the rerank `metrics.json` you provide
+- filters the first two groups to the exact same user set as the rerank output by default, so the three groups are directly comparable
+
+A typical command is:
+
+```bash
+MPLCONFIGDIR=/tmp/mpl_plot conda run -n explain_agent_llama_factory python \
+code/module1/plot_rerank_metric_compare.py \
+--dataset Office_Products \
+--user_top_pct 0.1 \
+--rerank_metrics_file code/module1/output/Office_Products/rerank/Office_Products_evidence_top50_to_5_llm_top5_metrics.json
+```
+
+Default outputs:
+
+- figure: `code/module1/output/Office_Products/rerank/analysis/main_compare_direct_base_rerank.png`
+- cached `Direct-5` metrics: `code/module1/output/Office_Products/rerank/analysis/direct_top5_metrics.json`
+
+The figure reports:
+
+- `HR`
+- `NDCG`
+- `MRR`
+
 The table below summarizes the datasets currently available under `code/preprocess/outputs`. The rows are sorted from smaller to larger by number of users. These numbers are based on the preprocessed files in the workspace, so they will change if preprocessing rules or source files change.
 
 | Dataset | Users | Items | Interactions (Reviews) | Helpful Reviews | Reviews with Images (Ratio) | Items with Images (Ratio) |
@@ -78,12 +118,9 @@ Notes:
 
 ## Sampling Strategy
 
-Because several datasets are large, the repository is designed to support sampling rather than always running full-scale processing. The four most important control knobs are:
+Because several datasets are large, the repository is designed to support sampling rather than always running full-scale processing. The main control knob is:
 
 - `USER_TOP_PCT`: how many users are kept for downstream processing
-- `USER_REVIEW_MAX_SAMPLES`: how many reviews are sampled per user for user-interest extraction
-- `RECOMMENDED_ITEM_TOPK`: how many recommended items per user are kept in item-feature extraction and explanation stages
-- `ITEM_REVIEW_MAX_SAMPLES`: how many reviews are sampled per item for item-feature extraction
 
 In downstream tags, integer `USER_TOP_PCT` values are typically formatted as decimals such as `1 -> 1.0`.
 
@@ -92,11 +129,6 @@ In downstream tags, integer `USER_TOP_PCT` values are typically formatted as dec
 `Office_Products` is used as the main reference setting:
 
 - `USER_TOP_PCT`: `1 2 5 10`
-- `USER_REVIEW_MAX_SAMPLES`: `8 16 32 64`
-- `RECOMMENDED_ITEM_TOPK`: `2 4 8 10`
-- `ITEM_REVIEW_MAX_SAMPLES`: `16 32 48 64`
-
-This should be understood as a row-wise pairing strategy, meaning each `USER_TOP_PCT` value is paired with the value in the same position under `USER_REVIEW_MAX_SAMPLES`, `RECOMMENDED_ITEM_TOPK`, and `ITEM_REVIEW_MAX_SAMPLES`.
 
 The shell wrappers `shell/module2.sh`, `shell/module3.sh`, `shell/module6-finetune.sh`, `shell/module6-explain.sh`, and `shell/module6-evaluate.sh` also support this directly through slash-separated values. Single values are broadcast to all runs, while list-valued variables must all have the same length.
 
@@ -104,7 +136,6 @@ For example, the following command is expanded into 4 sequential runs:
 
 ```bash
 DATASET=Industrial_and_Scientific USER_TOP_PCT=10/20/50/100 \
-USER_REVIEW_MAX_SAMPLES=16/32/48/64 \
 BASE_SAVE_STEP=200/400/1000/2000 FINALIZE_SAVE_STEP=200/400/1000/2000 \
 bash shell/module2.sh
 ```
@@ -116,9 +147,6 @@ Based on dataset scale, and using `Office_Products` as the reference pattern, th
     <tr>
       <th align="center">Dataset</th>
       <th align="center">Suggested <code>USER_TOP_PCT</code></th>
-      <th align="center">Suggested <code>USER_REVIEW_MAX_SAMPLES</code></th>
-      <th align="center">Suggested <code>RECOMMENDED_ITEM_TOPK</code></th>
-      <th align="center">Suggested <code>ITEM_REVIEW_MAX_SAMPLES</code></th>
       <th align="center">Rationale</th>
     </tr>
   </thead>
@@ -126,158 +154,86 @@ Based on dataset scale, and using `Office_Products` as the reference pattern, th
     <tr>
       <td rowspan="4" align="center"><code>Industrial_and_Scientific</code></td>
       <td align="center"><code>10</code></td>
-      <td align="center"><code>16</code></td>
-      <td align="center"><code>2</code></td>
-      <td align="center"><code>32</code></td>
       <td rowspan="4" align="center">Small dataset, so larger user coverage is still manageable.</td>
     </tr>
     <tr>
       <td align="center"><code>20</code></td>
-      <td align="center"><code>32</code></td>
-      <td align="center"><code>4</code></td>
-      <td align="center"><code>48</code></td>
     </tr>
     <tr>
       <td align="center"><code>50</code></td>
-      <td align="center"><code>48</code></td>
-      <td align="center"><code>8</code></td>
-      <td align="center"><code>64</code></td>
     </tr>
     <tr>
       <td align="center"><code>100</code></td>
-      <td align="center"><code>64</code></td>
-      <td align="center"><code>10</code></td>
-      <td align="center"><code>64</code></td>
     </tr>
     <tr>
       <td rowspan="4" align="center"><code>Video_Games</code></td>
       <td align="center"><code>2</code></td>
-      <td align="center"><code>8</code></td>
-      <td align="center"><code>2</code></td>
-      <td align="center"><code>16</code></td>
       <td rowspan="4" align="center">Medium-scale Amazon subset, so user sampling can be broader than Office.</td>
     </tr>
     <tr>
       <td align="center"><code>5</code></td>
-      <td align="center"><code>16</code></td>
-      <td align="center"><code>4</code></td>
-      <td align="center"><code>32</code></td>
     </tr>
     <tr>
       <td align="center"><code>10</code></td>
-      <td align="center"><code>32</code></td>
-      <td align="center"><code>8</code></td>
-      <td align="center"><code>48</code></td>
     </tr>
     <tr>
       <td align="center"><code>20</code></td>
-      <td align="center"><code>48</code></td>
-      <td align="center"><code>10</code></td>
-      <td align="center"><code>64</code></td>
     </tr>
     <tr>
       <td rowspan="4" align="center"><code>Office_Products</code></td>
       <td align="center"><code>1</code></td>
-      <td align="center"><code>8</code></td>
-      <td align="center"><code>2</code></td>
-      <td align="center"><code>16</code></td>
       <td rowspan="4" align="center">Reference configuration.</td>
     </tr>
     <tr>
       <td align="center"><code>2</code></td>
-      <td align="center"><code>16</code></td>
-      <td align="center"><code>4</code></td>
-      <td align="center"><code>32</code></td>
     </tr>
     <tr>
       <td align="center"><code>5</code></td>
-      <td align="center"><code>32</code></td>
-      <td align="center"><code>8</code></td>
-      <td align="center"><code>48</code></td>
     </tr>
     <tr>
       <td align="center"><code>10</code></td>
-      <td align="center"><code>64</code></td>
-      <td align="center"><code>10</code></td>
-      <td align="center"><code>64</code></td>
     </tr>
     <tr>
       <td rowspan="4" align="center"><code>Movies_and_TV</code></td>
       <td align="center"><code>0.5</code></td>
-      <td align="center"><code>8</code></td>
-      <td align="center"><code>2</code></td>
-      <td align="center"><code>16</code></td>
       <td rowspan="4" align="center">Larger user and item scale, so user sampling should be more conservative.</td>
     </tr>
     <tr>
       <td align="center"><code>1</code></td>
-      <td align="center"><code>16</code></td>
-      <td align="center"><code>4</code></td>
-      <td align="center"><code>32</code></td>
     </tr>
     <tr>
       <td align="center"><code>2</code></td>
-      <td align="center"><code>24</code></td>
-      <td align="center"><code>6</code></td>
-      <td align="center"><code>48</code></td>
     </tr>
     <tr>
       <td align="center"><code>5</code></td>
-      <td align="center"><code>32</code></td>
-      <td align="center"><code>8</code></td>
-      <td align="center"><code>64</code></td>
     </tr>
     <tr>
       <td rowspan="4" align="center"><code>TripAdvisor</code></td>
       <td align="center"><code>0.5</code></td>
-      <td align="center"><code>8</code></td>
-      <td align="center"><code>2</code></td>
-      <td align="center"><code>16</code></td>
       <td rowspan="4" align="center">Large user scale, but a relatively small item pool.</td>
     </tr>
     <tr>
       <td align="center"><code>1</code></td>
-      <td align="center"><code>16</code></td>
-      <td align="center"><code>4</code></td>
-      <td align="center"><code>32</code></td>
     </tr>
     <tr>
       <td align="center"><code>2</code></td>
-      <td align="center"><code>24</code></td>
-      <td align="center"><code>6</code></td>
-      <td align="center"><code>48</code></td>
     </tr>
     <tr>
       <td align="center"><code>5</code></td>
-      <td align="center"><code>32</code></td>
-      <td align="center"><code>8</code></td>
-      <td align="center"><code>64</code></td>
     </tr>
     <tr>
       <td rowspan="4" align="center"><code>Yelp</code></td>
       <td align="center"><code>0.1</code></td>
-      <td align="center"><code>4</code></td>
-      <td align="center"><code>2</code></td>
-      <td align="center"><code>8</code></td>
       <td rowspan="4" align="center">Largest dataset in the repository, so conservative user sampling is recommended.</td>
     </tr>
     <tr>
       <td align="center"><code>0.2</code></td>
-      <td align="center"><code>8</code></td>
-      <td align="center"><code>4</code></td>
-      <td align="center"><code>16</code></td>
     </tr>
     <tr>
       <td align="center"><code>0.5</code></td>
-      <td align="center"><code>16</code></td>
-      <td align="center"><code>6</code></td>
-      <td align="center"><code>24</code></td>
     </tr>
     <tr>
       <td align="center"><code>1</code></td>
-      <td align="center"><code>24</code></td>
-      <td align="center"><code>8</code></td>
-      <td align="center"><code>32</code></td>
     </tr>
   </tbody>
 </table>
@@ -285,9 +241,6 @@ Based on dataset scale, and using `Office_Products` as the reference pattern, th
 Practical suggestions:
 
 - Start from the smallest setting first, then scale up only when runtime and GPU budget allow.
-- `ITEM_REVIEW_MAX_SAMPLES` can usually be set slightly higher than `USER_REVIEW_MAX_SAMPLES` to stabilize item-side summaries; in practice, keeping it at or below `64` is usually a good balance.
-- Keep `RECOMMENDED_ITEM_TOPK` smaller on very large datasets because later modules process each user-item pair.
-- When reporting experiments, it is usually clearer to fix one axis first, for example `USER_TOP_PCT`, and then compare several `RECOMMENDED_ITEM_TOPK` values.
 - If you want strict comparability with the current Office baseline, directly reuse the four rows under `Office_Products`.
 
 Additional note: the selector parameters `SELECTED_INTEREST_TOPK` and `EMBEDDING_CANDIDATE_POOL` in `module6-finetune.sh` should be maintained alongside the dataset pairing strategy above. These values are usually calibrated after running `module2` and `module3`, because the best setting depends on the generated user-interest and item-feature outputs.
@@ -325,6 +278,228 @@ bash shell/module2.sh
 bash shell/module3.sh
 bash shell/module6-finetune.sh
 bash shell/module6-explain.sh
+bash shell/module6-evaluate.sh
+```
+
+If you want to reproduce a full `Movies_and_TV` experiment directly, run the following commands in order.
+
+```bash
+# Preprocess
+
+DATASET=Movies_and_TV \
+bash shell/preprocess.sh
+
+# Recommendation
+
+DATASET=Movies_and_TV TOPK=1/5/10/50/100 STAGES="transfer recommend" \
+bash shell/module1.sh
+
+# User interests
+
+DATASET=Movies_and_TV USER_TOP_PCT=0.01 \
+bash shell/module2.sh
+
+# Item features
+
+DATASET=Movies_and_TV USER_TOP_PCT=0.01 RECOMMENDED_ITEM_TOPK=100 \
+bash shell/module3.sh
+
+# Evidence-aware reranking
+
+DATASET=Movies_and_TV USER_TOP_PCT=0.01 RECOMMENDED_ITEM_TOPK=10 \
+bash shell/module1-rerank.sh
+
+DATASET=Movies_and_TV USER_TOP_PCT=0.01 RECOMMENDED_ITEM_TOPK=50 \
+bash shell/module1-rerank.sh
+
+DATASET=Movies_and_TV USER_TOP_PCT=0.01 RECOMMENDED_ITEM_TOPK=100 \
+bash shell/module1-rerank.sh
+
+DATASET=Movies_and_TV USER_TOP_PCT=0.01 RECOMMENDED_ITEM_TOPK=10 STAGES="publish" \
+bash shell/module1-rerank.sh
+
+DATASET=Movies_and_TV USER_TOP_PCT=0.01 RECOMMENDED_ITEM_TOPK=50 STAGES="publish" \
+bash shell/module1-rerank.sh
+
+DATASET=Movies_and_TV USER_TOP_PCT=0.01 RECOMMENDED_ITEM_TOPK=100 STAGES="publish" \
+bash shell/module1-rerank.sh
+
+# Generate pseudo-gold references
+
+DATASET=Movies_and_TV USER_TOP_PCT=0.01 STAGES="pseudo-gold" \
+bash shell/module6-finetune.sh
+
+# Explanation generation
+
+## Finetuned vs non-finetuned
+
+### Use Llama-8B as the non-finetuned model
+
+DATASET=Movies_and_TV USER_TOP_PCT=0.01 \
+BASE_MODEL_PATH=meta-llama/Meta-Llama-3.1-8B-Instruct \
+EXPLAIN_OUTPUT_NAME=w-o-finetune/no-finetune \
+NUM_GENERATIONS=2 \
+bash shell/module6-explain.sh
+
+### Use Qwen-14B to simulate the finetuned model
+
+DATASET=Movies_and_TV USER_TOP_PCT=0.01 \
+HISTORY_ONLY_MODEL_PATH=Qwen/Qwen2.5-14B-Instruct-AWQ \
+USER_INTEREST_MODEL_PATH=Qwen/Qwen2.5-14B-Instruct-AWQ \
+ITEM_FEATURE_MODEL_PATH=Qwen/Qwen2.5-14B-Instruct-AWQ \
+JOINT_MODEL_PATH=Qwen/Qwen2.5-14B-Instruct-AWQ \
+EXPLAIN_OUTPUT_NAME=w-o-finetune/pseudo-finetune \
+NUM_GENERATIONS=2 \
+bash shell/module6-explain.sh
+
+## history-only vs user-interest vs item-feature vs joint (pseudo-finetuned)
+
+### history-only
+
+DATASET=Movies_and_TV USER_TOP_PCT=0.01 \
+TARGET_KINDS=history_only \
+HISTORY_ONLY_MODEL_PATH=Qwen/Qwen2.5-14B-Instruct-AWQ \
+EXPLAIN_OUTPUT_NAME=w-o-context/history-only \
+NUM_GENERATIONS=2 \
+USE_ROUTING=0 \
+bash shell/module6-explain.sh
+
+### user-interest
+
+DATASET=Movies_and_TV USER_TOP_PCT=0.01 \
+TARGET_KINDS=user_interest \
+USER_INTEREST_MODEL_PATH=Qwen/Qwen2.5-14B-Instruct-AWQ \
+EXPLAIN_OUTPUT_NAME=w-o-context/user-interest \
+NUM_GENERATIONS=2 \
+USE_ROUTING=0 \
+bash shell/module6-explain.sh
+
+### item-feature
+
+DATASET=Movies_and_TV USER_TOP_PCT=0.01 \
+TARGET_KINDS=item_feature \
+ITEM_FEATURE_MODEL_PATH=Qwen/Qwen2.5-14B-Instruct-AWQ \
+EXPLAIN_OUTPUT_NAME=w-o-context/item-feature \
+NUM_GENERATIONS=2 \
+USE_ROUTING=0 \
+bash shell/module6-explain.sh
+
+### joint
+
+DATASET=Movies_and_TV USER_TOP_PCT=0.01 \
+TARGET_KINDS=joint \
+JOINT_MODEL_PATH=Qwen/Qwen2.5-14B-Instruct-AWQ \
+EXPLAIN_OUTPUT_NAME=w-o-context/joint \
+NUM_GENERATIONS=2 \
+USE_ROUTING=0 \
+bash shell/module6-explain.sh
+
+## Without interest selection vs with interest selection
+
+### Without interest selection
+
+DATASET=Movies_and_TV USER_TOP_PCT=0.01 \
+HISTORY_ONLY_MODEL_PATH=Qwen/Qwen2.5-14B-Instruct-AWQ \
+USER_INTEREST_MODEL_PATH=Qwen/Qwen2.5-14B-Instruct-AWQ \
+ITEM_FEATURE_MODEL_PATH=Qwen/Qwen2.5-14B-Instruct-AWQ \
+JOINT_MODEL_PATH=Qwen/Qwen2.5-14B-Instruct-AWQ \
+INTEREST_SELECTOR=none \
+EXPLAIN_OUTPUT_NAME=w-o-selector/no-selector \
+NUM_GENERATIONS=2 \
+bash shell/module6-explain.sh
+
+### With interest selection
+
+DATASET=Movies_and_TV USER_TOP_PCT=0.01 \
+HISTORY_ONLY_MODEL_PATH=Qwen/Qwen2.5-14B-Instruct-AWQ \
+USER_INTEREST_MODEL_PATH=Qwen/Qwen2.5-14B-Instruct-AWQ \
+ITEM_FEATURE_MODEL_PATH=Qwen/Qwen2.5-14B-Instruct-AWQ \
+JOINT_MODEL_PATH=Qwen/Qwen2.5-14B-Instruct-AWQ \
+INTEREST_SELECTOR=embedding_llm \
+EXPLAIN_OUTPUT_NAME=w-o-selector/embedding_llm_selector \
+NUM_GENERATIONS=2 \
+bash shell/module6-explain.sh
+
+## Without routing vs with routing
+
+### Without routing
+
+DATASET=Movies_and_TV USER_TOP_PCT=0.01 \
+JOINT_MODEL_PATH=Qwen/Qwen2.5-14B-Instruct-AWQ \
+USE_ROUTING=0 \
+TARGET_KINDS=joint \
+EXPLAIN_OUTPUT_NAME=w-o-routing/no-routing \
+NUM_GENERATIONS=2 \
+bash shell/module6-explain.sh
+
+### With routing
+
+DATASET=Movies_and_TV USER_TOP_PCT=0.01 \
+HISTORY_ONLY_MODEL_PATH=Qwen/Qwen2.5-14B-Instruct-AWQ \
+USER_INTEREST_MODEL_PATH=Qwen/Qwen2.5-14B-Instruct-AWQ \
+ITEM_FEATURE_MODEL_PATH=Qwen/Qwen2.5-14B-Instruct-AWQ \
+JOINT_MODEL_PATH=Qwen/Qwen2.5-14B-Instruct-AWQ \
+USE_ROUTING=1 \
+EXPLAIN_OUTPUT_NAME=w-o-routing/with-routing \
+NUM_GENERATIONS=2 \
+bash shell/module6-explain.sh
+
+## Without reranking vs with reranking
+
+### Without reranking
+
+DATASET=Movies_and_TV USER_TOP_PCT=0.01 \
+HISTORY_ONLY_MODEL_PATH=Qwen/Qwen2.5-14B-Instruct-AWQ \
+USER_INTEREST_MODEL_PATH=Qwen/Qwen2.5-14B-Instruct-AWQ \
+ITEM_FEATURE_MODEL_PATH=Qwen/Qwen2.5-14B-Instruct-AWQ \
+JOINT_MODEL_PATH=Qwen/Qwen2.5-14B-Instruct-AWQ \
+RECOMMENDATION_FILE=/home/jingxin-wang/paper/explain_agent/code/module6/explain/data/Movies_and_TV/top5_base.txt \
+EXPLAIN_OUTPUT_NAME=w-o-rerank/no-rerank \
+NUM_GENERATIONS=2 \
+bash shell/module6-explain.sh
+
+### With reranking
+
+DATASET=Movies_and_TV USER_TOP_PCT=0.01 \
+HISTORY_ONLY_MODEL_PATH=Qwen/Qwen2.5-14B-Instruct-AWQ \
+USER_INTEREST_MODEL_PATH=Qwen/Qwen2.5-14B-Instruct-AWQ \
+ITEM_FEATURE_MODEL_PATH=Qwen/Qwen2.5-14B-Instruct-AWQ \
+JOINT_MODEL_PATH=Qwen/Qwen2.5-14B-Instruct-AWQ \
+RECOMMENDATION_FILE=/home/jingxin-wang/paper/explain_agent/code/module6/explain/data/Movies_and_TV/top5.txt \
+EXPLAIN_OUTPUT_NAME=w-o-rerank/with-rerank \
+NUM_GENERATIONS=2 \
+bash shell/module6-explain.sh
+
+# Evaluation
+
+## Finetuned vs non-finetuned
+
+DATASET=Movies_and_TV USER_TOP_PCT=0.01 STAGES="compare" \
+MODELS_CSV="w-o-finetune/no-finetune,w-o-finetune/pseudo-finetune" \
+bash shell/module6-evaluate.sh
+
+## Different context settings
+
+DATASET=Movies_and_TV USER_TOP_PCT=0.01 \
+MODELS_CSV="w-o-context/history-only,w-o-context/user-interest,w-o-context/item-feature,w-o-context/joint" \
+bash shell/module6-evaluate.sh
+
+## Interest selection ablation
+
+DATASET=Movies_and_TV USER_TOP_PCT=0.01 \
+MODELS_CSV="w-o-selector/no-selector,w-o-selector/embedding_llm_selector" \
+bash shell/module6-evaluate.sh
+
+## Routing ablation
+
+DATASET=Movies_and_TV USER_TOP_PCT=0.01 \
+MODELS_CSV="w-o-routing/no-routing,w-o-routing/with-routing" \
+bash shell/module6-evaluate.sh
+
+## Reranking ablation
+
+DATASET=Movies_and_TV USER_TOP_PCT=0.01 \
+MODELS_CSV="w-o-rerank/no-rerank,w-o-rerank/with-rerank" \
 bash shell/module6-evaluate.sh
 ```
 
@@ -387,7 +562,7 @@ DATASET=Video_Games bash shell/module6-evaluate.sh
 | Stage | Key Output Location |
 | --- | --- |
 | Preprocess | `code/preprocess/outputs/<DATASET>/` |
-| Recommendation | `code/module1/SASRec/SASRec.pytorch/python/` and published files under `code/module3/data/<DATASET>/` and `code/module6/explain/data/<DATASET>/` |
+| Recommendation | `code/module1/SASRec/SASRec.pytorch/python/recommend/<DATASET>/` and published files under `code/module3/data/<DATASET>/` |
 | User Interest | `code/module2/output/<DATASET>/` |
 | Item Feature | `code/module3/output/<DATASET>/` |
 | Finetuning Data / Models | `code/module6/LLaMA-Factory/data/<DATASET>/` and `code/module6/LLaMA-Factory/models/explain_agent/` |
@@ -447,7 +622,7 @@ VAR1=value VAR2=value bash shell/module6-explain.sh
 | --- | --- | --- |
 | `PUBLISH_TO_MODULE2` | `1` | Copy outputs to module2 data directory |
 | `PUBLISH_TO_MODULE3` | `0` | Copy outputs to module3 data directory |
-| `PUBLISH_TO_MODULE6` | `1` | Copy outputs to module6 data directory |
+| `PUBLISH_TO_MODULE6` | `0` | Copy outputs to module6 data directory |
 | `MODULE2_DATA_DIR` | `code/module2/data/$DATASET` | Publish destination for module2 |
 | `MODULE3_DATA_DIR` | `code/module3/data/$DATASET` | Publish destination for module3 |
 | `MODULE6_DATA_DIR` | `code/module6/explain/data/$DATASET` | Publish destination for module6 |
@@ -487,16 +662,14 @@ VAR1=value VAR2=value bash shell/module6-explain.sh
 | --- | --- | --- |
 | `TOPK` | `10` | Number of recommended items per user |
 | `STATE_DICT_PATH` | derived from training params | Trained SASRec checkpoint path |
-| `RECOMMEND_OUTPUT_FILE` | `code/module1/SASRec/SASRec.pytorch/python/${DATASET}_top${TOPK}.txt` | Recommendation output file |
+| `RECOMMEND_OUTPUT_FILE` | `code/module1/SASRec/SASRec.pytorch/python/recommend/${DATASET}/${DATASET}_${REC_MODEL}_top${TOPK}.txt` | Recommendation output file |
 
 #### Publish Parameters
 
 | Variable | Default | Description |
 | --- | --- | --- |
 | `PUBLISH_TO_MODULE3` | `0` | Copy recommendation file to module3 data directory |
-| `PUBLISH_TO_MODULE6` | `1` | Copy recommendation file to module6 explain data directory |
 | `MODULE3_DATA_DIR` | `code/module3/data/$DATASET` | Publish destination for module3 |
-| `MODULE6_DATA_DIR` | `code/module6/explain/data/$DATASET` | Publish destination for module6 |
 
 ### `shell/module2.sh`
 

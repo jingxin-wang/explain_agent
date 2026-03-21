@@ -85,10 +85,11 @@ def _merge_one_filename(tmp_root: str, output_dir: str, filename: str) -> int:
 def main() -> None:
     script_dir = os.path.dirname(os.path.abspath(__file__))
     dataset = os.environ.get("DATASET", "Video_Games")
-    tag = os.environ.get("TAG", "1.0+top2")
+    user_top_pct = os.environ.get("USER_TOP_PCT", "1")
+    tag = os.environ.get("TAG", "top2")
     output_dir = os.environ.get(
         "EXPLAIN_OUTPUT_DIR",
-        os.path.join(script_dir, "outputs", dataset, tag, "ours"),
+        os.path.join(script_dir, "outputs", dataset, user_top_pct, tag, "ours"),
     )
     tmp_root = os.environ.get("EXPLAIN_TMP_ROOT", os.path.join(output_dir, "tmp"))
 

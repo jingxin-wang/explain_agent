@@ -14,9 +14,9 @@
 
 这个仓库的设计可以概括为三个核心点：
 
-- 创新点 1：同时利用用户侧证据和物品侧证据来生成解释，而不是只依赖单侧信息
-- 创新点 2：为了解决用户兴趣 prompt 过长、推理速度偏慢，以及容易出现“强行解释”的问题，引入基于 LLM 的兴趣选择机制
-- 创新点 3：使用路由机制，根据样本实际可用的证据走不同的微调模型，包括用户兴趣模型、物品特征模型，以及用户兴趣加物品特征的联合模型
+- 创新点 1：在证据构造层面，同时建模用户侧兴趣点和物品侧特征，并将用户评论文本、用户评论图片、物品特征图片以及物品评论图片中提取的文本内容统一纳入证据空间；进一步引入基于 LLM 的兴趣选择机制，压缩冗长兴趣提示、减少噪声证据、提升证据匹配质量
+- 创新点 2：不把解释看作推荐完成后的附属文本，而是把用户兴趣与物品特征作为可计算证据回流到重排阶段，使解释能够反作用于推荐结果本身
+- 创新点 3：在生成层面使用证据驱动的路由机制，根据样本实际可用的用户兴趣、物品特征及其组合情况，选择不同的微调模型，包括用户兴趣模型、物品特征模型和联合模型，实现推荐、证据与解释的有机融合
 
 ## 脚本入口
 
@@ -91,6 +91,46 @@ bash shell/module6-explain.sh
 - `module1` 现在会额外生成 `*_scores.csv`，保存每个候选 item 的原始推荐分；`module1-rerank` 会优先读取这个文件融合真实推荐分，如果找不到才回退到基于原始名次的近似分数。
 - 当前重排分采用 `lambda_base * 原始排序分 + (1 - lambda_base) * 解释证据匹配分` 的形式，其中 `lambda_base` 默认是 `0.65`。
 
+### 生成推荐精度对比图
+
+仓库提供了一个简单脚本，用于把三组主结果画成同一张图：
+
+- `Direct-5`：推荐模型直接生成 `top5`
+- `Recall50-Base5`：推荐模型先生成 `top50`，再直接截前 `5`
+- `Recall50-Rerank5`：在 `top50` 候选上做解释感知重排后得到最终 `top5`
+
+脚本路径：
+
+- `code/module1/plot_rerank_metric_compare.py`
+
+这个脚本会自动：
+
+- 从 `top5.txt` 计算 `Direct-5`
+- 从 `top50.txt` 计算 `Recall50-Base5`
+- 从你指定的 rerank `metrics.json` 读取 `Recall50-Rerank5`
+- 默认把前两组过滤到与 rerank 结果完全相同的用户集合，保证三组严格可比
+
+一个典型命令如下：
+
+```bash
+MPLCONFIGDIR=/tmp/mpl_plot conda run -n explain_agent_llama_factory python \
+code/module1/plot_rerank_metric_compare.py \
+--dataset Office_Products \
+--user_top_pct 0.1 \
+--rerank_metrics_file code/module1/output/Office_Products/rerank/Office_Products_evidence_top50_to_5_llm_top5_metrics.json
+```
+
+默认输出：
+
+- 图像：`code/module1/output/Office_Products/rerank/analysis/main_compare_direct_base_rerank.png`
+- `Direct-5` 指标缓存：`code/module1/output/Office_Products/rerank/analysis/direct_top5_metrics.json`
+
+图中会同时展示三项推荐指标：
+
+- `HR`
+- `NDCG`
+- `MRR`
+
 ## 数据集规模
 
 下表汇总了当前仓库 `code/preprocess/outputs` 中已经预处理好的数据集规模，表格按照“用户数从小到大”排序。这些数字来自工作区现有产物，所以如果你重新跑了预处理，统计结果也会随之变化。
@@ -141,9 +181,6 @@ bash shell/module6-explain.sh
 由于部分数据集规模较大，仓库默认支持抽样式实验，而不是所有阶段都直接跑全量。这里最关键的四个控制参数是：
 
 - `USER_TOP_PCT`：下游阶段保留多少用户
-- `USER_REVIEW_MAX_SAMPLES`：每个用户最多采样多少条评论用于用户兴趣提取
-- `RECOMMENDED_ITEM_TOPK`：每个用户保留多少个推荐物品进入物品特征提取与解释阶段
-- `ITEM_REVIEW_MAX_SAMPLES`：每个 item 最多采样多少条评论用于物品特征提取
 
 在下游标签命名里，整数形式的 `USER_TOP_PCT` 通常会被格式化成小数形式，例如 `1 -> 1.0`。
 
@@ -152,11 +189,6 @@ bash shell/module6-explain.sh
 `Office_Products` 作为主要参考配置：
 
 - `USER_TOP_PCT`：`1 2 5 10`
-- `USER_REVIEW_MAX_SAMPLES`：`8 16 32 64`
-- `RECOMMENDED_ITEM_TOPK`：`2 4 8 10`
-- `ITEM_REVIEW_MAX_SAMPLES`：`16 32 48 64`
-
-这里按照“逐行一一对应”的方式理解即可，也就是每一行 `USER_TOP_PCT` 都对应同一行的 `USER_REVIEW_MAX_SAMPLES`、`RECOMMENDED_ITEM_TOPK` 和 `ITEM_REVIEW_MAX_SAMPLES`。
 
 `shell/module2.sh`、`shell/module3.sh`、`shell/module6-finetune.sh`、`shell/module6-explain.sh` 和 `shell/module6-evaluate.sh` 也直接支持这种写法。用斜杠 `/` 连接的值会按位置展开成多次顺序执行；单值会自动广播到所有运行；多个列表参数的长度必须一致。
 
@@ -164,7 +196,6 @@ bash shell/module6-explain.sh
 
 ```bash
 DATASET=Industrial_and_Scientific USER_TOP_PCT=10/20/50/100 \
-USER_REVIEW_MAX_SAMPLES=16/32/48/64 \
 BASE_SAVE_STEP=200/400/1000/2000 FINALIZE_SAVE_STEP=200/400/1000/2000 \
 bash shell/module2.sh
 ```
@@ -176,9 +207,6 @@ bash shell/module2.sh
     <tr>
       <th align="center">数据集</th>
       <th align="center">建议的 <code>USER_TOP_PCT</code></th>
-      <th align="center">建议的 <code>USER_REVIEW_MAX_SAMPLES</code></th>
-      <th align="center">建议的 <code>RECOMMENDED_ITEM_TOPK</code></th>
-      <th align="center">建议的 <code>ITEM_REVIEW_MAX_SAMPLES</code></th>
       <th align="center">原因</th>
     </tr>
   </thead>
@@ -186,158 +214,86 @@ bash shell/module2.sh
     <tr>
       <td rowspan="4" align="center"><code>Industrial_and_Scientific</code></td>
       <td align="center"><code>10</code></td>
-      <td align="center"><code>16</code></td>
-      <td align="center"><code>2</code></td>
-      <td align="center"><code>32</code></td>
       <td rowspan="4" align="center">数据集较小，可以使用更高的用户覆盖率</td>
     </tr>
     <tr>
       <td align="center"><code>20</code></td>
-      <td align="center"><code>32</code></td>
-      <td align="center"><code>4</code></td>
-      <td align="center"><code>48</code></td>
     </tr>
     <tr>
       <td align="center"><code>50</code></td>
-      <td align="center"><code>48</code></td>
-      <td align="center"><code>8</code></td>
-      <td align="center"><code>64</code></td>
     </tr>
     <tr>
       <td align="center"><code>100</code></td>
-      <td align="center"><code>64</code></td>
-      <td align="center"><code>10</code></td>
-      <td align="center"><code>64</code></td>
     </tr>
     <tr>
       <td rowspan="4" align="center"><code>Video_Games</code></td>
       <td align="center"><code>2</code></td>
-      <td align="center"><code>8</code></td>
-      <td align="center"><code>2</code></td>
-      <td align="center"><code>16</code></td>
       <td rowspan="4" align="center">中等规模 Amazon 子集，用户抽样可以比 Office 更宽</td>
     </tr>
     <tr>
       <td align="center"><code>5</code></td>
-      <td align="center"><code>16</code></td>
-      <td align="center"><code>4</code></td>
-      <td align="center"><code>32</code></td>
     </tr>
     <tr>
       <td align="center"><code>10</code></td>
-      <td align="center"><code>32</code></td>
-      <td align="center"><code>8</code></td>
-      <td align="center"><code>48</code></td>
     </tr>
     <tr>
       <td align="center"><code>20</code></td>
-      <td align="center"><code>48</code></td>
-      <td align="center"><code>10</code></td>
-      <td align="center"><code>64</code></td>
     </tr>
     <tr>
       <td rowspan="4" align="center"><code>Office_Products</code></td>
       <td align="center"><code>1</code></td>
-      <td align="center"><code>8</code></td>
-      <td align="center"><code>2</code></td>
-      <td align="center"><code>16</code></td>
       <td rowspan="4" align="center">基准参考配置</td>
     </tr>
     <tr>
       <td align="center"><code>2</code></td>
-      <td align="center"><code>16</code></td>
-      <td align="center"><code>4</code></td>
-      <td align="center"><code>32</code></td>
     </tr>
     <tr>
       <td align="center"><code>5</code></td>
-      <td align="center"><code>32</code></td>
-      <td align="center"><code>8</code></td>
-      <td align="center"><code>48</code></td>
     </tr>
     <tr>
       <td align="center"><code>10</code></td>
-      <td align="center"><code>64</code></td>
-      <td align="center"><code>10</code></td>
-      <td align="center"><code>64</code></td>
     </tr>
     <tr>
       <td rowspan="4" align="center"><code>Movies_and_TV</code></td>
       <td align="center"><code>0.5</code></td>
-      <td align="center"><code>8</code></td>
-      <td align="center"><code>2</code></td>
-      <td align="center"><code>16</code></td>
       <td rowspan="4" align="center">用户和物品规模更大，需要更保守的用户抽样</td>
     </tr>
     <tr>
       <td align="center"><code>1</code></td>
-      <td align="center"><code>16</code></td>
-      <td align="center"><code>4</code></td>
-      <td align="center"><code>32</code></td>
     </tr>
     <tr>
       <td align="center"><code>2</code></td>
-      <td align="center"><code>24</code></td>
-      <td align="center"><code>6</code></td>
-      <td align="center"><code>48</code></td>
     </tr>
     <tr>
       <td align="center"><code>5</code></td>
-      <td align="center"><code>32</code></td>
-      <td align="center"><code>8</code></td>
-      <td align="center"><code>64</code></td>
     </tr>
     <tr>
       <td rowspan="4" align="center"><code>TripAdvisor</code></td>
       <td align="center"><code>0.5</code></td>
-      <td align="center"><code>8</code></td>
-      <td align="center"><code>2</code></td>
-      <td align="center"><code>16</code></td>
       <td rowspan="4" align="center">用户规模大，但物品池相对较小</td>
     </tr>
     <tr>
       <td align="center"><code>1</code></td>
-      <td align="center"><code>16</code></td>
-      <td align="center"><code>4</code></td>
-      <td align="center"><code>32</code></td>
     </tr>
     <tr>
       <td align="center"><code>2</code></td>
-      <td align="center"><code>24</code></td>
-      <td align="center"><code>6</code></td>
-      <td align="center"><code>48</code></td>
     </tr>
     <tr>
       <td align="center"><code>5</code></td>
-      <td align="center"><code>32</code></td>
-      <td align="center"><code>8</code></td>
-      <td align="center"><code>64</code></td>
     </tr>
     <tr>
       <td rowspan="4" align="center"><code>Yelp</code></td>
       <td align="center"><code>0.1</code></td>
-      <td align="center"><code>4</code></td>
-      <td align="center"><code>2</code></td>
-      <td align="center"><code>8</code></td>
       <td rowspan="4" align="center">全仓库最大的数据集，建议采用更保守的用户抽样</td>
     </tr>
     <tr>
       <td align="center"><code>0.2</code></td>
-      <td align="center"><code>8</code></td>
-      <td align="center"><code>4</code></td>
-      <td align="center"><code>16</code></td>
     </tr>
     <tr>
       <td align="center"><code>0.5</code></td>
-      <td align="center"><code>16</code></td>
-      <td align="center"><code>6</code></td>
-      <td align="center"><code>24</code></td>
     </tr>
     <tr>
       <td align="center"><code>1</code></td>
-      <td align="center"><code>24</code></td>
-      <td align="center"><code>8</code></td>
-      <td align="center"><code>32</code></td>
     </tr>
   </tbody>
 </table>
@@ -345,9 +301,6 @@ bash shell/module2.sh
 实践建议：
 
 - 先从最小的一组开始跑，再根据时间预算和显存预算逐步放大。
-- `ITEM_REVIEW_MAX_SAMPLES` 通常可以比 `USER_REVIEW_MAX_SAMPLES` 略高一档，用来提高 item 侧总结的稳定性；为了控制 module3 的耗时，通常建议不超过 `64`。
-- 在超大数据集上尽量控制 `RECOMMENDED_ITEM_TOPK`，因为后续模块基本都会按 user-item 对展开处理。
-- 做实验汇报时，通常更建议先固定一个维度，例如固定 `USER_TOP_PCT`，再比较不同 `RECOMMENDED_ITEM_TOPK`。
 - 如果你想严格对齐当前 `Office_Products` 基线，直接复用表格中 `Office_Products` 下面的四行配置即可。
 
 补充说明：`module6-finetune.sh` 里的兴趣选择参数 `SELECTED_INTEREST_TOPK` 和 `EMBEDDING_CANDIDATE_POOL` 也建议和上面的数据集搭配策略一起维护。这两个值通常要在跑完 `module2` 和 `module3` 之后，结合生成出来的用户兴趣点和物品特征结果来校准，不同数据集往往不同。
@@ -385,6 +338,228 @@ bash shell/module2.sh
 bash shell/module3.sh
 bash shell/module6-finetune.sh
 bash shell/module6-explain.sh
+bash shell/module6-evaluate.sh
+```
+
+如果你想直接复现一组 `Movies_and_TV` 的完整实验，可以按下面的顺序运行。
+
+```bash
+# 预处理
+
+DATASET=Movies_and_TV \
+bash shell/preprocess.sh
+
+# 推荐
+
+DATASET=Movies_and_TV TOPK=1/5/10/50/100 STAGES="transfer recommend" \
+bash shell/module1.sh
+
+# 用户兴趣
+
+DATASET=Movies_and_TV USER_TOP_PCT=0.01 \
+bash shell/module2.sh
+
+# 物品特征
+
+DATASET=Movies_and_TV USER_TOP_PCT=0.01 RECOMMENDED_ITEM_TOPK=100 \
+bash shell/module3.sh
+
+# 感知重排
+
+DATASET=Movies_and_TV USER_TOP_PCT=0.01 RECOMMENDED_ITEM_TOPK=10 \
+bash shell/module1-rerank.sh
+
+DATASET=Movies_and_TV USER_TOP_PCT=0.01 RECOMMENDED_ITEM_TOPK=50 \
+bash shell/module1-rerank.sh
+
+DATASET=Movies_and_TV USER_TOP_PCT=0.01 RECOMMENDED_ITEM_TOPK=100 \
+bash shell/module1-rerank.sh
+
+DATASET=Movies_and_TV USER_TOP_PCT=0.01 RECOMMENDED_ITEM_TOPK=10 STAGES="publish" \
+bash shell/module1-rerank.sh
+
+DATASET=Movies_and_TV USER_TOP_PCT=0.01 RECOMMENDED_ITEM_TOPK=50 STAGES="publish" \
+bash shell/module1-rerank.sh
+
+DATASET=Movies_and_TV USER_TOP_PCT=0.01 RECOMMENDED_ITEM_TOPK=100 STAGES="publish" \
+bash shell/module1-rerank.sh
+
+# 生成参考文本
+
+DATASET=Movies_and_TV USER_TOP_PCT=0.01 STAGES="pseudo-gold" \
+bash shell/module6-finetune.sh
+
+# 解释
+
+## 微调 vs 不微调
+
+### 用 Llama-8B 表示未微调的模型
+
+DATASET=Movies_and_TV USER_TOP_PCT=0.01 \
+BASE_MODEL_PATH=meta-llama/Meta-Llama-3.1-8B-Instruct \
+EXPLAIN_OUTPUT_NAME=w-o-finetune/no-finetune \
+NUM_GENERATIONS=2 \
+bash shell/module6-explain.sh
+
+### 用 Qwen-14B 模拟微调后的模型
+
+DATASET=Movies_and_TV USER_TOP_PCT=0.01 \
+HISTORY_ONLY_MODEL_PATH=Qwen/Qwen2.5-14B-Instruct-AWQ \
+USER_INTEREST_MODEL_PATH=Qwen/Qwen2.5-14B-Instruct-AWQ \
+ITEM_FEATURE_MODEL_PATH=Qwen/Qwen2.5-14B-Instruct-AWQ \
+JOINT_MODEL_PATH=Qwen/Qwen2.5-14B-Instruct-AWQ \
+EXPLAIN_OUTPUT_NAME=w-o-finetune/pseudo-finetune \
+NUM_GENERATIONS=2 \
+bash shell/module6-explain.sh
+
+## history-only vs user-interest vs item-feature vs joint（伪微调）
+
+### history-only
+
+DATASET=Movies_and_TV USER_TOP_PCT=0.01 \
+TARGET_KINDS=history_only \
+HISTORY_ONLY_MODEL_PATH=Qwen/Qwen2.5-14B-Instruct-AWQ \
+EXPLAIN_OUTPUT_NAME=w-o-context/history-only \
+NUM_GENERATIONS=2 \
+USE_ROUTING=0 \
+bash shell/module6-explain.sh
+
+### user-interest
+
+DATASET=Movies_and_TV USER_TOP_PCT=0.01 \
+TARGET_KINDS=user_interest \
+USER_INTEREST_MODEL_PATH=Qwen/Qwen2.5-14B-Instruct-AWQ \
+EXPLAIN_OUTPUT_NAME=w-o-context/user-interest \
+NUM_GENERATIONS=2 \
+USE_ROUTING=0 \
+bash shell/module6-explain.sh
+
+### item-feature
+
+DATASET=Movies_and_TV USER_TOP_PCT=0.01 \
+TARGET_KINDS=item_feature \
+ITEM_FEATURE_MODEL_PATH=Qwen/Qwen2.5-14B-Instruct-AWQ \
+EXPLAIN_OUTPUT_NAME=w-o-context/item-feature \
+NUM_GENERATIONS=2 \
+USE_ROUTING=0 \
+bash shell/module6-explain.sh
+
+### joint
+
+DATASET=Movies_and_TV USER_TOP_PCT=0.01 \
+TARGET_KINDS=joint \
+JOINT_MODEL_PATH=Qwen/Qwen2.5-14B-Instruct-AWQ \
+EXPLAIN_OUTPUT_NAME=w-o-context/joint \
+NUM_GENERATIONS=2 \
+USE_ROUTING=0 \
+bash shell/module6-explain.sh
+
+## 无兴趣选择 vs 有兴趣选择
+
+### 无兴趣选择
+
+DATASET=Movies_and_TV USER_TOP_PCT=0.01 \
+HISTORY_ONLY_MODEL_PATH=Qwen/Qwen2.5-14B-Instruct-AWQ \
+USER_INTEREST_MODEL_PATH=Qwen/Qwen2.5-14B-Instruct-AWQ \
+ITEM_FEATURE_MODEL_PATH=Qwen/Qwen2.5-14B-Instruct-AWQ \
+JOINT_MODEL_PATH=Qwen/Qwen2.5-14B-Instruct-AWQ \
+INTEREST_SELECTOR=none \
+EXPLAIN_OUTPUT_NAME=w-o-selector/no-selector \
+NUM_GENERATIONS=2 \
+bash shell/module6-explain.sh
+
+### 有兴趣选择
+
+DATASET=Movies_and_TV USER_TOP_PCT=0.01 \
+HISTORY_ONLY_MODEL_PATH=Qwen/Qwen2.5-14B-Instruct-AWQ \
+USER_INTEREST_MODEL_PATH=Qwen/Qwen2.5-14B-Instruct-AWQ \
+ITEM_FEATURE_MODEL_PATH=Qwen/Qwen2.5-14B-Instruct-AWQ \
+JOINT_MODEL_PATH=Qwen/Qwen2.5-14B-Instruct-AWQ \
+INTEREST_SELECTOR=embedding_llm \
+EXPLAIN_OUTPUT_NAME=w-o-selector/embedding_llm_selector \
+NUM_GENERATIONS=2 \
+bash shell/module6-explain.sh
+
+## 不使用路由 vs 使用路由
+
+### 不使用路由
+
+DATASET=Movies_and_TV USER_TOP_PCT=0.01 \
+JOINT_MODEL_PATH=Qwen/Qwen2.5-14B-Instruct-AWQ \
+USE_ROUTING=0 \
+TARGET_KINDS=joint \
+EXPLAIN_OUTPUT_NAME=w-o-routing/no-routing \
+NUM_GENERATIONS=2 \
+bash shell/module6-explain.sh
+
+### 使用路由
+
+DATASET=Movies_and_TV USER_TOP_PCT=0.01 \
+HISTORY_ONLY_MODEL_PATH=Qwen/Qwen2.5-14B-Instruct-AWQ \
+USER_INTEREST_MODEL_PATH=Qwen/Qwen2.5-14B-Instruct-AWQ \
+ITEM_FEATURE_MODEL_PATH=Qwen/Qwen2.5-14B-Instruct-AWQ \
+JOINT_MODEL_PATH=Qwen/Qwen2.5-14B-Instruct-AWQ \
+USE_ROUTING=1 \
+EXPLAIN_OUTPUT_NAME=w-o-routing/with-routing \
+NUM_GENERATIONS=2 \
+bash shell/module6-explain.sh
+
+## 是否重排
+
+### 未重新排序
+
+DATASET=Movies_and_TV USER_TOP_PCT=0.01 \
+HISTORY_ONLY_MODEL_PATH=Qwen/Qwen2.5-14B-Instruct-AWQ \
+USER_INTEREST_MODEL_PATH=Qwen/Qwen2.5-14B-Instruct-AWQ \
+ITEM_FEATURE_MODEL_PATH=Qwen/Qwen2.5-14B-Instruct-AWQ \
+JOINT_MODEL_PATH=Qwen/Qwen2.5-14B-Instruct-AWQ \
+RECOMMENDATION_FILE=/home/jingxin-wang/paper/explain_agent/code/module6/explain/data/Movies_and_TV/top5_base.txt \
+EXPLAIN_OUTPUT_NAME=w-o-rerank/no-rerank \
+NUM_GENERATIONS=2 \
+bash shell/module6-explain.sh
+
+### 重新排序
+
+DATASET=Movies_and_TV USER_TOP_PCT=0.01 \
+HISTORY_ONLY_MODEL_PATH=Qwen/Qwen2.5-14B-Instruct-AWQ \
+USER_INTEREST_MODEL_PATH=Qwen/Qwen2.5-14B-Instruct-AWQ \
+ITEM_FEATURE_MODEL_PATH=Qwen/Qwen2.5-14B-Instruct-AWQ \
+JOINT_MODEL_PATH=Qwen/Qwen2.5-14B-Instruct-AWQ \
+RECOMMENDATION_FILE=/home/jingxin-wang/paper/explain_agent/code/module6/explain/data/Movies_and_TV/top5.txt \
+EXPLAIN_OUTPUT_NAME=w-o-rerank/with-rerank \
+NUM_GENERATIONS=2 \
+bash shell/module6-explain.sh
+
+# 评估
+
+## 是否微调
+
+DATASET=Movies_and_TV USER_TOP_PCT=0.01 STAGES="compare" \
+MODELS_CSV="w-o-finetune/no-finetune,w-o-finetune/pseudo-finetune" \
+bash shell/module6-evaluate.sh
+
+## 不同上下文
+
+DATASET=Movies_and_TV USER_TOP_PCT=0.01 \
+MODELS_CSV="w-o-context/history-only,w-o-context/user-interest,w-o-context/item-feature,w-o-context/joint" \
+bash shell/module6-evaluate.sh
+
+## 是否有兴趣选择
+
+DATASET=Movies_and_TV USER_TOP_PCT=0.01 \
+MODELS_CSV="w-o-selector/no-selector,w-o-selector/embedding_llm_selector" \
+bash shell/module6-evaluate.sh
+
+## 是否使用路由
+
+DATASET=Movies_and_TV USER_TOP_PCT=0.01 \
+MODELS_CSV="w-o-routing/no-routing,w-o-routing/with-routing" \
+bash shell/module6-evaluate.sh
+
+## 是否重排
+
+DATASET=Movies_and_TV USER_TOP_PCT=0.01 \
+MODELS_CSV="w-o-rerank/no-rerank,w-o-rerank/with-rerank" \
 bash shell/module6-evaluate.sh
 ```
 
@@ -447,7 +622,7 @@ DATASET=Video_Games bash shell/module6-evaluate.sh
 | 阶段 | 关键输出位置 |
 | --- | --- |
 | 预处理 | `code/preprocess/outputs/<DATASET>/` |
-| 推荐 | `code/module1/SASRec/SASRec.pytorch/python/`，以及发布到 `code/module3/data/<DATASET>/`、`code/module6/explain/data/<DATASET>/` 的文件 |
+| 推荐 | `code/module1/SASRec/SASRec.pytorch/python/recommend/<DATASET>/`，以及发布到 `code/module3/data/<DATASET>/` 的文件 |
 | 用户兴趣 | `code/module2/output/<DATASET>/` |
 | 物品特征 | `code/module3/output/<DATASET>/` |
 | 微调数据 / 模型 | `code/module6/LLaMA-Factory/data/<DATASET>/` 与 `code/module6/LLaMA-Factory/models/explain_agent/` |
@@ -507,7 +682,7 @@ VAR1=value VAR2=value bash shell/module6-explain.sh
 | --- | --- | --- |
 | `PUBLISH_TO_MODULE2` | `1` | 是否复制到 module2 数据目录 |
 | `PUBLISH_TO_MODULE3` | `0` | 是否复制到 module3 数据目录 |
-| `PUBLISH_TO_MODULE6` | `1` | 是否复制到 module6 数据目录 |
+| `PUBLISH_TO_MODULE6` | `0` | 是否复制到 module6 数据目录 |
 | `MODULE2_DATA_DIR` | `code/module2/data/$DATASET` | module2 目标目录 |
 | `MODULE3_DATA_DIR` | `code/module3/data/$DATASET` | module3 目标目录 |
 | `MODULE6_DATA_DIR` | `code/module6/explain/data/$DATASET` | module6 目标目录 |
@@ -547,16 +722,14 @@ VAR1=value VAR2=value bash shell/module6-explain.sh
 | --- | --- | --- |
 | `TOPK` | `10` | 每个用户输出的推荐数量 |
 | `STATE_DICT_PATH` | 根据训练参数自动生成 | 训练好的 SASRec 权重路径 |
-| `RECOMMEND_OUTPUT_FILE` | `code/module1/SASRec/SASRec.pytorch/python/${DATASET}_top${TOPK}.txt` | 推荐结果文件 |
+| `RECOMMEND_OUTPUT_FILE` | `code/module1/SASRec/SASRec.pytorch/python/recommend/${DATASET}/${DATASET}_${REC_MODEL}_top${TOPK}.txt` | 推荐结果文件 |
 
 #### 分发参数
 
 | 变量 | 默认值 | 作用 |
 | --- | --- | --- |
 | `PUBLISH_TO_MODULE3` | `0` | 是否复制推荐结果到 module3 数据目录 |
-| `PUBLISH_TO_MODULE6` | `1` | 是否复制推荐结果到 module6 explain 数据目录 |
 | `MODULE3_DATA_DIR` | `code/module3/data/$DATASET` | module3 目标目录 |
-| `MODULE6_DATA_DIR` | `code/module6/explain/data/$DATASET` | module6 目标目录 |
 
 ### `shell/module2.sh`
 

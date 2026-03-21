@@ -15,14 +15,14 @@ PYTHON_BIN="${PYTHON_BIN:-python}"
 
 DATASET="${DATASET:-Video_Games}"
 USER_TOP_PCT="${USER_TOP_PCT:-1}"
-RECOMMENDED_ITEM_TOPK="${RECOMMENDED_ITEM_TOPK:-2}"
+RECOMMENDED_ITEM_TOPK="${RECOMMENDED_ITEM_TOPK:-5}"
 TARGET_KINDS="${TARGET_KINDS:-history_only user_interest item_feature joint}"
 EVAL_LAYOUT="${EVAL_LAYOUT:-merged}"
 STAGES="${STAGES:-evaluate compare}"
 
-OUT_ROOT="${OUT_ROOT:-$SCRIPT_DIR/outputs/$DATASET}"
-EVAL_ROOT="${EVAL_ROOT:-$SCRIPT_DIR/evaluate-result/$DATASET}"
-PSEUDO_GOLD_OUTPUT_DIR="${PSEUDO_GOLD_OUTPUT_DIR:-$SCRIPT_DIR/outputs/$DATASET/pseudo-gold}"
+OUT_ROOT="${OUT_ROOT:-}"
+EVAL_ROOT="${EVAL_ROOT:-}"
+PSEUDO_GOLD_OUTPUT_DIR="${PSEUDO_GOLD_OUTPUT_DIR:-}"
 PSEUDO_GOLD_OUTPUT_FILE="${PSEUDO_GOLD_OUTPUT_FILE:-pseudo_gold_joint_gen.csv}"
 REFERENCE_COL="${REFERENCE_COL:-pseudo_gold}"
 
@@ -78,7 +78,10 @@ format_user_top_pct() {
 
 
 USER_TOP_PCT_TAG="$(format_user_top_pct "$USER_TOP_PCT")"
-TAG="${TAG:-${USER_TOP_PCT_TAG}+top${RECOMMENDED_ITEM_TOPK}}"
+TAG="${TAG:-top${RECOMMENDED_ITEM_TOPK}}"
+OUT_ROOT="${OUT_ROOT:-$SCRIPT_DIR/outputs/$DATASET/$USER_TOP_PCT_TAG}"
+EVAL_ROOT="${EVAL_ROOT:-$SCRIPT_DIR/evaluate-result/$DATASET/$USER_TOP_PCT_TAG}"
+PSEUDO_GOLD_OUTPUT_DIR="${PSEUDO_GOLD_OUTPUT_DIR:-$SCRIPT_DIR/outputs/$DATASET/$USER_TOP_PCT_TAG/pseudo-gold}"
 MODULE6_EVALUATE_ANALYSIS_DIR="${MODULE6_EVALUATE_ANALYSIS_DIR:-$EVAL_ROOT/$TAG/analysis}"
 
 stage_efficiency_init "$MODULE6_EVALUATE_ANALYSIS_DIR" "module6-evaluate"
@@ -170,6 +173,55 @@ build_models_csv() {
 }
 
 
+common_model_parent_from_csv() {
+  local models_csv="$1"
+  local IFS=','
+  read -r -a model_items <<< "$models_csv"
+  local common_parent=""
+  local seen_any=0
+  local model_item parent
+
+  for model_item in "${model_items[@]}"; do
+    model_item="${model_item#"${model_item%%[![:space:]]*}"}"
+    model_item="${model_item%"${model_item##*[![:space:]]}"}"
+    [[ -z "$model_item" ]] && continue
+
+    if [[ "$model_item" != */* ]]; then
+      printf '%s' ""
+      return 0
+    fi
+
+    parent="${model_item%/*}"
+    if [[ "$seen_any" -eq 0 ]]; then
+      common_parent="$parent"
+      seen_any=1
+      continue
+    fi
+
+    while [[ -n "$common_parent" ]]; do
+      if [[ "$parent" == "$common_parent" || "$parent" == "$common_parent/"* ]]; then
+        break
+      fi
+      if [[ "$common_parent" != */* ]]; then
+        common_parent=""
+        break
+      fi
+      common_parent="${common_parent%/*}"
+      if [[ "$common_parent" == "$parent" ]]; then
+        break
+      fi
+    done
+
+    if [[ -z "$common_parent" ]]; then
+      printf '%s' ""
+      return 0
+    fi
+  done
+
+  printf '%s' "$common_parent"
+}
+
+
 require_file() {
   local path="$1"
   if [[ ! -f "$path" ]]; then
@@ -208,6 +260,13 @@ if [[ -z "$MODELS_CSV" ]]; then
   MODELS_CSV="$(build_models_csv "$EVAL_LAYOUT" "${target_kinds_args[@]}")"
 fi
 stage_efficiency_add_metadata "models_csv_resolved" "$MODELS_CSV"
+COMPARE_PARENT_DIR="${COMPARE_PARENT_DIR:-$(common_model_parent_from_csv "$MODELS_CSV")}"
+COMPARE_OUTPUT_BASE="${COMPARE_OUTPUT_BASE:-$EVAL_ROOT/$TAG}"
+if [[ -n "$COMPARE_PARENT_DIR" ]]; then
+  COMPARE_OUTPUT_BASE="$COMPARE_OUTPUT_BASE/$COMPARE_PARENT_DIR"
+fi
+stage_efficiency_add_metadata "compare_parent_dir" "$COMPARE_PARENT_DIR"
+stage_efficiency_add_metadata "compare_output_base" "$COMPARE_OUTPUT_BASE"
 REFERENCE_FILE="${REFERENCE_FILE:-$PSEUDO_GOLD_OUTPUT_DIR/$TAG/$PSEUDO_GOLD_OUTPUT_FILE}"
 
 require_file "$REFERENCE_FILE"
@@ -336,8 +395,8 @@ if contains_stage "compare" && contains_compare_group "lexical"; then
       --subset_tag "$TAG" \
       --metric_group lexical \
       --models "$MODELS_CSV" \
-      --output_csv "$EVAL_ROOT/$TAG/compare/lexical/model_quality_comparison.csv" \
-      --output_plot_dir "$EVAL_ROOT/$TAG/compare/lexical"
+      --output_csv "$COMPARE_OUTPUT_BASE/compare/lexical/model_quality_comparison.csv" \
+      --output_plot_dir "$COMPARE_OUTPUT_BASE/compare/lexical"
 fi
 
 if contains_stage "compare" && contains_compare_group "llm"; then
@@ -348,8 +407,8 @@ if contains_stage "compare" && contains_compare_group "llm"; then
       --subset_tag "$TAG" \
       --metric_group llm \
       --models "$MODELS_CSV" \
-      --output_csv "$EVAL_ROOT/$TAG/compare/llm/model_quality_comparison.csv" \
-      --output_plot_dir "$EVAL_ROOT/$TAG/compare/llm"
+      --output_csv "$COMPARE_OUTPUT_BASE/compare/llm/model_quality_comparison.csv" \
+      --output_plot_dir "$COMPARE_OUTPUT_BASE/compare/llm"
 fi
 
 if contains_stage "compare" && contains_compare_group "semantic"; then
@@ -360,8 +419,8 @@ if contains_stage "compare" && contains_compare_group "semantic"; then
       --subset_tag "$TAG" \
       --metric_group semantic \
       --models "$MODELS_CSV" \
-      --output_csv "$EVAL_ROOT/$TAG/compare/semantic/model_quality_comparison.csv" \
-      --output_plot_dir "$EVAL_ROOT/$TAG/compare/semantic"
+      --output_csv "$COMPARE_OUTPUT_BASE/compare/semantic/model_quality_comparison.csv" \
+      --output_plot_dir "$COMPARE_OUTPUT_BASE/compare/semantic"
 fi
 
 if contains_stage "compare" && contains_compare_group "other"; then
@@ -372,8 +431,8 @@ if contains_stage "compare" && contains_compare_group "other"; then
       --subset_tag "$TAG" \
       --metric_group other \
       --models "$MODELS_CSV" \
-      --output_csv "$EVAL_ROOT/$TAG/compare/other/model_quality_comparison.csv" \
-      --output_plot_dir "$EVAL_ROOT/$TAG/compare/other"
+      --output_csv "$COMPARE_OUTPUT_BASE/compare/other/model_quality_comparison.csv" \
+      --output_plot_dir "$COMPARE_OUTPUT_BASE/compare/other"
 fi
 
 if contains_stage "compare" && contains_compare_group "mismatch"; then
@@ -384,8 +443,8 @@ if contains_stage "compare" && contains_compare_group "mismatch"; then
       --subset_tag "$TAG" \
       --metric_group mismatch \
       --models "$MODELS_CSV" \
-      --output_csv "$EVAL_ROOT/$TAG/compare/mismatch/model_quality_comparison.csv" \
-      --output_plot_dir "$EVAL_ROOT/$TAG/compare/mismatch"
+      --output_csv "$COMPARE_OUTPUT_BASE/compare/mismatch/model_quality_comparison.csv" \
+      --output_plot_dir "$COMPARE_OUTPUT_BASE/compare/mismatch"
 fi
 
 echo

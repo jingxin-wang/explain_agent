@@ -61,10 +61,13 @@ stage_efficiency_init() {
   STAGE_EFFICIENCY_ANALYSIS_DIR="$analysis_dir"
   STAGE_EFFICIENCY_PIPELINE_NAME="$pipeline_name"
   STAGE_EFFICIENCY_RUN_ID="$(date '+%Y%m%d_%H%M%S')"
-  STAGE_EFFICIENCY_LOG_DIR="$STAGE_EFFICIENCY_ANALYSIS_DIR/stage_logs/$STAGE_EFFICIENCY_RUN_ID"
-  STAGE_EFFICIENCY_TSV="$STAGE_EFFICIENCY_ANALYSIS_DIR/stage_efficiency.tsv"
-  STAGE_EFFICIENCY_MD="$STAGE_EFFICIENCY_ANALYSIS_DIR/STAGE_EFFICIENCY.md"
-  STAGE_EFFICIENCY_METADATA_TSV="$STAGE_EFFICIENCY_ANALYSIS_DIR/.stage_efficiency_metadata.tsv"
+  STAGE_EFFICIENCY_LOG_DIR="$STAGE_EFFICIENCY_ANALYSIS_DIR/$STAGE_EFFICIENCY_RUN_ID"
+  STAGE_EFFICIENCY_TSV="$STAGE_EFFICIENCY_LOG_DIR/stage_efficiency.tsv"
+  STAGE_EFFICIENCY_MD="$STAGE_EFFICIENCY_LOG_DIR/STAGE_EFFICIENCY.md"
+  STAGE_EFFICIENCY_METADATA_TSV="$STAGE_EFFICIENCY_LOG_DIR/.stage_efficiency_metadata.tsv"
+  STAGE_EFFICIENCY_RUN_TSV="$STAGE_EFFICIENCY_LOG_DIR/stage_efficiency.tsv"
+  STAGE_EFFICIENCY_RUN_MD="$STAGE_EFFICIENCY_LOG_DIR/STAGE_EFFICIENCY.md"
+  STAGE_EFFICIENCY_RUN_METADATA_TSV="$STAGE_EFFICIENCY_LOG_DIR/.stage_efficiency_metadata.tsv"
   STAGE_EFFICIENCY_PIPELINE_START_MS="$(stage_efficiency_now_ms)"
   STAGE_EFFICIENCY_PIPELINE_START_HUMAN="$(date '+%F %T')"
   STAGE_EFFICIENCY_STATUS="running"
@@ -86,8 +89,12 @@ stage_efficiency_add_metadata() {
 }
 
 
-stage_efficiency_render_markdown() {
-  if [[ -z "${STAGE_EFFICIENCY_MD:-}" || -z "${STAGE_EFFICIENCY_TSV:-}" ]]; then
+stage_efficiency_render_markdown_to() {
+  local md_path="$1"
+  local tsv_path="$2"
+  local metadata_tsv_path="$3"
+
+  if [[ -z "$md_path" || -z "$tsv_path" ]]; then
     return 0
   fi
 
@@ -101,7 +108,7 @@ stage_efficiency_render_markdown() {
     if [[ "$duration_ms" =~ ^[0-9]+$ ]]; then
       total_stage_ms=$((total_stage_ms + duration_ms))
     fi
-  done < <(tail -n +2 "$STAGE_EFFICIENCY_TSV")
+  done < <(tail -n +2 "$tsv_path")
 
   {
     echo "# Stage Efficiency"
@@ -117,10 +124,10 @@ stage_efficiency_render_markdown() {
     echo "- pipeline_elapsed: \`$(stage_efficiency_format_hms "$pipeline_elapsed_ms")\`"
     echo "- summed_stage_seconds: \`$(stage_efficiency_format_seconds "$total_stage_ms")\`"
     echo "- summed_stage_time: \`$(stage_efficiency_format_hms "$total_stage_ms")\`"
-    if [[ -s "$STAGE_EFFICIENCY_METADATA_TSV" ]]; then
+    if [[ -s "$metadata_tsv_path" ]]; then
       while IFS=$'\t' read -r key value; do
         echo "- $key: \`$value\`"
-      done < "$STAGE_EFFICIENCY_METADATA_TSV"
+      done < "$metadata_tsv_path"
     fi
     echo
     echo "## Stage Summary"
@@ -132,13 +139,25 @@ stage_efficiency_render_markdown() {
     while IFS=$'\t' read -r stage_name status _ _ duration_ms duration_seconds duration_hms throughput_note log_file; do
       row_count=$((row_count + 1))
       echo "| \`$stage_name\` | \`$status\` | $duration_seconds | \`$duration_hms\` | $(stage_efficiency_percent "$duration_ms" "$total_stage_ms") | \`$throughput_note\` | \`$log_file\` |"
-    done < <(tail -n +2 "$STAGE_EFFICIENCY_TSV")
+    done < <(tail -n +2 "$tsv_path")
 
     if [[ "$row_count" -eq 0 ]]; then
       echo
       echo "No stages were executed in this run."
     fi
-  } > "$STAGE_EFFICIENCY_MD"
+  } > "$md_path"
+}
+
+
+stage_efficiency_render_markdown() {
+  if [[ -z "${STAGE_EFFICIENCY_MD:-}" || -z "${STAGE_EFFICIENCY_TSV:-}" ]]; then
+    return 0
+  fi
+
+  stage_efficiency_render_markdown_to \
+    "$STAGE_EFFICIENCY_MD" \
+    "$STAGE_EFFICIENCY_TSV" \
+    "$STAGE_EFFICIENCY_METADATA_TSV"
 }
 
 

@@ -133,6 +133,55 @@ build_models_csv() {
 }
 
 
+common_model_parent_from_csv() {
+  local models_csv="$1"
+  local IFS=','
+  read -r -a model_items <<< "$models_csv"
+  local common_parent=""
+  local seen_any=0
+  local model_item parent
+
+  for model_item in "${model_items[@]}"; do
+    model_item="${model_item#"${model_item%%[![:space:]]*}"}"
+    model_item="${model_item%"${model_item##*[![:space:]]}"}"
+    [[ -z "$model_item" ]] && continue
+
+    if [[ "$model_item" != */* ]]; then
+      printf '%s' ""
+      return 0
+    fi
+
+    parent="${model_item%/*}"
+    if [[ "$seen_any" -eq 0 ]]; then
+      common_parent="$parent"
+      seen_any=1
+      continue
+    fi
+
+    while [[ -n "$common_parent" ]]; do
+      if [[ "$parent" == "$common_parent" || "$parent" == "$common_parent/"* ]]; then
+        break
+      fi
+      if [[ "$common_parent" != */* ]]; then
+        common_parent=""
+        break
+      fi
+      common_parent="${common_parent%/*}"
+      if [[ "$common_parent" == "$parent" ]]; then
+        break
+      fi
+    done
+
+    if [[ -z "$common_parent" ]]; then
+      printf '%s' ""
+      return 0
+    fi
+  done
+
+  printf '%s' "$common_parent"
+}
+
+
 require_file() {
   local path="$1"
   if [[ ! -f "$path" ]]; then
@@ -165,6 +214,11 @@ echo "gptscore_batch_size=$GPTSCORE_BATCH_SIZE"
 read -r -a target_kinds_args <<< "$TARGET_KINDS"
 if [[ -z "$MODELS_CSV" ]]; then
   MODELS_CSV="$(build_models_csv "$EVAL_LAYOUT" "${target_kinds_args[@]}")"
+fi
+COMPARE_PARENT_DIR="${COMPARE_PARENT_DIR:-$(common_model_parent_from_csv "$MODELS_CSV")}"
+COMPARE_OUTPUT_BASE="${COMPARE_OUTPUT_BASE:-$EVAL_ROOT/$TAG}"
+if [[ -n "$COMPARE_PARENT_DIR" ]]; then
+  COMPARE_OUTPUT_BASE="$COMPARE_OUTPUT_BASE/$COMPARE_PARENT_DIR"
 fi
 REFERENCE_FILE="${REFERENCE_FILE:-$PSEUDO_GOLD_OUTPUT_DIR/$TAG/$PSEUDO_GOLD_OUTPUT_FILE}"
 
@@ -294,8 +348,8 @@ if contains_compare_group "lexical"; then
       --subset_tag "$TAG" \
       --metric_group lexical \
       --models "$MODELS_CSV" \
-      --output_csv "$EVAL_ROOT/$TAG/compare/lexical/model_quality_comparison.csv" \
-      --output_plot_dir "$EVAL_ROOT/$TAG/compare/lexical"
+      --output_csv "$COMPARE_OUTPUT_BASE/compare/lexical/model_quality_comparison.csv" \
+      --output_plot_dir "$COMPARE_OUTPUT_BASE/compare/lexical"
 fi
 
 if contains_compare_group "llm"; then
@@ -306,8 +360,8 @@ if contains_compare_group "llm"; then
       --subset_tag "$TAG" \
       --metric_group llm \
       --models "$MODELS_CSV" \
-      --output_csv "$EVAL_ROOT/$TAG/compare/llm/model_quality_comparison.csv" \
-      --output_plot_dir "$EVAL_ROOT/$TAG/compare/llm"
+      --output_csv "$COMPARE_OUTPUT_BASE/compare/llm/model_quality_comparison.csv" \
+      --output_plot_dir "$COMPARE_OUTPUT_BASE/compare/llm"
 fi
 
 if contains_compare_group "semantic"; then
@@ -318,8 +372,8 @@ if contains_compare_group "semantic"; then
       --subset_tag "$TAG" \
       --metric_group semantic \
       --models "$MODELS_CSV" \
-      --output_csv "$EVAL_ROOT/$TAG/compare/semantic/model_quality_comparison.csv" \
-      --output_plot_dir "$EVAL_ROOT/$TAG/compare/semantic"
+      --output_csv "$COMPARE_OUTPUT_BASE/compare/semantic/model_quality_comparison.csv" \
+      --output_plot_dir "$COMPARE_OUTPUT_BASE/compare/semantic"
 fi
 
 if contains_compare_group "other"; then
@@ -330,8 +384,8 @@ if contains_compare_group "other"; then
       --subset_tag "$TAG" \
       --metric_group other \
       --models "$MODELS_CSV" \
-      --output_csv "$EVAL_ROOT/$TAG/compare/other/model_quality_comparison.csv" \
-      --output_plot_dir "$EVAL_ROOT/$TAG/compare/other"
+      --output_csv "$COMPARE_OUTPUT_BASE/compare/other/model_quality_comparison.csv" \
+      --output_plot_dir "$COMPARE_OUTPUT_BASE/compare/other"
 fi
 
 if contains_compare_group "mismatch"; then
@@ -342,8 +396,8 @@ if contains_compare_group "mismatch"; then
       --subset_tag "$TAG" \
       --metric_group mismatch \
       --models "$MODELS_CSV" \
-      --output_csv "$EVAL_ROOT/$TAG/compare/mismatch/model_quality_comparison.csv" \
-      --output_plot_dir "$EVAL_ROOT/$TAG/compare/mismatch"
+      --output_csv "$COMPARE_OUTPUT_BASE/compare/mismatch/model_quality_comparison.csv" \
+      --output_plot_dir "$COMPARE_OUTPUT_BASE/compare/mismatch"
 fi
 
 echo

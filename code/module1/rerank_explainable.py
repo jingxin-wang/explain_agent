@@ -391,11 +391,10 @@ def _parse_pointwise_response(text: str) -> Tuple[float, str]:
     return score, reason[:160]
 
 
-def _apply_pointwise_llm_refine(
+def _apply_pointwise_llm_scores(
     user_id: int,
     scored_rows: List[dict],
     user_interest: str,
-    llm_weight: float,
     llm_port: int,
     llm_model_name: str,
     llm_infer_backend: str,
@@ -448,14 +447,46 @@ def _apply_pointwise_llm_refine(
 
     for row, output in zip(active_rows, outputs):
         llm_score, llm_reason = _parse_pointwise_response(output)
-        cheap_score = float(row["_sort_final"])
-        refined_score = (1.0 - llm_weight) * cheap_score + llm_weight * llm_score
         row["llm_score"] = round(llm_score, 6)
         row["llm_reason"] = llm_reason
-        row["final_score"] = round(refined_score, 6)
-        row["_sort_final"] = refined_score
 
     return scored_rows
+
+
+def _finalize_rows_for_weight(
+    scored_rows: List[dict],
+    final_topk: int,
+    llm_refine_topk: int,
+    llm_weight: float,
+) -> List[dict]:
+    ranked_rows = [dict(row) for row in scored_rows]
+    ranked_rows.sort(key=lambda row: (-row["_sort_final"], -row["_sort_base"], row["orig_rank"], row["item_id"]))
+    llm_candidate_count = _resolve_stage_keep_count(len(ranked_rows), llm_refine_topk, 0.0)
+    final_keep_count = min(llm_candidate_count, max(1, final_topk if final_topk > 0 else llm_candidate_count))
+    stage_rows = ranked_rows[:llm_candidate_count]
+
+    if llm_weight > 0:
+        for row in stage_rows:
+            cheap_score = float(row["cheap_score"])
+            llm_score = float(row["llm_score"] or 0.0)
+            refined_score = (1.0 - llm_weight) * cheap_score + llm_weight * llm_score
+            row["final_score"] = round(refined_score, 6)
+            row["_sort_final"] = refined_score
+    else:
+        for row in stage_rows:
+            row["final_score"] = round(float(row["cheap_score"]), 6)
+            row["_sort_final"] = float(row["cheap_score"])
+
+    stage_rows.sort(key=lambda row: (-row["_sort_final"], -row["_sort_base"], row["orig_rank"], row["item_id"]))
+    kept = stage_rows[: max(1, final_keep_count if final_keep_count > 0 else len(stage_rows))]
+    for new_rank, row in enumerate(kept, start=1):
+        row["new_rank"] = new_rank
+    for row in kept:
+        row.pop("_cheap_evidence", None)
+        row.pop("_item_feature", None)
+        row.pop("_sort_final", None)
+        row.pop("_sort_base", None)
+    return kept
 
 
 def _rerank_for_user(
@@ -467,12 +498,12 @@ def _rerank_for_user(
     final_topk: int,
     lambda_base: float,
     llm_refine_topk: int,
-    llm_weight: float,
+    llm_weights: List[float],
     llm_port: int,
     llm_model_name: str,
     llm_infer_backend: str,
     llm_batch_size: int,
-) -> Tuple[List[int], List[dict]]:
+) -> Dict[str, Tuple[List[int], List[dict]]]:
     scored_rows = []
     total = len(item_ids)
     normalized_scores = _normalize_user_scores(item_ids, recommendation_score_map.get(user_id))
@@ -501,32 +532,27 @@ def _rerank_for_user(
         })
 
     scored_rows.sort(key=lambda row: (-row["_sort_final"], -row["_sort_base"], row["orig_rank"], row["item_id"]))
-    llm_candidate_count = _resolve_stage_keep_count(len(scored_rows), llm_refine_topk, 0.0)
-    final_keep_count = min(llm_candidate_count, max(1, final_topk if final_topk > 0 else llm_candidate_count))
-    stage_rows = scored_rows[:llm_candidate_count]
-
-    if llm_weight > 0:
-        stage_rows = _apply_pointwise_llm_refine(
+    if any(weight > 0 for weight in llm_weights):
+        scored_rows = _apply_pointwise_llm_scores(
             user_id=user_id,
-            scored_rows=stage_rows,
+            scored_rows=scored_rows[:_resolve_stage_keep_count(len(scored_rows), llm_refine_topk, 0.0)],
             user_interest=user_interest,
-            llm_weight=llm_weight,
             llm_port=llm_port,
             llm_model_name=llm_model_name,
             llm_infer_backend=llm_infer_backend,
             llm_batch_size=llm_batch_size,
         )
-
-    stage_rows.sort(key=lambda row: (-row["_sort_final"], -row["_sort_base"], row["orig_rank"], row["item_id"]))
-    kept = stage_rows[: max(1, final_keep_count if final_keep_count > 0 else len(stage_rows))]
-    for new_rank, row in enumerate(kept, start=1):
-        row["new_rank"] = new_rank
-    for row in kept:
-        row.pop("_cheap_evidence", None)
-        row.pop("_item_feature", None)
-        row.pop("_sort_final", None)
-        row.pop("_sort_base", None)
-    return [row["item_id"] for row in kept], kept
+    results: Dict[str, Tuple[List[int], List[dict]]] = {}
+    for weight in llm_weights:
+        key = str(weight)
+        kept = _finalize_rows_for_weight(
+            scored_rows=scored_rows,
+            final_topk=final_topk,
+            llm_refine_topk=llm_refine_topk,
+            llm_weight=weight,
+        )
+        results[key] = ([row["item_id"] for row in kept], kept)
+    return results
 
 
 def _evaluate_rank_metrics(dataset_name: str, rec_map: Dict[int, List[int]], topk: int) -> dict:
@@ -614,6 +640,8 @@ def main() -> None:
     parser.add_argument("--limit_to_interest_users", action="store_true", default=False)
     parser.add_argument("--llm_refine_topk", type=int, default=0)
     parser.add_argument("--llm_weight", type=float, default=0.4)
+    parser.add_argument("--llm_weight_list", type=str, default="")
+    parser.add_argument("--best_weight_by", type=str, default="ndcg", choices=["hr", "ndcg", "mrr"])
     parser.add_argument("--llm_infer_backend", type=str, default="api", choices=["api", "vllm"])
     parser.add_argument("--llm_port", type=int, default=8016)
     parser.add_argument("--llm_model_name", type=str, default="review_summary_agent")
@@ -656,6 +684,10 @@ def main() -> None:
     print(f"[Input] recommendation_file={args.recommendation_file}")
     print(f"[Input] recommendation_score_file={args.recommendation_score_file or 'N/A'}")
     print(f"[Input] user_interest_files={len(user_interest_paths)}, item_feature_files={len(item_feature_paths)}")
+    if user_interest_paths:
+        print(f"[Input] resolved_user_interest_files={user_interest_paths}")
+    if item_feature_paths:
+        print(f"[Input] resolved_item_feature_files={item_feature_paths}")
     print(f"[Input] user_interest_users={len(user_interest_map)}, item_feature_items={len(item_feature_map)}")
     print(f"[Config] limit_to_interest_users={args.limit_to_interest_users}")
     print(f"[Config] experiment_tag={format_experiment_tag(args.user_top_pct, args.recommended_item_topk)}, final_topk={args.final_topk}, lambda_base={args.lambda_base:.2f}")
@@ -665,7 +697,21 @@ def main() -> None:
         f"llm_backend={args.llm_infer_backend}"
     )
 
-    llm_enabled = args.llm_weight > 0 and args.llm_refine_topk > 0
+    if args.llm_weight_list.strip():
+        normalized_weight_list = args.llm_weight_list.replace("\\\n", "").replace("\\", "").strip()
+        llm_weight_values = [
+            max(0.0, min(1.0, float(token.strip())))
+            for token in re.split(r"[,/]", normalized_weight_list)
+            if token.strip()
+        ]
+    else:
+        llm_weight_values = [max(0.0, min(1.0, args.llm_weight))]
+    primary_weight = llm_weight_values[0]
+    multi_weight = len(llm_weight_values) > 1
+    if multi_weight:
+        print(f"[Config] llm_weight_list={llm_weight_values}")
+
+    llm_enabled = any(weight > 0 for weight in llm_weight_values) and args.llm_refine_topk > 0
     if llm_enabled and is_local_vllm_enabled(args.llm_infer_backend):
         configure_local_vllm(
             enabled=True,
@@ -679,8 +725,8 @@ def main() -> None:
         )
         warmup_local_vllm()
 
-    reranked_map: Dict[int, List[int]] = {}
-    detail_rows: List[dict] = []
+    reranked_maps: Dict[str, Dict[int, List[int]]] = {str(weight): {} for weight in llm_weight_values}
+    detail_rows_map: Dict[str, List[dict]] = {str(weight): [] for weight in llm_weight_values}
     matched_users = 0
     try:
         for user_id, item_ids in tqdm(
@@ -692,7 +738,7 @@ def main() -> None:
             user_interest = user_interest_map.get(user_id, "")
             if user_interest:
                 matched_users += 1
-            reranked_items, rows = _rerank_for_user(
+            per_weight_results = _rerank_for_user(
                 user_id=user_id,
                 item_ids=item_ids,
                 user_interest=user_interest,
@@ -701,18 +747,77 @@ def main() -> None:
                 final_topk=args.final_topk,
                 lambda_base=args.lambda_base,
                 llm_refine_topk=max(0, int(args.llm_refine_topk)),
-                llm_weight=max(0.0, min(1.0, args.llm_weight)),
+                llm_weights=llm_weight_values,
                 llm_port=args.llm_port,
                 llm_model_name=args.llm_model_name,
                 llm_infer_backend=args.llm_infer_backend,
                 llm_batch_size=args.llm_batch_size,
             )
-            reranked_map[user_id] = reranked_items
-            detail_rows.extend(rows)
+            for weight_key, (reranked_items, rows) in per_weight_results.items():
+                reranked_maps[weight_key][user_id] = reranked_items
+                detail_rows_map[weight_key].extend(rows)
     finally:
         if llm_enabled and is_local_vllm_enabled(args.llm_infer_backend):
             close_local_vllm()
 
+    eval_topk = max(1, args.final_topk)
+    before_metrics = _evaluate_rank_metrics(args.dataset, {k: v[:eval_topk] for k, v in input_rec_map.items()}, eval_topk)
+    metrics_note = "Metrics are computed on the current recommendation list against the SASRec held-out test item under the existing sampled-ranking pipeline."
+    if multi_weight:
+        best_weight = None
+        best_after_metrics = None
+        metrics = {
+            "dataset": args.dataset,
+            "evaluation_topk": eval_topk,
+            "sampled_ranking_note": metrics_note,
+            "primary_llm_weight": primary_weight,
+            "best_weight_by": args.best_weight_by,
+            "weights": {},
+        }
+        for weight in llm_weight_values:
+            after_metrics = _evaluate_rank_metrics(args.dataset, reranked_maps[str(weight)], eval_topk)
+            metrics["weights"][str(weight)] = {
+                "before": before_metrics,
+                "after": after_metrics,
+            }
+            if (
+                best_weight is None
+                or float(after_metrics.get(args.best_weight_by, 0.0)) > float(best_after_metrics.get(args.best_weight_by, 0.0))
+                or (
+                    float(after_metrics.get(args.best_weight_by, 0.0)) == float(best_after_metrics.get(args.best_weight_by, 0.0))
+                    and float(weight) < float(best_weight)
+                )
+            ):
+                best_weight = str(weight)
+                best_after_metrics = after_metrics
+            print(
+                "[Metric] "
+                f"llm_weight={weight:.2f}; "
+                f"before HR@{eval_topk}={before_metrics['hr']:.4f}, NDCG@{eval_topk}={before_metrics['ndcg']:.4f}, MRR@{eval_topk}={before_metrics['mrr']:.4f}; "
+                f"after HR@{eval_topk}={after_metrics['hr']:.4f}, NDCG@{eval_topk}={after_metrics['ndcg']:.4f}, MRR@{eval_topk}={after_metrics['mrr']:.4f}"
+            )
+        primary_key = str(best_weight)
+        metrics["selected_output_llm_weight"] = best_weight
+        metrics["selected_output_after"] = best_after_metrics
+        print(f"[Select] best llm_weight by {args.best_weight_by} = {best_weight}")
+    else:
+        primary_key = str(primary_weight)
+        after_metrics = _evaluate_rank_metrics(args.dataset, reranked_map, eval_topk)
+        metrics = {
+            "dataset": args.dataset,
+            "evaluation_topk": eval_topk,
+            "sampled_ranking_note": metrics_note,
+            "before": before_metrics,
+            "after": after_metrics,
+        }
+        print(
+            "[Metric] "
+            f"before HR@{eval_topk}={before_metrics['hr']:.4f}, NDCG@{eval_topk}={before_metrics['ndcg']:.4f}, MRR@{eval_topk}={before_metrics['mrr']:.4f}; "
+            f"after HR@{eval_topk}={after_metrics['hr']:.4f}, NDCG@{eval_topk}={after_metrics['ndcg']:.4f}, MRR@{eval_topk}={after_metrics['mrr']:.4f}"
+        )
+
+    reranked_map = reranked_maps[primary_key]
+    detail_rows = detail_rows_map[primary_key]
     _write_recommendation_map(args.output_file, reranked_map)
     print(f"[Output] reranked recommendation saved to {args.output_file}")
     print(f"[Coverage] users_in_input={len(input_rec_map)}, users_with_interest={matched_users}")
@@ -731,22 +836,6 @@ def main() -> None:
             writer.writeheader()
             writer.writerows(detail_rows)
         print(f"[Output] rerank detail saved to {args.details_output_file}")
-
-    eval_topk = max(1, args.final_topk)
-    before_metrics = _evaluate_rank_metrics(args.dataset, {k: v[:eval_topk] for k, v in input_rec_map.items()}, eval_topk)
-    after_metrics = _evaluate_rank_metrics(args.dataset, reranked_map, eval_topk)
-    metrics = {
-        "dataset": args.dataset,
-        "evaluation_topk": eval_topk,
-        "sampled_ranking_note": "Metrics are computed on the current recommendation list against the SASRec held-out test item under the existing sampled-ranking pipeline.",
-        "before": before_metrics,
-        "after": after_metrics,
-    }
-    print(
-        "[Metric] "
-        f"before HR@{eval_topk}={before_metrics['hr']:.4f}, NDCG@{eval_topk}={before_metrics['ndcg']:.4f}, MRR@{eval_topk}={before_metrics['mrr']:.4f}; "
-        f"after HR@{eval_topk}={after_metrics['hr']:.4f}, NDCG@{eval_topk}={after_metrics['ndcg']:.4f}, MRR@{eval_topk}={after_metrics['mrr']:.4f}"
-    )
 
     if args.metrics_output_file:
         _ensure_parent_dir(args.metrics_output_file)

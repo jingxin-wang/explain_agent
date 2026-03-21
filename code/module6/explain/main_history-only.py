@@ -206,7 +206,6 @@ def _build_jobs(
     recommended_item_topk: int,
     keep_full_history: bool,
 ) -> Iterable[Dict]:
-    topk = max(1, min(10, int(recommended_item_topk)))
     for user_id in kept_users_sorted:
         items = user_hist.get(user_id, [])
         if not items:
@@ -221,7 +220,7 @@ def _build_jobs(
             if x in meta_items
         ]
 
-        rec_list = user_recommend_items.get(user_id, [])[:topk]
+        rec_list = user_recommend_items.get(user_id, [])
         candidates = [it for it in rec_list if it in meta_items]
         if not candidates:
             continue
@@ -360,9 +359,8 @@ def get_explain(args):
     kept_users_sorted = sorted(kept_user_ids)
 
     request_count = 0
-    topk = max(1, min(10, int(args.recommended_item_topk)))
     for user_id in kept_users_sorted:
-        rec_list = user_recommend_items.get(user_id, [])[:topk]
+        rec_list = user_recommend_items.get(user_id, [])
         request_count += sum(1 for it in rec_list if it in meta_items)
 
     cols = ["user_id", "item_id", "item_title", "history", "explain"]
@@ -470,7 +468,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--dataset", type=str, default=DEFAULT_DATASET)
     parser.add_argument("--user_top_pct", type=float, default=100.0)
-    parser.add_argument("--recommended_item_topk", type=int, default=10)
+    parser.add_argument("--recommended_item_topk", type=int, default=5)
     parser.add_argument("--subset_strategy", type=str, default="hybrid", choices=["range", "spread", "hybrid"])
     parser.add_argument("--batch_size", type=int, default=200)
     parser.add_argument("--num_generations", type=int, default=1)

@@ -839,7 +839,7 @@ def _build_job_specs(
             if x in meta_items
         ]
 
-        rec_list = user_recommend_items.get(user_id, [])[:topk]
+        rec_list = user_recommend_items.get(user_id, [])
         candidates = [it for it in rec_list if it in meta_items]
         if not candidates:
             continue
@@ -1115,7 +1115,7 @@ def get_explain(args):
     request_count = 0
     topk = max(1, min(10, int(args.recommended_item_topk)))
     for user_id in kept_users_sorted:
-        rec_list = user_recommend_items.get(user_id, [])[:topk]
+        rec_list = user_recommend_items.get(user_id, [])
         request_count += sum(1 for it in rec_list if it in meta_items)
 
     cols = ["user_id", "item_id", "item_title", "history", "explain"]
@@ -1323,7 +1323,7 @@ if __name__ == "__main__":
         default=100.0,
         help="仅保留用户 ID 升序前 X%% 的用户（默认 100 表示不过滤）",
     )
-    parser.add_argument("--recommended_item_topk", type=int, default=10)
+    parser.add_argument("--recommended_item_topk", type=int, default=5)
     parser.add_argument("--subset_strategy", type=str, default="hybrid", choices=["range", "spread", "hybrid"])
     parser.add_argument(
         "--batch_size",

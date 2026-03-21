@@ -15,8 +15,9 @@ PYTHON_BIN="${PYTHON_BIN:-python}"
 DATASET="${DATASET:-Video_Games}"
 STAGES="${STAGES:-transfer train recommend publish}"
 REC_MODEL="${REC_MODEL:-sasrec}"
+RECOMMEND_DIR="$PYTHON_DIR/recommend/$DATASET"
 
-INPUT_CSV="${INPUT_CSV:-$ROOT_DIR/code/preprocess/outputs/$DATASET/interact.csv}"
+INPUT_CSV="${INPUT_CSV:-$ROOT_DIR/code/module1/data/$DATASET/interact.csv}"
 OUTPUT_TXT="${OUTPUT_TXT:-$PYTHON_DIR/data/$DATASET.txt}"
 
 TRAIN_DIR="${TRAIN_DIR:-lr0.0005}"
@@ -33,12 +34,9 @@ DEVICE="${DEVICE:-cuda}"
 NORM_FIRST="${NORM_FIRST:-0}"
 
 TOPK="${TOPK:-10}"
-PUBLISH_AS_DEFAULT="${PUBLISH_AS_DEFAULT:-auto}"
 
 PUBLISH_TO_MODULE3="${PUBLISH_TO_MODULE3:-1}"
-PUBLISH_TO_MODULE6="${PUBLISH_TO_MODULE6:-1}"
 MODULE3_DATA_DIR="${MODULE3_DATA_DIR:-$ROOT_DIR/code/module3/data/$DATASET}"
-MODULE6_DATA_DIR="${MODULE6_DATA_DIR:-$ROOT_DIR/code/module6/explain/data/$DATASET}"
 
 normalize_rec_model() {
   local value
@@ -50,6 +48,90 @@ normalize_rec_model() {
       exit 1
       ;;
   esac
+}
+
+TOPK_LIST_RAW="$TOPK"
+TOPK_LIST_STR="${TOPK_LIST_RAW//\// }"
+TOPK_LIST_STR="${TOPK_LIST_STR//,/ }"
+read -r -a TOPK_LIST <<< "$TOPK_LIST_STR"
+if [[ ${#TOPK_LIST[@]} -eq 0 ]]; then
+  echo "TOPK must not be empty" >&2
+  exit 1
+fi
+for topk_value in "${TOPK_LIST[@]}"; do
+  if [[ ! "$topk_value" =~ ^[0-9]+$ ]] || [[ "$topk_value" -le 0 ]]; then
+    echo "invalid TOPK value: $topk_value" >&2
+    exit 1
+  fi
+done
+TOPK="${TOPK_LIST[0]}"
+
+TOPK_LIST_SORTED_STR="$(printf '%s\n' "${TOPK_LIST[@]}" | awk '!seen[$0]++' | sort -n | tr '\n' ' ')"
+read -r -a TOPK_LIST_SORTED <<< "$TOPK_LIST_SORTED_STR"
+MAX_TOPK="${TOPK_LIST_SORTED[$((${#TOPK_LIST_SORTED[@]} - 1))]}"
+
+default_recommend_output_file() {
+  local topk="$1"
+  printf '%s' "$RECOMMEND_DIR/top${topk}.txt"
+}
+
+default_recommend_score_output_file() {
+  local topk="$1"
+  if [[ "$REC_MODEL" == "sasrec" ]]; then
+    printf '%s' "$RECOMMEND_DIR/top${topk}_scores.csv"
+  else
+    printf '%s' ""
+  fi
+}
+
+default_model_specific_output_file() {
+  local topk="$1"
+  printf '%s' "$RECOMMEND_DIR/top${topk}.txt"
+}
+
+default_model_specific_score_output_file() {
+  local topk="$1"
+  printf '%s' "$RECOMMEND_DIR/top${topk}_scores.csv"
+}
+
+RECOMMEND_OUTPUT_FILE_TEMPLATE="${RECOMMEND_OUTPUT_FILE:-}"
+RECOMMEND_SCORE_OUTPUT_FILE_TEMPLATE="${RECOMMEND_SCORE_OUTPUT_FILE:-}"
+MODEL_SPECIFIC_OUTPUT_FILE_TEMPLATE="${MODEL_SPECIFIC_OUTPUT_FILE:-}"
+MODEL_SPECIFIC_SCORE_OUTPUT_FILE_TEMPLATE="${MODEL_SPECIFIC_SCORE_OUTPUT_FILE:-}"
+
+if [[ ${#TOPK_LIST[@]} -gt 1 ]]; then
+  if [[ -n "$RECOMMEND_OUTPUT_FILE_TEMPLATE" || -n "$RECOMMEND_SCORE_OUTPUT_FILE_TEMPLATE" || -n "$MODEL_SPECIFIC_OUTPUT_FILE_TEMPLATE" || -n "$MODEL_SPECIFIC_SCORE_OUTPUT_FILE_TEMPLATE" ]]; then
+    echo "custom output file env vars are not supported when TOPK contains multiple values; please rely on default output naming" >&2
+    exit 1
+  fi
+fi
+
+update_topk_outputs() {
+  local current_topk="$1"
+  TOPK="$current_topk"
+  if [[ -n "$RECOMMEND_OUTPUT_FILE_TEMPLATE" ]]; then
+    RECOMMEND_OUTPUT_FILE="$RECOMMEND_OUTPUT_FILE_TEMPLATE"
+  else
+    RECOMMEND_OUTPUT_FILE="$(default_recommend_output_file "$current_topk")"
+  fi
+
+  if [[ -n "$RECOMMEND_SCORE_OUTPUT_FILE_TEMPLATE" ]]; then
+    RECOMMEND_SCORE_OUTPUT_FILE="$RECOMMEND_SCORE_OUTPUT_FILE_TEMPLATE"
+  else
+    RECOMMEND_SCORE_OUTPUT_FILE="$(default_recommend_score_output_file "$current_topk")"
+  fi
+
+  if [[ -n "$MODEL_SPECIFIC_OUTPUT_FILE_TEMPLATE" ]]; then
+    MODEL_SPECIFIC_OUTPUT_FILE="$MODEL_SPECIFIC_OUTPUT_FILE_TEMPLATE"
+  else
+    MODEL_SPECIFIC_OUTPUT_FILE="$(default_model_specific_output_file "$current_topk")"
+  fi
+
+  if [[ -n "$MODEL_SPECIFIC_SCORE_OUTPUT_FILE_TEMPLATE" ]]; then
+    MODEL_SPECIFIC_SCORE_OUTPUT_FILE="$MODEL_SPECIFIC_SCORE_OUTPUT_FILE_TEMPLATE"
+  else
+    MODEL_SPECIFIC_SCORE_OUTPUT_FILE="$(default_model_specific_score_output_file "$current_topk")"
+  fi
 }
 
 
@@ -64,24 +146,7 @@ if [[ -z "${STATE_DICT_PATH:-}" ]]; then
   fi
 fi
 
-if [[ -z "${RECOMMEND_OUTPUT_FILE:-}" ]]; then
-  if [[ "$REC_MODEL" == "sasrec" ]]; then
-    RECOMMEND_OUTPUT_FILE="$PYTHON_DIR/${DATASET}_top${TOPK}.txt"
-  else
-    RECOMMEND_OUTPUT_FILE="$PYTHON_DIR/${DATASET}_${REC_MODEL}_top${TOPK}.txt"
-  fi
-fi
-
-if [[ -z "${RECOMMEND_SCORE_OUTPUT_FILE:-}" ]]; then
-  if [[ "$REC_MODEL" == "sasrec" ]]; then
-    RECOMMEND_SCORE_OUTPUT_FILE="$PYTHON_DIR/${DATASET}_top${TOPK}_scores.csv"
-  else
-    RECOMMEND_SCORE_OUTPUT_FILE=""
-  fi
-fi
-
-MODEL_SPECIFIC_OUTPUT_FILE="${MODEL_SPECIFIC_OUTPUT_FILE:-$PYTHON_DIR/${DATASET}_${REC_MODEL}_top${TOPK}.txt}"
-MODEL_SPECIFIC_SCORE_OUTPUT_FILE="${MODEL_SPECIFIC_SCORE_OUTPUT_FILE:-$PYTHON_DIR/${DATASET}_${REC_MODEL}_top${TOPK}_scores.csv}"
+update_topk_outputs "$TOPK"
 MODULE1_ANALYSIS_DIR="${MODULE1_ANALYSIS_DIR:-$MODULE1_ROOT/output/$DATASET/$REC_MODEL/analysis}"
 
 # shellcheck source=/dev/null
@@ -92,11 +157,10 @@ stage_efficiency_add_metadata "stages" "$STAGES"
 stage_efficiency_add_metadata "rec_model" "$REC_MODEL"
 stage_efficiency_add_metadata "input_csv" "$INPUT_CSV"
 stage_efficiency_add_metadata "train_dir" "$TRAIN_DIR"
-stage_efficiency_add_metadata "recommend_topk" "$TOPK"
+stage_efficiency_add_metadata "recommend_topk" "$TOPK_LIST_RAW"
 stage_efficiency_add_metadata "state_dict_path" "$STATE_DICT_PATH"
-stage_efficiency_add_metadata "recommend_output_file" "$RECOMMEND_OUTPUT_FILE"
-stage_efficiency_add_metadata "recommend_score_output_file" "$RECOMMEND_SCORE_OUTPUT_FILE"
-stage_efficiency_add_metadata "publish_as_default" "$PUBLISH_AS_DEFAULT"
+stage_efficiency_add_metadata "recommend_output_file" "${RECOMMEND_OUTPUT_FILE_TEMPLATE:-$RECOMMEND_OUTPUT_FILE}"
+stage_efficiency_add_metadata "recommend_score_output_file" "${RECOMMEND_SCORE_OUTPUT_FILE_TEMPLATE:-$RECOMMEND_SCORE_OUTPUT_FILE}"
 
 contains_stage() {
   local stage="$1"
@@ -183,22 +247,126 @@ run_recommend() {
       --dropout_rate "$DROPOUT_RATE"
     )
     local args_str
+    local stage_name="module1:recommend-top${TOPK}"
     if [[ "$NORM_FIRST" == "1" ]]; then
       args+=(--norm_first)
     fi
     printf -v args_str '%q ' "${args[@]}"
-    run_stage "module1:recommend" \
+    run_stage "$stage_name" \
       bash -lc "cd '$PYTHON_DIR' && exec '$PYTHON_BIN' recommend.py ${args_str}"
     return 0
   fi
 
-  run_stage "module1:recommend" \
+  run_stage "module1:recommend-top${TOPK}" \
     "$PYTHON_BIN" "$MF_ROOT/recommend.py" \
       --dataset "$DATASET" \
       --input_txt "$OUTPUT_TXT" \
       --state_dict_path "$STATE_DICT_PATH" \
       --output_file "$RECOMMEND_OUTPUT_FILE" \
       --topk "$TOPK"
+}
+
+
+derive_recommendation_txt() {
+  local src_file="$1"
+  local dst_file="$2"
+  local keep_topk="$3"
+  mkdir -p "$(dirname "$dst_file")"
+  awk -v keep_topk="$keep_topk" '
+    BEGIN { FS="\t"; OFS="\t" }
+    {
+      user_id = $1
+      item_count = split($2, items, " ")
+      limit = (item_count < keep_topk ? item_count : keep_topk)
+      out = ""
+      for (i = 1; i <= limit; i++) {
+        out = out (i == 1 ? "" : " ") items[i]
+      }
+      print user_id, out
+    }
+  ' "$src_file" > "$dst_file"
+}
+
+
+derive_recommendation_scores_csv() {
+  local src_file="$1"
+  local dst_file="$2"
+  local keep_topk="$3"
+  mkdir -p "$(dirname "$dst_file")"
+  awk -F',' -v OFS=',' -v keep_topk="$keep_topk" '
+    NR == 1 {
+      print "user_id","item_id","score","rank"
+      next
+    }
+    {
+      user_id = $1
+      seen[user_id]++
+      if (seen[user_id] <= keep_topk) {
+        print $1, $2, $3, seen[user_id]
+      }
+    }
+  ' "$src_file" > "$dst_file"
+}
+
+
+run_derive_topk() {
+  local source_topk="$1"
+  local target_topk="$2"
+  local source_rec_file="$3"
+  local source_score_file="$4"
+
+  local prev_topk="$TOPK"
+  local prev_rec_file="$RECOMMEND_OUTPUT_FILE"
+  local prev_score_file="$RECOMMEND_SCORE_OUTPUT_FILE"
+  local prev_model_output="$MODEL_SPECIFIC_OUTPUT_FILE"
+  local prev_model_score_output="$MODEL_SPECIFIC_SCORE_OUTPUT_FILE"
+
+  update_topk_outputs "$target_topk"
+
+  run_stage "module1:derive-top${target_topk}-from-top${source_topk}" bash -lc "
+    set -euo pipefail
+    $(printf 'SRC_REC=%q\n' "$source_rec_file")
+    $(printf 'DST_REC=%q\n' "$RECOMMEND_OUTPUT_FILE")
+    $(printf 'SRC_SCORE=%q\n' "$source_score_file")
+    $(printf 'DST_SCORE=%q\n' "$RECOMMEND_SCORE_OUTPUT_FILE")
+    $(printf 'KEEP_TOPK=%q\n' "$target_topk")
+    mkdir -p \"\$(dirname \"$RECOMMEND_OUTPUT_FILE\")\"
+    awk -v keep_topk=\"$target_topk\" '
+      BEGIN { FS=\"\\t\"; OFS=\"\\t\" }
+      {
+        user_id = \$1
+        item_count = split(\$2, items, \" \")
+        limit = (item_count < keep_topk ? item_count : keep_topk)
+        out = \"\"
+        for (i = 1; i <= limit; i++) {
+          out = out (i == 1 ? \"\" : \" \") items[i]
+        }
+        print user_id, out
+      }
+    ' \"$source_rec_file\" > \"$RECOMMEND_OUTPUT_FILE\"
+    if [[ -n \"$source_score_file\" && -f \"$source_score_file\" && -n \"$RECOMMEND_SCORE_OUTPUT_FILE\" ]]; then
+      mkdir -p \"\$(dirname \"$RECOMMEND_SCORE_OUTPUT_FILE\")\"
+      awk -F',' -v OFS=',' -v keep_topk=\"$target_topk\" '
+        NR == 1 {
+          print \"user_id\",\"item_id\",\"score\",\"rank\"
+          next
+        }
+        {
+          user_id = \$1
+          seen[user_id]++
+          if (seen[user_id] <= keep_topk) {
+            print \$1, \$2, \$3, seen[user_id]
+          }
+        }
+      ' \"$source_score_file\" > \"$RECOMMEND_SCORE_OUTPUT_FILE\"
+    fi
+  "
+
+  TOPK="$prev_topk"
+  RECOMMEND_OUTPUT_FILE="$prev_rec_file"
+  RECOMMEND_SCORE_OUTPUT_FILE="$prev_score_file"
+  MODEL_SPECIFIC_OUTPUT_FILE="$prev_model_output"
+  MODEL_SPECIFIC_SCORE_OUTPUT_FILE="$prev_model_score_output"
 }
 
 
@@ -220,15 +388,6 @@ run_publish_impl() {
     echo "[publish] copied model-specific score output: $MODEL_SPECIFIC_SCORE_OUTPUT_FILE"
   fi
 
-  local publish_default="$PUBLISH_AS_DEFAULT"
-  if [[ "$publish_default" == "auto" ]]; then
-    if [[ "$REC_MODEL" == "sasrec" ]]; then
-      publish_default="1"
-    else
-      publish_default="0"
-    fi
-  fi
-
   if [[ "$PUBLISH_TO_MODULE3" == "1" ]]; then
     mkdir -p "$MODULE3_DATA_DIR"
     cp "$source_file" "$MODULE3_DATA_DIR/${DATASET}_${REC_MODEL}_top${TOPK}.txt"
@@ -237,38 +396,13 @@ run_publish_impl() {
       cp "$RECOMMEND_SCORE_OUTPUT_FILE" "$MODULE3_DATA_DIR/${DATASET}_${REC_MODEL}_top${TOPK}_scores.csv"
       echo "[publish] copied score file to module3: $MODULE3_DATA_DIR/${DATASET}_${REC_MODEL}_top${TOPK}_scores.csv"
     fi
-    if [[ "$publish_default" == "1" ]]; then
-      cp "$source_file" "$MODULE3_DATA_DIR/${DATASET}_top${TOPK}.txt"
-      echo "[publish] copied default alias to module3: $MODULE3_DATA_DIR/${DATASET}_top${TOPK}.txt"
-      if [[ -n "$RECOMMEND_SCORE_OUTPUT_FILE" && -f "$RECOMMEND_SCORE_OUTPUT_FILE" ]]; then
-        cp "$RECOMMEND_SCORE_OUTPUT_FILE" "$MODULE3_DATA_DIR/${DATASET}_top${TOPK}_scores.csv"
-        echo "[publish] copied default score alias to module3: $MODULE3_DATA_DIR/${DATASET}_top${TOPK}_scores.csv"
-      fi
-    fi
   fi
 
-  if [[ "$PUBLISH_TO_MODULE6" == "1" ]]; then
-    mkdir -p "$MODULE6_DATA_DIR"
-    cp "$source_file" "$MODULE6_DATA_DIR/${DATASET}_${REC_MODEL}_top${TOPK}.txt"
-    echo "[publish] copied to module6: $MODULE6_DATA_DIR/${DATASET}_${REC_MODEL}_top${TOPK}.txt"
-    if [[ -n "$RECOMMEND_SCORE_OUTPUT_FILE" && -f "$RECOMMEND_SCORE_OUTPUT_FILE" ]]; then
-      cp "$RECOMMEND_SCORE_OUTPUT_FILE" "$MODULE6_DATA_DIR/${DATASET}_${REC_MODEL}_top${TOPK}_scores.csv"
-      echo "[publish] copied score file to module6: $MODULE6_DATA_DIR/${DATASET}_${REC_MODEL}_top${TOPK}_scores.csv"
-    fi
-    if [[ "$publish_default" == "1" ]]; then
-      cp "$source_file" "$MODULE6_DATA_DIR/${DATASET}_top${TOPK}.txt"
-      echo "[publish] copied default alias to module6: $MODULE6_DATA_DIR/${DATASET}_top${TOPK}.txt"
-      if [[ -n "$RECOMMEND_SCORE_OUTPUT_FILE" && -f "$RECOMMEND_SCORE_OUTPUT_FILE" ]]; then
-        cp "$RECOMMEND_SCORE_OUTPUT_FILE" "$MODULE6_DATA_DIR/${DATASET}_top${TOPK}_scores.csv"
-        echo "[publish] copied default score alias to module6: $MODULE6_DATA_DIR/${DATASET}_top${TOPK}_scores.csv"
-      fi
-    fi
-  fi
 }
 
 
 run_publish() {
-  run_stage "module1:publish" run_publish_impl
+  run_stage "module1:publish-top${TOPK}" run_publish_impl
 }
 
 
@@ -282,9 +416,9 @@ echo "input_csv=$INPUT_CSV"
 echo "output_txt=$OUTPUT_TXT"
 echo "train_dir=$TRAIN_DIR"
 echo "state_dict_path=$STATE_DICT_PATH"
-echo "recommend_output_file=$RECOMMEND_OUTPUT_FILE"
-echo "model_specific_output_file=$MODEL_SPECIFIC_OUTPUT_FILE"
-echo "publish_as_default=$PUBLISH_AS_DEFAULT"
+echo "recommend_topk=$TOPK_LIST_RAW"
+echo "recommend_output_file=${RECOMMEND_OUTPUT_FILE_TEMPLATE:-$RECOMMEND_OUTPUT_FILE}"
+echo "model_specific_output_file=${MODEL_SPECIFIC_OUTPUT_FILE_TEMPLATE:-$MODEL_SPECIFIC_OUTPUT_FILE}"
 
 if contains_stage "transfer"; then
   run_transfer
@@ -295,11 +429,30 @@ if contains_stage "train"; then
 fi
 
 if contains_stage "recommend"; then
-  run_recommend
+  if [[ ${#TOPK_LIST_SORTED[@]} -gt 1 ]]; then
+    update_topk_outputs "$MAX_TOPK"
+    run_recommend
+    max_recommend_output_file="$RECOMMEND_OUTPUT_FILE"
+    max_recommend_score_output_file="$RECOMMEND_SCORE_OUTPUT_FILE"
+    for topk_value in "${TOPK_LIST_SORTED[@]}"; do
+      if [[ "$topk_value" == "$MAX_TOPK" ]]; then
+        continue
+      fi
+      run_derive_topk "$MAX_TOPK" "$topk_value" "$max_recommend_output_file" "$max_recommend_score_output_file"
+    done
+  else
+    for topk_value in "${TOPK_LIST[@]}"; do
+      update_topk_outputs "$topk_value"
+      run_recommend
+    done
+  fi
 fi
 
 if contains_stage "publish"; then
-  run_publish
+  for topk_value in "${TOPK_LIST_SORTED[@]}"; do
+    update_topk_outputs "$topk_value"
+    run_publish
+  done
 fi
 
 echo

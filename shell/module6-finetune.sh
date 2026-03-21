@@ -18,10 +18,10 @@ LLAMAFACTORY_BIN="${LLAMAFACTORY_BIN:-llamafactory-cli}"
 ANALYSIS_PYTHON_BIN="${ANALYSIS_PYTHON_BIN:-python}"
 
 DATASET="${DATASET:-Video_Games}"
-RECOMMENDATION_FILE="${RECOMMENDATION_FILE:-$EXPLAIN_DIR/data/$DATASET/${DATASET}_top10.txt}"
+RECOMMENDATION_FILE="${RECOMMENDATION_FILE:-}"
 USER_TOP_PCT="${USER_TOP_PCT:-1}"
 SUBSET_STRATEGY="${SUBSET_STRATEGY:-hybrid}"
-RECOMMENDED_ITEM_TOPK="${RECOMMENDED_ITEM_TOPK:-2}"
+RECOMMENDED_ITEM_TOPK="${RECOMMENDED_ITEM_TOPK:-5}"
 TARGET_KINDS="${TARGET_KINDS:-history_only user_interest item_feature joint}"
 SFT_PROMPT_STYLE="${SFT_PROMPT_STYLE:-specialized}"
 INTEREST_SELECTOR="${INTEREST_SELECTOR:-embedding_llm}"
@@ -99,8 +99,9 @@ resolve_interest_selector_defaults() {
 
 resolve_interest_selector_defaults "$DATASET"
 USER_TOP_PCT_TAG="$(format_user_top_pct "$USER_TOP_PCT")"
-TAG="${TAG:-${USER_TOP_PCT_TAG}+top${RECOMMENDED_ITEM_TOPK}}"
-PSEUDO_GOLD_OUTPUT_DIR="${PSEUDO_GOLD_OUTPUT_DIR:-$EXPLAIN_DIR/outputs/$DATASET/pseudo-gold/$TAG}"
+TAG="${TAG:-top${RECOMMENDED_ITEM_TOPK}}"
+RECOMMENDATION_FILE="${RECOMMENDATION_FILE:-$EXPLAIN_DIR/data/$DATASET/top${RECOMMENDED_ITEM_TOPK}.txt}"
+PSEUDO_GOLD_OUTPUT_DIR="${PSEUDO_GOLD_OUTPUT_DIR:-$EXPLAIN_DIR/outputs/$DATASET/$USER_TOP_PCT_TAG/pseudo-gold/$TAG}"
 PSEUDO_GOLD_OUTPUT_FILE="${PSEUDO_GOLD_OUTPUT_FILE:-pseudo_gold_joint_gen.csv}"
 PSEUDO_GOLD_PROMPT_OUTPUT_FILE="${PSEUDO_GOLD_PROMPT_OUTPUT_FILE:-pseudo_gold_joint_gen_prompts.csv}"
 SFT_OUTPUT_DIR="${SFT_OUTPUT_DIR:-$LLAMA_FACTORY_DIR/data/$DATASET}"
@@ -322,10 +323,10 @@ run_finetune() {
     target_dirname="$(target_kind_dirname "$target_kind")"
 
     local default_lora_output_dir
-    default_lora_output_dir="$LLAMA_FACTORY_DIR/models/explain_agent/$target_dirname/$DATASET/$TAG/lora"
+    default_lora_output_dir="$LLAMA_FACTORY_DIR/models/explain_agent/$target_dirname/$DATASET/$USER_TOP_PCT_TAG/$TAG/lora"
 
     local default_merged_output_dir
-    default_merged_output_dir="$LLAMA_FACTORY_DIR/models/explain_agent/$target_dirname/$DATASET/$TAG/merged"
+    default_merged_output_dir="$LLAMA_FACTORY_DIR/models/explain_agent/$target_dirname/$DATASET/$USER_TOP_PCT_TAG/$TAG/merged"
 
     local lora_output_dir="${LORA_OUTPUT_DIR:-$default_lora_output_dir}"
     local merged_output_dir="${MERGED_OUTPUT_DIR:-$default_merged_output_dir}"

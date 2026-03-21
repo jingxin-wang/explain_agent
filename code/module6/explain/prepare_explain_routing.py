@@ -32,14 +32,14 @@ def main() -> None:
     dataset = os.environ.get("DATASET", "Video_Games")
     user_top_pct = _format_user_top_pct(os.environ.get("USER_TOP_PCT", "1"))
     recommended_item_topk = os.environ.get("RECOMMENDED_ITEM_TOPK", "2")
-    tag = os.environ.get("TAG", f"{user_top_pct}+top{recommended_item_topk}")
+    tag = os.environ.get("TAG", f"top{recommended_item_topk}")
     gold_prompt_file = os.environ.get(
         "GOLD_PROMPT_FILE",
-        os.path.join(script_dir, "outputs", dataset, "pseudo-gold", tag, "pseudo_gold_joint_gen_prompts.csv"),
+        os.path.join(script_dir, "outputs", dataset, user_top_pct, "pseudo-gold", tag, "pseudo_gold_joint_gen_prompts.csv"),
     )
     routing_dir = os.environ.get(
         "ROUTING_OUTPUT_DIR",
-        os.path.join(script_dir, "outputs", dataset, tag, "ours", "routing"),
+        os.path.join(script_dir, "outputs", dataset, user_top_pct, tag, "ours", "routing"),
     )
 
     if not os.path.exists(gold_prompt_file):

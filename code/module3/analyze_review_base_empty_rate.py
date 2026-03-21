@@ -149,17 +149,13 @@ def md_table(summary_rows):
     return "\n".join(lines)
 
 
-def _candidate_exp_tags(user_top_pct, recommended_item_topk):
+def _candidate_pct_tags(user_top_pct):
     pct_candidates = [str(user_top_pct)]
     try:
         pct_candidates.append(str(float(user_top_pct)))
     except Exception:
         pass
-    pct_candidates = list(dict.fromkeys(pct_candidates))
-    tags = []
-    for pct in pct_candidates:
-        tags.append(f"{pct}+top{recommended_item_topk}")
-    return tags
+    return list(dict.fromkeys(pct_candidates))
 
 
 def main():
@@ -169,13 +165,19 @@ def main():
     recommended_item_topk = os.environ.get("RECOMMENDED_ITEM_TOPK", "2")
     review_path = os.path.join(script_dir, "data", dataset, "review.csv")
 
-    exp_tags = _candidate_exp_tags(user_top_pct, recommended_item_topk)
+    pct_tags = _candidate_pct_tags(user_top_pct)
+    topk_tag = f"top{recommended_item_topk}"
     base_paths = []
-    output_tag = exp_tags[0]
+    output_pct_tag = pct_tags[0]
+    output_topk_tag = topk_tag
     path_candidates = [
-        os.path.join(script_dir, "output", dataset, tag, "tmp", "review_base_mid_*.csv")
-        for tag in exp_tags
+        os.path.join(script_dir, "output", dataset, pct_tag, topk_tag, "tmp", "review_base_mid_*.csv")
+        for pct_tag in pct_tags
     ]
+    path_candidates.extend(
+        os.path.join(script_dir, "output", dataset, pct_tag, "tmp", "review_base_mid_*.csv")
+        for pct_tag in pct_tags
+    )
     path_candidates.append(os.path.join(script_dir, "output", dataset, "tmp", "review_base_mid_*.csv"))
     path_candidates.append(os.path.join(script_dir, "output", dataset, "review_base_mid_*.csv"))
 
@@ -185,16 +187,23 @@ def main():
             base_paths = cur_paths
             parts = cur_glob.split(os.sep)
             if parts[-2] == "tmp":
-                output_tag = parts[-3] if parts[-3] != dataset else ""
+                if len(parts) >= 5 and parts[-4] != dataset:
+                    output_pct_tag = parts[-4]
+                    output_topk_tag = parts[-3] if parts[-3] != dataset else ""
+                else:
+                    output_pct_tag = parts[-3] if parts[-3] != dataset else ""
+                    output_topk_tag = ""
             else:
-                output_tag = parts[-2] if parts[-2] != dataset else ""
+                output_pct_tag = parts[-2] if parts[-2] != dataset else ""
+                output_topk_tag = ""
             break
 
-    analysis_dir = (
-        os.path.join(script_dir, "output", dataset, output_tag, "analysis")
-        if output_tag
-        else os.path.join(script_dir, "output", dataset, "analysis")
-    )
+    analysis_dir = os.path.join(script_dir, "output", dataset)
+    if output_pct_tag:
+        analysis_dir = os.path.join(analysis_dir, output_pct_tag)
+    if output_topk_tag:
+        analysis_dir = os.path.join(analysis_dir, output_topk_tag)
+    analysis_dir = os.path.join(analysis_dir, "analysis")
     if not base_paths:
         searched = ", ".join(path_candidates)
         raise SystemExit(f"[post-analysis] no review_base_mid files found. searched: {searched}")
@@ -214,11 +223,11 @@ def main():
             os.remove(path)
 
     image_feature_candidates = []
-    if output_tag:
+    if output_pct_tag and output_topk_tag:
         image_feature_candidates.extend(
             [
-                os.path.join(script_dir, "output", dataset, output_tag, "image_feature*.csv"),
-                os.path.join(script_dir, "output", dataset, output_tag, "image_feature.csv"),
+                os.path.join(script_dir, "output", dataset, output_pct_tag, output_topk_tag, "image_feature*.csv"),
+                os.path.join(script_dir, "output", dataset, output_pct_tag, output_topk_tag, "image_feature.csv"),
             ]
         )
     image_feature_candidates.extend(

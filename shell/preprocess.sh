@@ -27,7 +27,9 @@ PREPROCESS_ANALYSIS_DIR="${PREPROCESS_ANALYSIS_DIR:-$OUTPUT_DIR/analysis}"
 PUBLISH_TO_MODULE2="${PUBLISH_TO_MODULE2:-1}"
 PUBLISH_TO_MODULE3="${PUBLISH_TO_MODULE3:-1}"
 PUBLISH_TO_MODULE6="${PUBLISH_TO_MODULE6:-1}"
+PUBLISH_TO_MODULE1="${PUBLISH_TO_MODULE1:-1}"
 
+MODULE1_DATA_DIR="${MODULE1_DATA_DIR:-$ROOT_DIR/code/module1/data/$DATASET}"
 MODULE2_DATA_DIR="${MODULE2_DATA_DIR:-$ROOT_DIR/code/module2/data/$DATASET}"
 MODULE3_DATA_DIR="${MODULE3_DATA_DIR:-$ROOT_DIR/code/module3/data/$DATASET}"
 MODULE6_DATA_DIR="${MODULE6_DATA_DIR:-$ROOT_DIR/code/module6/explain/data/$DATASET}"
@@ -132,6 +134,7 @@ require_file() {
 copy_preprocess_outputs() {
   local dest_dir="$1"
   mkdir -p "$dest_dir"
+  cp "$OUTPUT_DIR/interact.csv" "$dest_dir/interact.csv"
   cp "$OUTPUT_DIR/history.csv" "$dest_dir/history.csv"
   cp "$OUTPUT_DIR/meta_item.csv" "$dest_dir/meta_item.csv"
   cp "$OUTPUT_DIR/all_review_no_line.csv" "$dest_dir/review.csv"
@@ -139,9 +142,15 @@ copy_preprocess_outputs() {
 
 
 run_publish_impl() {
+  require_file "$OUTPUT_DIR/interact.csv"
   require_file "$OUTPUT_DIR/history.csv"
   require_file "$OUTPUT_DIR/meta_item.csv"
   require_file "$OUTPUT_DIR/all_review_no_line.csv"
+
+  if [[ "$PUBLISH_TO_MODULE1" == "1" ]]; then
+    copy_preprocess_outputs "$MODULE1_DATA_DIR"
+    echo "[publish] copied to module1: $MODULE1_DATA_DIR"
+  fi
 
   if [[ "$PUBLISH_TO_MODULE2" == "1" ]]; then
     copy_preprocess_outputs "$MODULE2_DATA_DIR"

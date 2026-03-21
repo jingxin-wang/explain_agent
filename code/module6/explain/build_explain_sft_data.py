@@ -2081,7 +2081,7 @@ if __name__ == "__main__":
         help="Choose which SFT data to generate: history_only, user_interest, item_feature, joint",
     )
     parser.add_argument("--user_top_pct", type=float, default=100.0)
-    parser.add_argument("--recommended_item_topk", type=int, default=10)
+    parser.add_argument("--recommended_item_topk", type=int, default=5)
     parser.add_argument("--subset_strategy", type=str, default="hybrid", choices=["range", "spread", "hybrid"])
     parser.add_argument("--review_file", type=str, default="data/review.csv")
     parser.add_argument("--meta_item_file", type=str, default="data/meta_item.csv")

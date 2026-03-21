@@ -87,12 +87,51 @@ def _filter_model_dirs_by_subset(model_dirs: List[str], eval_root: str, subset_t
     return keep
 
 
+def _rel_model_dir(model_dir: str, eval_root: str) -> str:
+    return os.path.relpath(model_dir, eval_root).replace("\\", "/")
+
+
+def _strip_metric_parts(parts: List[str]) -> List[str]:
+    return [part for part in parts if part and part not in METRIC_DIR_NAMES]
+
+
+def _strip_subset_prefix(parts: List[str]) -> List[str]:
+    if parts and parts[0].startswith("top") and len(parts) >= 2:
+        return parts[1:]
+    return parts
+
+
+def _normalized_model_parts_from_dir(model_dir: str, eval_root: str) -> List[str]:
+    rel = _rel_model_dir(model_dir, eval_root)
+    parts = _strip_metric_parts(rel.split("/"))
+    return _strip_subset_prefix(parts)
+
+
 def _model_name_from_dir(model_dir: str, eval_root: str) -> str:
-    rel = os.path.relpath(model_dir, eval_root).replace("\\", "/")
-    parts = [part for part in rel.split("/") if part and part not in METRIC_DIR_NAMES]
+    parts = _normalized_model_parts_from_dir(model_dir, eval_root)
     if not parts:
         return ""
-    return parts[-1]
+    return "/".join(parts)
+
+
+def _model_keys_from_dir(model_dir: str, eval_root: str) -> List[str]:
+    parts = _normalized_model_parts_from_dir(model_dir, eval_root)
+    if not parts:
+        return []
+
+    keys = []
+    full = "/".join(parts)
+    if full:
+        keys.append(full)
+    keys.append(parts[-1])
+
+    deduped: List[str] = []
+    seen = set()
+    for key in keys:
+        if key and key not in seen:
+            seen.add(key)
+            deduped.append(key)
+    return deduped
 
 
 def _filter_model_dirs_by_models(model_dirs: List[str], eval_root: str, models: List[str]) -> List[str]:
@@ -101,16 +140,16 @@ def _filter_model_dirs_by_models(model_dirs: List[str], eval_root: str, models: 
     wanted = {name.strip() for name in models if name.strip()}
     keep: List[str] = []
     for model_dir in model_dirs:
-        if _model_name_from_dir(model_dir, eval_root) in wanted:
+        keys = _model_keys_from_dir(model_dir, eval_root)
+        if any(key in wanted for key in keys):
             keep.append(model_dir)
     return keep
 
 
 def _model_key_from_path(path: str, eval_root: str) -> str:
-    rel = os.path.relpath(path, eval_root)
-    rel = rel.replace("\\", "/")
-    # e.g. base-llama/10+10/full-metrics/summary_metrics.csv
-    return os.path.dirname(rel)
+    rel_dir = os.path.dirname(os.path.relpath(path, eval_root)).replace("\\", "/")
+    parts = _strip_subset_prefix(_strip_metric_parts(rel_dir.split("/")))
+    return "/".join(parts)
 
 
 def _aggregate_one_summary(path: str, eval_root: str) -> Tuple[Dict[str, float], int]:
@@ -233,9 +272,13 @@ def _plot_order_key(row: Dict[str, float]) -> Tuple[int, str]:
 
 def _display_label(source_dir: str) -> str:
     parts = [p for p in str(source_dir or "").replace("\\", "/").split("/") if p]
-    filtered = [p for p in parts if p not in METRIC_DIR_NAMES]
+    filtered = _strip_metric_parts(parts)
+    if not filtered:
+        return str(source_dir or "")
+    if len(filtered) >= 3:
+        return "/".join(filtered[-2:])
     if filtered:
-        return filtered[-1]
+        return "/".join(filtered)
     return str(source_dir or "")
 
 
@@ -286,6 +329,71 @@ def _has_value(v) -> bool:
     if isinstance(v, float):
         return not math.isnan(v)
     return str(v).strip() != ""
+
+
+def _plot_mismatch_overview(
+    rows: List[Dict[str, float]],
+    labels: List[str],
+    series_colors: Dict[str, str],
+    output_plot_dir: str,
+    title_prefix: str,
+    gen_span: str,
+) -> int:
+    rate_metrics = ["Mismatch Rate", "Match Rate"]
+    length_metrics = ["Avg Explain Chars", "Avg Explain Words"]
+    rate_metrics = [m for m in rate_metrics if any(_has_value(r.get(m, math.nan)) for r in rows)]
+    length_metrics = [m for m in length_metrics if any(_has_value(r.get(m, math.nan)) for r in rows)]
+    if not rate_metrics and not length_metrics:
+        return 0
+
+    fig, axes = plt.subplots(2, 1, figsize=(max(12, len(rows) * 2.8), 10))
+    metric_groups = [
+        ("Rate", rate_metrics, axes[0], "{:.3f}"),
+        ("Length", length_metrics, axes[1], "{:.1f}"),
+    ]
+
+    for group_name, metrics, ax, value_fmt in metric_groups:
+        if not metrics:
+            ax.axis("off")
+            continue
+
+        mx = list(range(len(metrics)))
+        for row in rows:
+            vals = []
+            for metric in metrics:
+                v = row.get(metric, math.nan)
+                vals.append(math.nan if (isinstance(v, float) and math.isnan(v)) else float(v))
+            source = str(row.get("source_dir", ""))
+            color = series_colors.get(source, "#1f77b4")
+            ax.scatter(mx, vals, s=65, color=color, label=_display_label(source))
+            for xi, yi in zip(mx, vals):
+                if math.isnan(yi):
+                    continue
+                ax.annotate(
+                    value_fmt.format(yi),
+                    (xi, yi),
+                    textcoords="offset points",
+                    xytext=(0, 8),
+                    ha="center",
+                    fontsize=9,
+                    color=color,
+                )
+
+        ax.set_xticks(mx, metrics, rotation=20, ha="right")
+        ax.set_ylabel(group_name)
+        ax.grid(alpha=0.3)
+        if group_name == "Rate":
+            ax.set_ylim(-0.03, 1.03)
+
+    handles, legend_labels = axes[0].get_legend_handles_labels()
+    if handles:
+      axes[0].legend(loc="best", fontsize=9)
+    fig.suptitle(f"Mismatch Overview | {title_prefix} | {gen_span}")
+    fig.tight_layout(rect=(0, 0, 1, 0.96))
+    combined_path = os.path.join(output_plot_dir, "all_metrics_in_one.png")
+    fig.savefig(combined_path, dpi=220)
+    plt.close(fig)
+    return 1
 
 
 def main():
@@ -550,30 +658,33 @@ def main():
     title_prefix = f"{args.dataset} | {args.subset_tag} | {args.metric_group}"
     gen_span = _generation_span_label(rows)
 
-    plt.figure(figsize=(max(12, len(core_metrics) * 0.8), max(6, len(rows) * 1.2)))
-    mx = list(range(len(core_metrics)))
-    for r in rows:
-        vals = []
-        for metric in core_metrics:
-            v = r.get(metric, math.nan)
-            vals.append(math.nan if (isinstance(v, float) and math.isnan(v)) else float(v))
-        source = str(r.get("source_dir", ""))
-        plt.scatter(
-            mx,
-            vals,
-            s=55,
-            label=_display_label(source),
-            color=series_colors.get(source, "#1f77b4"),
-        )
-    plt.xticks(mx, core_metrics, rotation=30, ha="right")
-    plt.ylabel("Metric Value")
-    plt.title(f"All Metrics Comparison | {title_prefix} | {gen_span}")
-    plt.grid(alpha=0.3)
-    plt.legend(loc="best", fontsize=9)
-    plt.tight_layout()
-    combined_path = os.path.join(output_plot_dir, "all_metrics_in_one.png")
-    plt.savefig(combined_path, dpi=220)
-    plt.close()
+    if args.metric_group == "mismatch":
+        _plot_mismatch_overview(rows, labels, series_colors, output_plot_dir, title_prefix, gen_span)
+    else:
+        plt.figure(figsize=(max(12, len(core_metrics) * 0.8), max(6, len(rows) * 1.2)))
+        mx = list(range(len(core_metrics)))
+        for r in rows:
+            vals = []
+            for metric in core_metrics:
+                v = r.get(metric, math.nan)
+                vals.append(math.nan if (isinstance(v, float) and math.isnan(v)) else float(v))
+            source = str(r.get("source_dir", ""))
+            plt.scatter(
+                mx,
+                vals,
+                s=55,
+                label=_display_label(source),
+                color=series_colors.get(source, "#1f77b4"),
+            )
+        plt.xticks(mx, core_metrics, rotation=30, ha="right")
+        plt.ylabel("Metric Value")
+        plt.title(f"All Metrics Comparison | {title_prefix} | {gen_span}")
+        plt.grid(alpha=0.3)
+        plt.legend(loc="best", fontsize=9)
+        plt.tight_layout()
+        combined_path = os.path.join(output_plot_dir, "all_metrics_in_one.png")
+        plt.savefig(combined_path, dpi=220)
+        plt.close()
 
     for metric in core_metrics:
         vals = []

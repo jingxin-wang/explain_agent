@@ -28,16 +28,22 @@ _ATTRIBUTE_STOPWORDS = {
 }
 
 
-def _format_experiment_tag(user_top_pct, recommended_item_topk) -> str:
+def _format_user_top_pct_value(user_top_pct) -> str:
     try:
         pct_tag = str(user_top_pct).strip()
     except Exception:
         pct_tag = "100.0"
+    if re.fullmatch(r"\d+", pct_tag):
+        return f"{pct_tag}.0"
+    return pct_tag
+
+
+def _format_experiment_tag(user_top_pct, recommended_item_topk) -> str:
     try:
         topk_tag = str(int(recommended_item_topk))
     except Exception:
         topk_tag = "10"
-    return f"{pct_tag}+top{topk_tag}"
+    return f"top{topk_tag}"
 
 
 def _with_dataset_subdir(path: str, dataset: str, user_top_pct=None, recommended_item_topk=None) -> str:
@@ -56,23 +62,24 @@ def _with_dataset_subdir(path: str, dataset: str, user_top_pct=None, recommended
                     return p
                 return candidate
 
+            pct_tag = _format_user_top_pct_value(user_top_pct) if user_top_pct is not None else "100.0"
             exp_tag = _format_experiment_tag(user_top_pct, recommended_item_topk)
             if (
                 tail == dataset
                 or tail.startswith(dataset + "/")
                 and (
-                    tail == f"{dataset}/{exp_tag}"
-                    or tail.startswith(f"{dataset}/{exp_tag}/")
+                    tail == f"{dataset}/{pct_tag}/{exp_tag}"
+                    or tail.startswith(f"{dataset}/{pct_tag}/{exp_tag}/")
                 )
             ):
                 return p
             if tail == dataset or tail.startswith(dataset + "/"):
                 after_dataset = tail[len(dataset):].lstrip("/")
-                candidate = f"{root}{dataset}/{exp_tag}"
+                candidate = f"{root}{dataset}/{pct_tag}/{exp_tag}"
                 if after_dataset:
                     candidate += f"/{after_dataset}"
             else:
-                candidate = f"{root}{dataset}/{exp_tag}/{tail}"
+                candidate = f"{root}{dataset}/{pct_tag}/{exp_tag}/{tail}"
             if os.path.exists(p) and (not os.path.exists(candidate)):
                 return p
             return candidate
@@ -107,14 +114,17 @@ def _apply_dataset_paths(args):
             )
 
 
-def _resolve_recommendation_file(path: str, dataset: str) -> str:
+def _resolve_recommendation_file(path: str, dataset: str, recommended_item_topk: int, rec_model: str = "sasrec") -> str:
     candidates = []
     if path:
         candidates.append(path)
+    topk_tag = str(int(recommended_item_topk))
     candidates.extend([
-        os.path.join("data", dataset, f"{dataset}_top10.txt"),
-        os.path.join("data", dataset, f"{dataset.lower()}_top10.txt"),
-        os.path.join("data", dataset, "top10.txt"),
+        os.path.join("data", dataset, f"{dataset}_{rec_model}_top{topk_tag}.txt"),
+        os.path.join("data", dataset, f"{dataset}_top{topk_tag}.txt"),
+        os.path.join("data", dataset, f"{dataset.lower()}_{rec_model}_top{topk_tag}.txt"),
+        os.path.join("data", dataset, f"{dataset.lower()}_top{topk_tag}.txt"),
+        os.path.join("data", dataset, f"top{topk_tag}.txt"),
     ])
     seen = set()
     for candidate in candidates:
@@ -1930,10 +1940,10 @@ if __name__ == '__main__':
     # 元数据与评论
     parser.add_argument('--meta_item_path', type=str, default='data/meta_item.csv')
     parser.add_argument('--review_path', type=str, default='data/review.csv')
-    parser.add_argument('--recommendation_file', type=str, default='data/top10.txt',
+    parser.add_argument('--recommendation_file', type=str, default='',
                         help='推荐结果文件；若存在，则直接按被保留用户的推荐物品集合处理，优先于 item_top_pct')
     parser.add_argument('--recommended_item_topk', type=int, default=10,
-                        help='推荐文件存在时，仅保留前多少个推荐物品用于特征提取；最大为 10')
+                        help='推荐文件存在时，仅保留前多少个推荐物品用于特征提取')
 
     # Top 百分比控制（核心改动）
     parser.add_argument('--user_top_pct', type=float, default=100.0,
@@ -2010,7 +2020,11 @@ if __name__ == '__main__':
 
     args = parser.parse_args()
     _apply_dataset_paths(args)
-    args.recommendation_file = _resolve_recommendation_file(args.recommendation_file, args.dataset)
+    args.recommendation_file = _resolve_recommendation_file(
+        args.recommendation_file,
+        args.dataset,
+        args.recommended_item_topk,
+    )
     if args.num_workers < 1:
         raise ValueError('--num_workers must be >= 1')
 

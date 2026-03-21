@@ -177,13 +177,13 @@ def main() -> None:
     dataset = os.environ.get("DATASET", "Video_Games")
     user_top_pct = _format_user_top_pct(os.environ.get("USER_TOP_PCT", "1"))
     recommended_item_topk = os.environ.get("RECOMMENDED_ITEM_TOPK", "2")
-    tag = os.environ.get("TAG", f"{user_top_pct}+top{recommended_item_topk}")
+    tag = os.environ.get("TAG", f"top{recommended_item_topk}")
     mode = os.environ.get("ANALYZE_MODE", "gold").strip().lower()
 
     if mode == "gold":
         output_dir = os.environ.get(
             "GOLD_OUTPUT_DIR",
-            os.path.join(script_dir, "outputs", dataset, "pseudo-gold", tag),
+            os.path.join(script_dir, "outputs", dataset, user_top_pct, "pseudo-gold", tag),
         )
         _analyze_gold(dataset, tag, os.path.normpath(output_dir))
         return
@@ -191,7 +191,7 @@ def main() -> None:
     if mode == "explain":
         output_dir = os.environ.get(
             "EXPLAIN_OUTPUT_DIR",
-            os.path.join(script_dir, "outputs", dataset, tag, "ours"),
+            os.path.join(script_dir, "outputs", dataset, user_top_pct, tag, "ours"),
         )
         _analyze_explain(dataset, tag, os.path.normpath(output_dir))
         return

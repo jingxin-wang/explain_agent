@@ -96,7 +96,7 @@ def main():
         os.path.join(script_dir, "..", "LLaMA-Factory", "data", dataset),
     )
 
-    exp_tag = f"{user_top_pct}+top{recommended_item_topk}"
+    exp_tag = f"top{recommended_item_topk}"
     output_dir = os.path.normpath(output_root)
     if exp_tag not in output_dir.replace("\\", "/").split("/"):
         output_dir = os.path.join(output_dir, exp_tag)

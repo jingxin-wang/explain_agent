@@ -16,10 +16,10 @@ PYTHON_BIN="${PYTHON_BIN:-python}"
 ANALYSIS_PYTHON_BIN="${ANALYSIS_PYTHON_BIN:-python}"
 
 DATASET="${DATASET:-Video_Games}"
-RECOMMENDATION_FILE="${RECOMMENDATION_FILE:-$SCRIPT_DIR/data/$DATASET/${DATASET}_top10.txt}"
+RECOMMENDATION_FILE="${RECOMMENDATION_FILE:-}"
 USER_TOP_PCT="${USER_TOP_PCT:-1}"
 SUBSET_STRATEGY="${SUBSET_STRATEGY:-hybrid}"
-RECOMMENDED_ITEM_TOPK="${RECOMMENDED_ITEM_TOPK:-2}"
+RECOMMENDED_ITEM_TOPK="${RECOMMENDED_ITEM_TOPK:-5}"
 TARGET_KINDS="${TARGET_KINDS:-history_only user_interest item_feature joint}"
 PROMPT_TYPE="${PROMPT_TYPE:-specialized}"
 NUM_GENERATIONS="${NUM_GENERATIONS:-5}"
@@ -44,9 +44,15 @@ SELECTOR_VLLM_MAX_NEW_TOKENS="${SELECTOR_VLLM_MAX_NEW_TOKENS:-64}"
 SELECTOR_VLLM_BATCH_SIZE="${SELECTOR_VLLM_BATCH_SIZE:-256}"
 
 MODEL_ROOT="${MODEL_ROOT:-$LLAMA_FACTORY_DIR/models/explain_agent}"
-EXPLAIN_OUTPUT_ROOT="${EXPLAIN_OUTPUT_ROOT:-$SCRIPT_DIR/outputs/$DATASET}"
+BASE_MODEL_PATH="${BASE_MODEL_PATH:-}"
+HISTORY_ONLY_MODEL_PATH="${HISTORY_ONLY_MODEL_PATH:-}"
+USER_INTEREST_MODEL_PATH="${USER_INTEREST_MODEL_PATH:-}"
+ITEM_FEATURE_MODEL_PATH="${ITEM_FEATURE_MODEL_PATH:-}"
+JOINT_MODEL_PATH="${JOINT_MODEL_PATH:-}"
+EXPLAIN_OUTPUT_ROOT="${EXPLAIN_OUTPUT_ROOT:-}"
 EXPLAIN_OUTPUT_NAME="${EXPLAIN_OUTPUT_NAME:-ours}"
 STAGES="${STAGES:-prepare-routing explain merge analyze}"
+USE_ROUTING="${USE_ROUTING:-1}"
 
 # shellcheck source=/dev/null
 source "$MULTI_RUN_HELPER"
@@ -57,7 +63,7 @@ if multi_run_maybe_expand \
   DATASET USER_TOP_PCT RECOMMENDED_ITEM_TOPK \
   SELECTED_INTEREST_TOPK EMBEDDING_CANDIDATE_POOL \
   NUM_GENERATIONS MAX_HISTORY_ITEMS MAX_USER_INTEREST_CHARS \
-  MAX_ITEM_FEATURE_CHARS TAG EXPLAIN_OUTPUT_NAME; then
+  MAX_ITEM_FEATURE_CHARS TAG; then
   exit 0
 fi
 
@@ -75,7 +81,9 @@ format_user_top_pct() {
 
 
 USER_TOP_PCT_TAG="$(format_user_top_pct "$USER_TOP_PCT")"
-TAG="${TAG:-${USER_TOP_PCT_TAG}+top${RECOMMENDED_ITEM_TOPK}}"
+TAG="${TAG:-top${RECOMMENDED_ITEM_TOPK}}"
+RECOMMENDATION_FILE="${RECOMMENDATION_FILE:-$SCRIPT_DIR/data/$DATASET/top${RECOMMENDED_ITEM_TOPK}.txt}"
+EXPLAIN_OUTPUT_ROOT="${EXPLAIN_OUTPUT_ROOT:-$SCRIPT_DIR/outputs/$DATASET/$USER_TOP_PCT_TAG}"
 MODULE6_EXPLAIN_ANALYSIS_DIR="${MODULE6_EXPLAIN_ANALYSIS_DIR:-$EXPLAIN_OUTPUT_ROOT/$TAG/$EXPLAIN_OUTPUT_NAME/analysis}"
 
 stage_efficiency_init "$MODULE6_EXPLAIN_ANALYSIS_DIR" "module6-explain"
@@ -90,6 +98,8 @@ stage_efficiency_add_metadata "num_generations" "$NUM_GENERATIONS"
 stage_efficiency_add_metadata "explain_output_root" "$EXPLAIN_OUTPUT_ROOT"
 stage_efficiency_add_metadata "explain_output_name" "$EXPLAIN_OUTPUT_NAME"
 stage_efficiency_add_metadata "recommendation_file" "$RECOMMENDATION_FILE"
+stage_efficiency_add_metadata "base_model_path" "$BASE_MODEL_PATH"
+stage_efficiency_add_metadata "use_routing" "$USE_ROUTING"
 
 
 target_kind_dirname() {
@@ -126,6 +136,46 @@ require_dir() {
     echo "required directory not found: $path" >&2
     exit 1
   fi
+}
+
+
+resolve_text_model_path_for_kind() {
+  local target_kind="$1"
+  case "$target_kind" in
+    history_only|history-only)
+      if [[ -n "$HISTORY_ONLY_MODEL_PATH" ]]; then
+        printf '%s' "$HISTORY_ONLY_MODEL_PATH"
+        return 0
+      fi
+      ;;
+    user_interest)
+      if [[ -n "$USER_INTEREST_MODEL_PATH" ]]; then
+        printf '%s' "$USER_INTEREST_MODEL_PATH"
+        return 0
+      fi
+      ;;
+    item_feature)
+      if [[ -n "$ITEM_FEATURE_MODEL_PATH" ]]; then
+        printf '%s' "$ITEM_FEATURE_MODEL_PATH"
+        return 0
+      fi
+      ;;
+    joint)
+      if [[ -n "$JOINT_MODEL_PATH" ]]; then
+        printf '%s' "$JOINT_MODEL_PATH"
+        return 0
+      fi
+      ;;
+  esac
+
+  if [[ -n "$BASE_MODEL_PATH" ]]; then
+    printf '%s' "$BASE_MODEL_PATH"
+    return 0
+  fi
+
+  local target_dirname
+  target_dirname="$(target_kind_dirname "$target_kind")"
+  printf '%s' "${MODEL_ROOT}/${target_dirname}/${DATASET}/${USER_TOP_PCT_TAG}/${TAG}/merged"
 }
 
 
@@ -173,24 +223,33 @@ run_explain_for_kind() {
   local main_script
   main_script="$(main_script_for_kind "$target_kind")"
 
-  local merged_model_dir="${MODEL_ROOT}/${target_dirname}/${DATASET}/${TAG}/merged"
+  local text_model_path
+  text_model_path="$(resolve_text_model_path_for_kind "$target_kind")"
   local final_output_dir="${EXPLAIN_OUTPUT_ROOT}/${TAG}/${EXPLAIN_OUTPUT_NAME}"
   local temp_root_dir="${final_output_dir}/tmp"
   local temp_output_dir="${temp_root_dir}/${target_dirname}"
-  local routing_dir="${final_output_dir}/routing"
-  local allowed_pairs_file="${routing_dir}/${target_kind}_pairs.csv"
-  local allowed_pair_count
-  allowed_pair_count="$(count_allowed_pairs "$allowed_pairs_file")"
-  if [[ "$allowed_pair_count" -eq 0 ]]; then
-    rm -rf "$temp_output_dir"
-    echo "[Skip] ${target_kind}: no routed samples in ${allowed_pairs_file}"
-    return 0
+  local allowed_pairs_file=""
+  if [[ "$USE_ROUTING" == "1" ]]; then
+    local routing_dir="${final_output_dir}/routing"
+    allowed_pairs_file="${routing_dir}/${target_kind}_pairs.csv"
+    local allowed_pair_count
+    allowed_pair_count="$(count_allowed_pairs "$allowed_pairs_file")"
+    if [[ "$allowed_pair_count" -eq 0 ]]; then
+      rm -rf "$temp_output_dir"
+      echo "[Skip] ${target_kind}: no routed samples in ${allowed_pairs_file}"
+      return 0
+    fi
+    echo "[Routing] ${target_kind}: allowed_pairs=${allowed_pair_count}"
+  else
+    echo "[Routing Disabled] ${target_kind}: using all pairs from ${RECOMMENDATION_FILE}"
   fi
-  require_dir "$merged_model_dir"
+  if [[ -z "$BASE_MODEL_PATH" && -z "$HISTORY_ONLY_MODEL_PATH" && -z "$USER_INTEREST_MODEL_PATH" && -z "$ITEM_FEATURE_MODEL_PATH" && -z "$JOINT_MODEL_PATH" ]]; then
+    require_dir "$text_model_path"
+  fi
   mkdir -p "$final_output_dir"
   mkdir -p "$temp_root_dir"
   rm -rf "$temp_output_dir"
-  echo "[Routing] ${target_kind}: allowed_pairs=${allowed_pair_count}"
+  echo "[Model] ${target_kind}: ${text_model_path}"
 
   local common_args=(
     --dataset "$DATASET"
@@ -201,15 +260,17 @@ run_explain_for_kind() {
     --prompt_type "$PROMPT_TYPE"
     --num_generations "$NUM_GENERATIONS"
     --text_infer_backend vllm
-    --vllm_model_path "$merged_model_dir"
+    --vllm_model_path "$text_model_path"
     --vllm_gpu_memory_utilization "$VLLM_GPU_MEMORY_UTILIZATION"
     --vllm_max_model_len "$VLLM_MAX_MODEL_LEN"
     --vllm_max_num_seqs "$VLLM_MAX_NUM_SEQS"
     --vllm_max_new_tokens "$VLLM_MAX_NEW_TOKENS"
     --vllm_batch_size "$VLLM_BATCH_SIZE"
     --output_dir "$temp_output_dir"
-    --allowed_pairs_file "$allowed_pairs_file"
   )
+  if [[ -n "$allowed_pairs_file" ]]; then
+    common_args+=(--allowed_pairs_file "$allowed_pairs_file")
+  fi
   if [[ -n "$MAX_HISTORY_ITEMS" ]]; then
     common_args+=(--max_history_items "$MAX_HISTORY_ITEMS")
   fi
@@ -273,9 +334,15 @@ echo "recommended_item_topk=$RECOMMENDED_ITEM_TOPK"
 echo "target_kinds=$TARGET_KINDS"
 echo "tag=$TAG"
 echo "model_root=$MODEL_ROOT"
+echo "base_model_path=${BASE_MODEL_PATH:-<merged-per-kind>}"
+echo "history_only_model_path=${HISTORY_ONLY_MODEL_PATH:-<auto>}"
+echo "user_interest_model_path=${USER_INTEREST_MODEL_PATH:-<auto>}"
+echo "item_feature_model_path=${ITEM_FEATURE_MODEL_PATH:-<auto>}"
+echo "joint_model_path=${JOINT_MODEL_PATH:-<auto>}"
 echo "explain_output_root=$EXPLAIN_OUTPUT_ROOT"
 echo "explain_output_name=$EXPLAIN_OUTPUT_NAME"
 echo "recommendation_file=$RECOMMENDATION_FILE"
+echo "use_routing=$USE_ROUTING"
 echo "interest_selector=$INTEREST_SELECTOR"
 echo "selector_vllm_model_path=$SELECTOR_VLLM_MODEL_PATH"
 echo "max_history_items=${MAX_HISTORY_ITEMS:-<script-default>}"
@@ -283,9 +350,11 @@ echo "stages=$STAGES"
 
 require_dir "$SCRIPT_DIR"
 require_dir "$LLAMA_FACTORY_DIR"
-require_dir "$MODEL_ROOT"
+if [[ -z "$BASE_MODEL_PATH" && -z "$HISTORY_ONLY_MODEL_PATH" && -z "$USER_INTEREST_MODEL_PATH" && -z "$ITEM_FEATURE_MODEL_PATH" && -z "$JOINT_MODEL_PATH" ]]; then
+  require_dir "$MODEL_ROOT"
+fi
 
-if contains_stage "prepare-routing"; then
+if [[ "$USE_ROUTING" == "1" ]] && contains_stage "prepare-routing"; then
   run_stage "prepare-routing" \
     env \
       DATASET="$DATASET" \
@@ -294,6 +363,9 @@ if contains_stage "prepare-routing"; then
       TAG="$TAG" \
       ROUTING_OUTPUT_DIR="$EXPLAIN_OUTPUT_ROOT/$TAG/$EXPLAIN_OUTPUT_NAME/routing" \
       "$ANALYSIS_PYTHON_BIN" "$SCRIPT_DIR/prepare_explain_routing.py"
+elif [[ "$USE_ROUTING" != "1" ]] && contains_stage "prepare-routing"; then
+  echo
+  echo "[Skip] prepare-routing: USE_ROUTING=$USE_ROUTING"
 fi
 
 if contains_stage "explain"; then

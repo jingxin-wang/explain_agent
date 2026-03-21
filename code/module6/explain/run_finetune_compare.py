@@ -78,7 +78,7 @@ def main():
     parser.add_argument("--subset_tag", type=str, default="1+1")
     parser.add_argument("--model_spec", action="append", default=[], help="label=/abs/model/path")
     parser.add_argument("--user_top_pct", type=float, default=100.0)
-    parser.add_argument("--recommended_item_topk", type=int, default=10)
+    parser.add_argument("--recommended_item_topk", type=int, default=5)
     parser.add_argument("--subset_strategy", type=str, default="hybrid", choices=["range", "spread", "hybrid"])
     parser.add_argument("--batch_size", type=int, default=200)
     parser.add_argument("--num_generations", type=int, default=1)

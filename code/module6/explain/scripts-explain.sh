@@ -39,9 +39,15 @@ SELECTOR_VLLM_MAX_NEW_TOKENS="${SELECTOR_VLLM_MAX_NEW_TOKENS:-64}"
 SELECTOR_VLLM_BATCH_SIZE="${SELECTOR_VLLM_BATCH_SIZE:-256}"
 
 MODEL_ROOT="${MODEL_ROOT:-$LLAMA_FACTORY_DIR/models/explain_agent}"
+BASE_MODEL_PATH="${BASE_MODEL_PATH:-}"
+HISTORY_ONLY_MODEL_PATH="${HISTORY_ONLY_MODEL_PATH:-}"
+USER_INTEREST_MODEL_PATH="${USER_INTEREST_MODEL_PATH:-}"
+ITEM_FEATURE_MODEL_PATH="${ITEM_FEATURE_MODEL_PATH:-}"
+JOINT_MODEL_PATH="${JOINT_MODEL_PATH:-}"
 EXPLAIN_OUTPUT_ROOT="${EXPLAIN_OUTPUT_ROOT:-$SCRIPT_DIR/outputs/$DATASET}"
 EXPLAIN_OUTPUT_NAME="${EXPLAIN_OUTPUT_NAME:-ours}"
 STAGES="${STAGES:-explain}"
+USE_ROUTING="${USE_ROUTING:-1}"
 
 format_user_top_pct() {
   local value="$1"
@@ -94,6 +100,46 @@ require_dir() {
 }
 
 
+resolve_text_model_path_for_kind() {
+  local target_kind="$1"
+  case "$target_kind" in
+    history_only|history-only)
+      if [[ -n "$HISTORY_ONLY_MODEL_PATH" ]]; then
+        printf '%s' "$HISTORY_ONLY_MODEL_PATH"
+        return 0
+      fi
+      ;;
+    user_interest)
+      if [[ -n "$USER_INTEREST_MODEL_PATH" ]]; then
+        printf '%s' "$USER_INTEREST_MODEL_PATH"
+        return 0
+      fi
+      ;;
+    item_feature)
+      if [[ -n "$ITEM_FEATURE_MODEL_PATH" ]]; then
+        printf '%s' "$ITEM_FEATURE_MODEL_PATH"
+        return 0
+      fi
+      ;;
+    joint)
+      if [[ -n "$JOINT_MODEL_PATH" ]]; then
+        printf '%s' "$JOINT_MODEL_PATH"
+        return 0
+      fi
+      ;;
+  esac
+
+  if [[ -n "$BASE_MODEL_PATH" ]]; then
+    printf '%s' "$BASE_MODEL_PATH"
+    return 0
+  fi
+
+  local target_dirname
+  target_dirname="$(target_kind_dirname "$target_kind")"
+  printf '%s' "${MODEL_ROOT}/${target_dirname}/${DATASET}/${TAG}/merged"
+}
+
+
 count_allowed_pairs() {
   local path="$1"
   if [[ ! -f "$path" ]]; then
@@ -138,25 +184,32 @@ run_explain_for_kind() {
   local main_script
   main_script="$(main_script_for_kind "$target_kind")"
 
-  local merged_model_dir="${MODEL_ROOT}/${target_dirname}/${DATASET}/${TAG}/merged"
+  local text_model_path
+  text_model_path="$(resolve_text_model_path_for_kind "$target_kind")"
   local final_output_dir="${EXPLAIN_OUTPUT_ROOT}/${TAG}/${EXPLAIN_OUTPUT_NAME}"
   local temp_root_dir="${final_output_dir}/tmp"
   local temp_output_dir="${temp_root_dir}/${target_dirname}"
-  local routing_dir="${final_output_dir}/routing"
-  local allowed_pairs_file="${routing_dir}/${target_kind}_pairs.csv"
-  local allowed_pair_count
-  allowed_pair_count="$(count_allowed_pairs "$allowed_pairs_file")"
-  if [[ "$allowed_pair_count" -eq 0 ]]; then
-    rm -rf "$temp_output_dir"
-    echo "[Skip] ${target_kind}: no routed samples in ${allowed_pairs_file}"
-    return 0
+  local allowed_pairs_file=""
+  if [[ "$USE_ROUTING" == "1" ]]; then
+    local routing_dir="${final_output_dir}/routing"
+    allowed_pairs_file="${routing_dir}/${target_kind}_pairs.csv"
+    local allowed_pair_count
+    allowed_pair_count="$(count_allowed_pairs "$allowed_pairs_file")"
+    if [[ "$allowed_pair_count" -eq 0 ]]; then
+      rm -rf "$temp_output_dir"
+      echo "[Skip] ${target_kind}: no routed samples in ${allowed_pairs_file}"
+      return 0
+    fi
+    echo "[Routing] ${target_kind}: allowed_pairs=${allowed_pair_count}"
+  else
+    echo "[Routing Disabled] ${target_kind}: using all pairs from recommendation file"
   fi
-  require_dir "$merged_model_dir"
+  if [[ -z "$BASE_MODEL_PATH" && -z "$HISTORY_ONLY_MODEL_PATH" && -z "$USER_INTEREST_MODEL_PATH" && -z "$ITEM_FEATURE_MODEL_PATH" && -z "$JOINT_MODEL_PATH" ]]; then
+    require_dir "$text_model_path"
+  fi
   mkdir -p "$final_output_dir"
   mkdir -p "$temp_root_dir"
   rm -rf "$temp_output_dir"
-  echo "[Routing] ${target_kind}: allowed_pairs=${allowed_pair_count}"
-
   local common_args=(
     --dataset "$DATASET"
     --user_top_pct "$USER_TOP_PCT"
@@ -165,15 +218,17 @@ run_explain_for_kind() {
     --prompt_type "$PROMPT_TYPE"
     --num_generations "$NUM_GENERATIONS"
     --text_infer_backend vllm
-    --vllm_model_path "$merged_model_dir"
+    --vllm_model_path "$text_model_path"
     --vllm_gpu_memory_utilization "$VLLM_GPU_MEMORY_UTILIZATION"
     --vllm_max_model_len "$VLLM_MAX_MODEL_LEN"
     --vllm_max_num_seqs "$VLLM_MAX_NUM_SEQS"
     --vllm_max_new_tokens "$VLLM_MAX_NEW_TOKENS"
     --vllm_batch_size "$VLLM_BATCH_SIZE"
     --output_dir "$temp_output_dir"
-    --allowed_pairs_file "$allowed_pairs_file"
   )
+  if [[ -n "$allowed_pairs_file" ]]; then
+    common_args+=(--allowed_pairs_file "$allowed_pairs_file")
+  fi
   if [[ -n "$MAX_HISTORY_ITEMS" ]]; then
     common_args+=(--max_history_items "$MAX_HISTORY_ITEMS")
   fi
@@ -234,6 +289,7 @@ echo "recommended_item_topk=$RECOMMENDED_ITEM_TOPK"
 echo "target_kinds=$TARGET_KINDS"
 echo "tag=$TAG"
 echo "model_root=$MODEL_ROOT"
+echo "base_model_path=${BASE_MODEL_PATH:-<merged-per-kind>}"
 echo "explain_output_root=$EXPLAIN_OUTPUT_ROOT"
 echo "explain_output_name=$EXPLAIN_OUTPUT_NAME"
 echo "interest_selector=$INTEREST_SELECTOR"
@@ -243,7 +299,9 @@ echo "stages=$STAGES"
 
 require_dir "$SCRIPT_DIR"
 require_dir "$LLAMA_FACTORY_DIR"
-require_dir "$MODEL_ROOT"
+if [[ -z "$BASE_MODEL_PATH" && -z "$HISTORY_ONLY_MODEL_PATH" && -z "$USER_INTEREST_MODEL_PATH" && -z "$ITEM_FEATURE_MODEL_PATH" && -z "$JOINT_MODEL_PATH" ]]; then
+  require_dir "$MODEL_ROOT"
+fi
 
 if contains_stage "explain"; then
   run_stage "prepare-routing" \
