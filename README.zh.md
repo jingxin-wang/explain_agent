@@ -1,4 +1,4 @@
-# explain_agent
+# EviXRec
 
 这份 README 主要是给使用者看的上手说明，建议第一次使用仓库时从上往下顺着看一遍；后面的“参数手册”更适合在你需要改单个参数时当作查询表来用。
 
@@ -579,11 +579,11 @@ bash shell/module6-evaluate.sh
 
 ### 1. 先选数据集
 
-仓库当前已经有多个预处理后的数据集，例如 `Video_Games`、`Office_Products`、`Movies_and_TV`、`Industrial_and_Scientific`、`TripAdvisor`、`Yelp`。
+仓库当前已经有多个预处理后的数据集，例如 `Industrial_and_Scientific`、`Video_Games`、`Office_Products`、`Movies_and_TV`、`TripAdvisor`、`Yelp`。
 
 - 通过 `DATASET=<name>` 切换数据集
 - 只有在预处理阶段才需要关心 `DATASET_TYPE`
-- Amazon 子集例如 `Video_Games`、`Office_Products`、`Movies_and_TV`、`Industrial_and_Scientific` 都应使用 `DATASET_TYPE=amazon`
+- Amazon 子集例如 `Industrial_and_Scientific`、`Video_Games`、`Office_Products`、`Movies_and_TV` 都应使用 `DATASET_TYPE=amazon`
 
 ### 2. 按顺序运行完整流程
 

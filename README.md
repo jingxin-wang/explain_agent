@@ -1,4 +1,4 @@
-# explain_agent
+# EviXRec
 
 Chinese version: [`README.zh.md`](/home/jingxin-wang/paper/explain_agent/README.zh.md)
 
