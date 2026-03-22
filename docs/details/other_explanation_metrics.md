@@ -281,3 +281,164 @@ USR = 唯一解释条数 / 解释总条数
 2. Li L, Zhang Y, Chen L. [Generate Neural Template Explanations for Recommendation](https://yongfeng.me/attach/li-cikm2020.pdf). CIKM 2020.
 3. Li L, Zhang Y, Chen L. Personalized Prompt Learning for Explainable Recommendation. TOIS 2023.
 4. Ariza-Casabona A, Boratto L, Salamó M. [A Comparative Analysis of Text-Based Explainable Recommender Systems](https://hdl.handle.net/11584/431011). RecSys 2024.
+
+## 13. 论文中的消融实验设计
+
+当前阶段建议先固定一个主数据集，把全部指标与全部消融做透，再扩展到更多数据集。现阶段默认以 `TripAdvisor` 作为主数据集模板，后续其他数据集沿用同一套设置。
+
+### 13.1 消融维度
+
+1. 是否微调
+
+```bash
+DATASET=TripAdvisor USER_TOP_PCT=0.01 \
+MODELS_CSV="w-o-finetune/no-finetune,w-o-finetune/pseudo-finetune" \
+bash shell/module6-evaluate.sh
+```
+
+2. 不同上下文
+
+```bash
+DATASET=TripAdvisor USER_TOP_PCT=0.01 \
+MODELS_CSV="w-o-context/history-only,w-o-context/user-interest,w-o-context/item-feature,w-o-context/joint" \
+bash shell/module6-evaluate.sh
+```
+
+3. 是否使用兴趣选择
+
+```bash
+DATASET=TripAdvisor USER_TOP_PCT=0.01 \
+MODELS_CSV="w-o-selector/no-selector,w-o-selector/embedding_llm_selector" \
+bash shell/module6-evaluate.sh
+```
+
+4. 是否使用路由
+
+```bash
+DATASET=TripAdvisor USER_TOP_PCT=0.01 \
+MODELS_CSV="w-o-routing/no-routing,w-o-routing/with-routing" \
+bash shell/module6-evaluate.sh
+```
+
+5. 是否使用重排
+
+```bash
+DATASET=TripAdvisor USER_TOP_PCT=0.01 \
+MODELS_CSV="w-o-rerank/no-rerank,w-o-rerank/with-rerank" \
+bash shell/module6-evaluate.sh
+```
+
+### 13.2 论文中的实验目的
+
+这 5 组消融分别回答以下问题：
+
+- 微调是否显著提升解释质量
+- 不同证据上下文对解释生成的贡献是否一致
+- 兴趣选择模块是否能提升用户兴趣与目标物品之间的匹配性
+- 路由机制是否能让样本进入更合适的 prompt / model 分支
+- 重排机制是否能提升最终解释的相关性与稳定性
+
+从论文呈现上看，这 5 组实验应当被组织为 5 个独立的 ablation block，而不是混成一个大杂表。其中，`context` 组是四路比较，其余 4 组是成对比较。
+
+### 13.3 数据集范围
+
+建议采用“两步走”：
+
+1. 先完成单数据集主实验  
+   当前优先固定 `TripAdvisor`，把 5 组消融和 5 类指标全部跑通、汇总并分析清楚。
+
+2. 再扩展到更多数据集  
+   当主数据集上的实验口径稳定后，再复制同一模板到：
+   `Yelp`、`Movies_and_TV`、`Video_Games`、`Office_Products`、`Industrial_and_Scientific`。
+
+带 `copy` 的目录不建议纳入最终论文主表，只用于开发或中间检查，避免结果来源不一致。
+
+### 13.4 数据规模控制原则
+
+为了保证不同消融设置之间可比，论文中需要明确说明以下控制变量保持一致：
+
+- `USER_TOP_PCT`
+- `RECOMMENDED_ITEM_TOPK`
+- `TARGET_KINDS`
+- `METRIC_GROUPS`
+- `MAX_HISTORY_ITEMS`
+- `NUM_GENERATIONS`
+- 评测时使用的 `MAX_SAMPLES`
+
+当前更推荐采用“单数据集先打透，再扩规模”的两阶段评测：
+
+1. `pilot` 阶段  
+   先只在主数据集上跑一个较小规模版本，例如固定 `MAX_SAMPLES=200`，用于快速筛查趋势、检查脚本和统一表头。
+
+2. `final` 阶段  
+   在主数据集上把结果跑稳后，再统一扩大样本规模；等主结论稳定后，再迁移到其他数据集。
+
+如果不同数据集最终采用了不同的 `MAX_SAMPLES`，则必须在论文中明确写出原因，例如“由于评测成本限制，对大规模数据集采用固定样本数采样评测”。
+
+### 13.5 建议的论文表格组织方式
+
+建议不要把 5 组消融全部塞进一张表。当前单数据集阶段更适合的方式是：
+
+1. 主表先放单数据集完整结果  
+   当前主数据集建议先保留完整代表性指标：`lexical`、`semantic`、`llm`、`other`、`mismatch` 各选几项核心指标，先把口径跑顺。
+
+2. 每组消融单独成表  
+   例如：
+   - Table X: Ablation on finetuning
+   - Table Y: Ablation on context types
+   - Table Z: Ablation on interest selection
+   - Table A: Ablation on routing
+   - Table B: Ablation on reranking
+
+3. 细粒度完整指标放附录  
+   等扩展到多数据集后，再把 `lexical / semantic / llm / other / mismatch` 的全量结果放到 appendix 或补充材料。
+
+### 13.6 建议在正文中强调的指标
+
+如果论文正文篇幅有限，建议优先展示下列几类指标：
+
+- `semantic`：反映语义接近程度
+- `llm`：反映整体主观质量
+- `FMR / FP / FR`：反映解释与目标证据的一致性
+- `FHR / D-FHR`：反映幻觉问题
+- `Distinct-1 / Distinct-2 / USR`：反映多样性
+
+其中：
+
+- `semantic` 和 `llm` 更适合作为主结果
+- `FHR / D-FHR` 适合突出“是否幻觉”
+- `Distinct` 与 `USR` 适合说明模型没有生成高度模板化的解释
+
+### 13.7 论文中的结果分析口径
+
+建议在写结果分析时统一采用下面的叙述顺序：
+
+1. 先说总体趋势  
+   例如某模块是否在大多数数据集上稳定提升。
+
+2. 再说提升体现在哪类指标  
+   例如提升主要体现在语义质量、特征对齐还是幻觉控制。
+
+3. 最后解释为什么  
+   例如 routing 帮助模型根据证据充分性选择不同 prompt，interest selection 降低了无关兴趣点对生成的干扰，rerank 则提高了候选解释与目标物品的一致性。
+
+### 13.8 可直接写进论文的方法描述
+
+可在实验设置部分写成：
+
+```text
+We first conduct a focused ablation study on TripAdvisor to fully examine the metric behavior of the proposed explanation framework. The ablations cover five component groups, including finetuning, context type, interest selection, routing, and reranking. All settings are evaluated under the same dataset split, user filtering ratio, recommendation cutoff, generation configuration, and evaluation protocol. After verifying the metric trends on this primary dataset, we extend the same protocol to additional datasets.
+```
+
+也可在中文版本中写成：
+
+```text
+为分析各模块对解释生成质量的贡献，本文先在 TripAdvisor 数据集上开展聚焦式消融实验，分别考察微调、上下文类型、兴趣选择、路由机制和重排机制的作用。为保证可比性，所有消融实验在相同的数据划分、用户筛选比例、推荐截断阈值、生成配置与评测协议下进行。在该主数据集上确认指标趋势后，再将同一评测协议扩展到其他数据集。
+```
+
+### 13.9 建议在论文中单独说明的注意事项
+
+- `context` 消融是四路比较，不应和其余二元消融混为同一分析粒度
+- `routing` 的作用前提是不同样本在用户兴趣和物品特征证据覆盖上存在差异，因此分析时最好结合各分支样本占比一起解释
+- `other` 指标中的特征相关指标依赖 `item-feature` 证据自动抽取的特征词，属于工程近似版本，论文中应明确说明
+- 如果某些数据集在路由后几乎只落入 `joint` 或 `item-feature` 分支，那么 routing 的增益可能会较小，这应在分析中如实报告

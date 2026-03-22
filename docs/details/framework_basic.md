@@ -10,7 +10,7 @@
 
 ### 模块1：推荐模块
 
-数据集：Amazon Industrial & Scientific（现在仅有这一个数据集，后续可拓展至更大规模的数据集，例如Amazon Video Games、Office Products、Movies & TV、Yelp以及TripAdvisor）
+数据集：当前建议先固定一个主数据集把整套解释评测流程跑通。若按现有解释实验目录与结果组织，优先建议使用 `TripAdvisor` 作为主实验数据集；在该数据集上把全部指标与消融结论理清后，再扩展到 Amazon Video Games、Office Products、Movies & TV、Yelp 以及 Industrial & Scientific。
 
 推荐模型：MF、SASRec
 

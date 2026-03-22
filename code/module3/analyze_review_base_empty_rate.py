@@ -379,7 +379,7 @@ def main():
 ## Summary
 
 - Dataset: `{dataset}`
-- Experiment tag: `{output_tag}`
+- Experiment tag: `{output_pct_tag}`
 - Items analyzed: `{total}`
 - `base_features` empty rate: `{base_empty / total:.2%}`
 - `vision_candidates` empty rate: `{vision_empty / total:.2%}`
