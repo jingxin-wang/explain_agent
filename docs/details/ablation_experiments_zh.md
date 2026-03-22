@@ -1,6 +1,19 @@
 # 消融实验设计
 本文件改为“先固定一个主数据集，把全部指标和全部消融跑清楚，再扩展到多数据集统一汇总”的工作方式。当前建议先以 `Industrial_and_Scientific` 作为主实验数据集，把 `lexical`、`semantic`、`llm`、`other`、`mismatch` 五类指标全部打通；后续如果结论稳定，再按同一模板扩展到 `Video_Games`、`Office_Products`、`Movies_and_TV`、`Yelp`、`Industrial_and_Scientific`。
-整体表格风格按“`USER_TOP_PCT` 分小节、数据集合并在同一张表、设置在左、指标在右”的方式组织，便于直接横向比较不同数据集上的消融趋势。
+整体表格风格按“按规模小节展示、数据集合并在同一张表、设置在左、指标在右”的方式组织，便于直接横向比较不同数据集上的消融趋势。
+
+## 规模定义
+
+下面这张表用于记录不同数据集下 `Small / Medium / Large / Extra-Large` 与真实 `USER_TOP_PCT` 的对应关系。由于不同数据集的划分方式可能不同，所以把映射表单独放在文档前面统一维护。
+
+| 数据集 | Small | Medium | Large | Extra-Large |
+|---|---|---|---|---|
+| `Industrial_and_Scientific` | `0.5` |  |  |  |
+| `Video_Games` |  |  |  |  |
+| `Office_Products` |  |  |  |  |
+| `Movies_and_TV` |  |  |  |  |
+| `Yelp` |  |  |  |  |
+
 ## 1. 当前阶段目标
 当前阶段只解决一件事：先在一个主数据集上把实验口径固定下来，再把同一模板扩展到多数据集。
 建议的完成标准：
@@ -8,13 +21,13 @@
 - 5 类指标全部有结果：`lexical`、`semantic`、`llm`、`other`、`mismatch`
 - 每个指标都明确“越大越好”还是“越小越好”
 - 每张汇总表的列名、模型名、目录名保持一致
-- 至少先完成一个稳定规模，例如 `USER_TOP_PCT=0.01`
+- 至少先完成一个稳定规模，例如 `Small`
 ## 2. 数据规模规划
-这里的“数据量”优先指 `USER_TOP_PCT`。当前阶段不追求多规模并行，先固定一个规模把流程跑顺。
-| 阶段 | USER_TOP_PCT | 目的 |
+这里的“数据量”优先指文档里的规模标签。当前阶段不追求多规模并行，先固定一个规模把流程跑顺。具体命令里仍可保留真实 `USER_TOP_PCT` 数值。
+| 阶段 | 规模 | 目的 |
 |---|---|---|
-| 主实验阶段 | `0.01` | 先把一个数据集上的全部指标与全部消融跑完整 |
-| 扩展阶段 | `0.05` / `0.1` / `1.0` | 在主结论稳定后再验证规模扩展是否保持趋势 |
+| 主实验阶段 | `Small` | 先把一个数据集上的全部指标与全部消融跑完整 |
+| 扩展阶段 | `Medium` / `Large` / `Extra-Large` | 在主结论稳定后再验证规模扩展是否保持趋势 |
 ## 3. 指标口径
 ### 3.1 当前采用全量指标
 本文件中的模板统一按结果 `csv` 的全量字段填写，不再只保留代表性指标。
@@ -23,7 +36,7 @@
 - `llm`: `Relevance`, `Coherence`, `Faithfulness`, `Plausibility`, `Helpfulness`, `Overall`
 - `other`: `Distinct-1`, `Distinct-2`, `USR`, `FMR`, `FCR`, `DIV`, `FP`, `FR`, `FHR`, `D-FHR`
 - `mismatch`: `count_mismatch`, `count_match`, `mismatch_rate`, `match_rate`, `avg_explain_chars`, `avg_explain_words`
-其中 `count_total` 不再单独作为一列展示，而是合并到 `USER_TOP_PCT` 小标题中，记为例如 `USER_TOP_PCT = 0.01（xxx）`。当前先保留为空，待实验跑完后再回填括号内的样本数。
+其中 `count_total` 不再单独作为一列展示，而是合并到规模小标题中，记为例如 `规模 = Small（xxx）`。当前先保留为空，待实验跑完后再回填括号内的样本数。
 ### 3.2 指标方向速查
 | 指标 | 方向 |
 |---|---|
@@ -82,8 +95,8 @@ MODELS_CSV="w-o-rerank/no-rerank,w-o-rerank/with-rerank" \
 bash shell/module6-evaluate.sh
 ```
 ## 6. 多数据集消融总表模板
-第 6 节统一改为按 `USER_TOP_PCT` 分小节展示。在每个 `USER_TOP_PCT` 下，5 组消融分别列出，且每张表把全部数据集合并在一起，便于直接观察不同数据集上的消融一致性。
-<h3>USER_TOP_PCT = 0.01</h3>
+第 6 节统一改为按规模分小节展示。在每个规模下，5 组消融分别列出，且每张表把全部数据集合并在一起，便于直接观察不同数据集上的消融一致性。
+<h3>规模 = Small</h3>
 <h4>6.1 是否微调</h4>
 <h5>lexical</h5>
 <table>
@@ -844,7 +857,7 @@ bash shell/module6-evaluate.sh
     <tr><td style="text-align:left;"><code>with-rerank</code></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td></tr>
   </tbody>
 </table>
-<h3>USER_TOP_PCT = 0.05</h3>
+<h3>规模 = Medium</h3>
 <h4>6.1 是否微调</h4>
 <h5>lexical</h5>
 <table>
@@ -1605,7 +1618,7 @@ bash shell/module6-evaluate.sh
     <tr><td style="text-align:left;"><code>with-rerank</code></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td></tr>
   </tbody>
 </table>
-<h3>USER_TOP_PCT = 0.1</h3>
+<h3>规模 = Large</h3>
 <h4>6.1 是否微调</h4>
 <h5>lexical</h5>
 <table>
@@ -2366,7 +2379,7 @@ bash shell/module6-evaluate.sh
     <tr><td style="text-align:left;"><code>with-rerank</code></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td></tr>
   </tbody>
 </table>
-<h3>USER_TOP_PCT = 1.0</h3>
+<h3>规模 = Extra-Large</h3>
 <h4>6.1 是否微调</h4>
 <h5>lexical</h5>
 <table>
@@ -3131,8 +3144,8 @@ bash shell/module6-evaluate.sh
 <p>当 <code>Industrial_and_Scientific</code> 上的指标口径稳定后，再扩展到其他数据集。扩展时不要改表头、不要改消融分组、不要改指标口径，只替换：</p>
 <ul>
   <li><code>DATASET</code></li>
-  <li><code>USER_TOP_PCT</code></li>
+  <li>规模标签</li>
   <li>结果目录</li>
   <li>必要的数据集特定说明</li>
 </ul>
-<p>如果已经进入多数据集阶段，就直接在对应的 <code>USER_TOP_PCT</code> 小节下回填同一张表，不再为每个数据集单独开标题。</p>
+<p>如果已经进入多数据集阶段，就直接在对应的规模小节下回填同一张表，不再为每个数据集单独开标题。</p>

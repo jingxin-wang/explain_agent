@@ -1,6 +1,19 @@
 # Ablation Study Design
 This file now follows a workflow of first fixing one primary dataset, running all metrics and all ablations end to end, and then extending to a unified multi-dataset summary. The current recommendation is to use `Industrial_and_Scientific` as the primary dataset, fully covering the five metric groups `lexical`, `semantic`, `llm`, `other`, and `mismatch`; once the conclusions are stable, the same template can be extended to `Video_Games`, `Office_Products`, `Movies_and_TV`, `Yelp`, and `Industrial_and_Scientific`.
-The overall table layout is organized by `USER_TOP_PCT` subsection, with all datasets combined in one table, settings on the left, and metrics on the right, so that ablation trends can be compared horizontally across datasets.
+The overall table layout is organized by scale subsections, with all datasets combined in one table, settings on the left, and metrics on the right, so that ablation trends can be compared horizontally across datasets.
+
+## Scale Definition
+
+The scale labels below are dataset-specific aliases for concrete `USER_TOP_PCT` settings. Since the exact thresholds may differ across datasets, this mapping table is defined explicitly at the front of the document.
+
+| Dataset | Small | Medium | Large | Extra-Large |
+|---|---|---|---|---|
+| `Industrial_and_Scientific` | `0.5` |  |  |  |
+| `Video_Games` |  |  |  |  |
+| `Office_Products` |  |  |  |  |
+| `Movies_and_TV` |  |  |  |  |
+| `Yelp` |  |  |  |  |
+
 ## 1. Current Stage Goal
 At the current stage, we focus on one thing only: first fix the experimental protocol on one primary dataset, and then extend the same template to multiple datasets.
 Suggested completion criteria:
@@ -8,13 +21,13 @@ Suggested completion criteria:
 - All 5 metric categories have results: `lexical`, `semantic`, `llm`, `other`, and `mismatch`
 - Each metric clearly indicates whether larger or smaller values are better
 - Column names, model names, and directory names remain consistent across all summary tables
-- At least one stable scale is completed first, for example `USER_TOP_PCT=0.01`
+- At least one stable scale is completed first, for example the `Small` scale
 ## 2. Data Scale Plan
-Here, “data scale” primarily refers to `USER_TOP_PCT`. At the current stage, the goal is not to run multiple scales in parallel, but to first stabilize the full pipeline at one scale.
-| Stage | USER_TOP_PCT | Purpose |
+Here, “data scale” primarily refers to the table-level scale label. At the current stage, the goal is not to run multiple scales in parallel, but to first stabilize the full pipeline at one scale. Concrete `USER_TOP_PCT` values can still be kept in run commands when needed.
+| Stage | Scale | Purpose |
 |---|---|---|
-| Main experiment stage | `0.01` | First complete all metrics and all ablations on one dataset |
-| Expansion stage | `0.05` / `0.1` / `1.0` | After the main conclusions are stable, verify whether the trends remain consistent under scale expansion |
+| Main experiment stage | `Small` | First complete all metrics and all ablations on one dataset |
+| Expansion stage | `Medium` / `Large` / `Extra-Large` | After the main conclusions are stable, verify whether the trends remain consistent under scale expansion |
 ## 3. Metric Scope
 ### 3.1 Full Metric Set Used in This Version
 The templates in this file are filled according to the full set of fields in the result `csv`, rather than keeping only representative metrics.
@@ -23,7 +36,7 @@ The templates in this file are filled according to the full set of fields in the
 - `llm`: `Relevance`, `Coherence`, `Faithfulness`, `Plausibility`, `Helpfulness`, `Overall`
 - `other`: `Distinct-1`, `Distinct-2`, `USR`, `FMR`, `FCR`, `DIV`, `FP`, `FR`, `FHR`, `D-FHR`
 - `mismatch`: `count_mismatch`, `count_match`, `mismatch_rate`, `match_rate`, `avg_explain_chars`, `avg_explain_words`
-Here, `count_total` is no longer shown as a separate column. Instead, it is folded into the `USER_TOP_PCT` subsection title, for example `USER_TOP_PCT = 0.01 (xxx)`. It is currently left blank and can be filled with the sample count after the experiments finish.
+Here, `count_total` is no longer shown as a separate column. Instead, it is folded into the scale subsection title, for example `Scale = Small (xxx)`. It is currently left blank and can be filled with the sample count after the experiments finish.
 ### 3.2 Metric Direction Quick Reference
 | Metric | Direction |
 |---|---|
@@ -82,8 +95,8 @@ MODELS_CSV="w-o-rerank/no-rerank,w-o-rerank/with-rerank" \
 bash shell/module6-evaluate.sh
 ```
 ## 6. Multi-Dataset Ablation Summary Templates
-Section 6 is uniformly organized by `USER_TOP_PCT` subsections. Under each `USER_TOP_PCT`, the five ablation groups are listed separately, and each table merges all datasets together, making it easier to directly compare whether ablation trends are consistent across datasets.
-<h3>USER_TOP_PCT = 0.01</h3>
+Section 6 is uniformly organized by scale subsections. Under each scale, the five ablation groups are listed separately, and each table merges all datasets together, making it easier to directly compare whether ablation trends are consistent across datasets.
+<h3>Scale = Small</h3>
 <h4>6.1 Finetuning</h4>
 <h5>lexical</h5>
 <table>
@@ -844,7 +857,7 @@ Section 6 is uniformly organized by `USER_TOP_PCT` subsections. Under each `USER
     <tr><td style="text-align:left;"><code>with-rerank</code></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td></tr>
   </tbody>
 </table>
-<h3>USER_TOP_PCT = 0.05</h3>
+<h3>Scale = Medium</h3>
 <h4>6.1 Finetuning</h4>
 <h5>lexical</h5>
 <table>
@@ -1605,7 +1618,7 @@ Section 6 is uniformly organized by `USER_TOP_PCT` subsections. Under each `USER
     <tr><td style="text-align:left;"><code>with-rerank</code></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td></tr>
   </tbody>
 </table>
-<h3>USER_TOP_PCT = 0.1</h3>
+<h3>Scale = Large</h3>
 <h4>6.1 Finetuning</h4>
 <h5>lexical</h5>
 <table>
@@ -2366,7 +2379,7 @@ Section 6 is uniformly organized by `USER_TOP_PCT` subsections. Under each `USER
     <tr><td style="text-align:left;"><code>with-rerank</code></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td></tr>
   </tbody>
 </table>
-<h3>USER_TOP_PCT = 1.0</h3>
+<h3>Scale = Extra-Large</h3>
 <h4>6.1 Finetuning</h4>
 <h5>lexical</h5>
 <table>
@@ -3131,8 +3144,8 @@ Section 6 is uniformly organized by `USER_TOP_PCT` subsections. Under each `USER
 <p>After the metric protocol has become stable on <code>Industrial_and_Scientific</code>, it can then be extended to other datasets. During extension, do not change the table headers, ablation groups, or metric definitions. Only replace:</p>
 <ul>
   <li><code>DATASET</code></li>
-  <li><code>USER_TOP_PCT</code></li>
+  <li>scale label</li>
   <li>result directories</li>
   <li>necessary dataset-specific notes</li>
 </ul>
-<p>If the work has already entered the multi-dataset stage, then fill results directly into the same table under the corresponding <code>USER_TOP_PCT</code> subsection, rather than creating separate top-level headings for each dataset.</p>
+<p>If the work has already entered the multi-dataset stage, then fill results directly into the same table under the corresponding scale subsection, rather than creating separate top-level headings for each dataset.</p>
