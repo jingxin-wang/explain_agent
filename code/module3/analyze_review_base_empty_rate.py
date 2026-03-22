@@ -163,6 +163,7 @@ def main():
     dataset = os.environ.get("DATASET", "Video_Games")
     user_top_pct = os.environ.get("USER_TOP_PCT", "1")
     recommended_item_topk = os.environ.get("RECOMMENDED_ITEM_TOPK", "2")
+    rec_model = os.environ.get("REC_MODEL", "sasrec")
     review_path = os.path.join(script_dir, "data", dataset, "review.csv")
 
     pct_tags = _candidate_pct_tags(user_top_pct)
@@ -171,9 +172,13 @@ def main():
     output_pct_tag = pct_tags[0]
     output_topk_tag = topk_tag
     path_candidates = [
-        os.path.join(script_dir, "output", dataset, pct_tag, topk_tag, "tmp", "review_base_mid_*.csv")
+        os.path.join(script_dir, "output", dataset, pct_tag, topk_tag, rec_model, "tmp", "review_base_mid_*.csv")
         for pct_tag in pct_tags
     ]
+    path_candidates.extend(
+        os.path.join(script_dir, "output", dataset, pct_tag, topk_tag, "tmp", "review_base_mid_*.csv")
+        for pct_tag in pct_tags
+    )
     path_candidates.extend(
         os.path.join(script_dir, "output", dataset, pct_tag, "tmp", "review_base_mid_*.csv")
         for pct_tag in pct_tags
@@ -187,7 +192,10 @@ def main():
             base_paths = cur_paths
             parts = cur_glob.split(os.sep)
             if parts[-2] == "tmp":
-                if len(parts) >= 5 and parts[-4] != dataset:
+                if len(parts) >= 6 and parts[-3] == rec_model:
+                    output_pct_tag = parts[-5]
+                    output_topk_tag = parts[-4] if parts[-4] != dataset else ""
+                elif len(parts) >= 5 and parts[-4] != dataset:
                     output_pct_tag = parts[-4]
                     output_topk_tag = parts[-3] if parts[-3] != dataset else ""
                 else:
@@ -203,6 +211,8 @@ def main():
         analysis_dir = os.path.join(analysis_dir, output_pct_tag)
     if output_topk_tag:
         analysis_dir = os.path.join(analysis_dir, output_topk_tag)
+    if base_paths and rec_model:
+        analysis_dir = os.path.join(analysis_dir, rec_model)
     analysis_dir = os.path.join(analysis_dir, "analysis")
     if not base_paths:
         searched = ", ".join(path_candidates)

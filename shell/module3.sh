@@ -19,7 +19,7 @@ VISION_MODEL_PATH="${VISION_MODEL_PATH:-Qwen/Qwen2.5-VL-7B-Instruct}"
 USER_TOP_PCT="${USER_TOP_PCT:-1}"
 SUBSET_STRATEGY="${SUBSET_STRATEGY:-hybrid}"
 RECOMMENDED_ITEM_TOPK="${RECOMMENDED_ITEM_TOPK:-2}"
-RECOMMENDATION_FILE="${RECOMMENDATION_FILE:-$SCRIPT_DIR/data/$DATASET/${DATASET}_${REC_MODEL}_top${RECOMMENDED_ITEM_TOPK}.txt}"
+RECOMMENDATION_FILE="${RECOMMENDATION_FILE:-$SCRIPT_DIR/data/$DATASET/$REC_MODEL/top${RECOMMENDED_ITEM_TOPK}.txt}"
 ITEM_REVIEW_MAX_SAMPLES="${ITEM_REVIEW_MAX_SAMPLES:-64}"
 ITEM_REVIEW_SAMPLE_STRATEGY="${ITEM_REVIEW_SAMPLE_STRATEGY:-spread}"
 STAGES="${STAGES:-review-base review-vision review-finalize image-vision image-finalize attribute combine analyze}"
@@ -75,7 +75,7 @@ format_user_top_pct() {
 
 
 USER_TOP_PCT_TAG="$(format_user_top_pct "$USER_TOP_PCT")"
-MODULE3_OUTPUT_DIR="$SCRIPT_DIR/output/$DATASET/$USER_TOP_PCT_TAG/top${RECOMMENDED_ITEM_TOPK}"
+MODULE3_OUTPUT_DIR="${MODULE3_OUTPUT_DIR:-$SCRIPT_DIR/output/$DATASET/$USER_TOP_PCT_TAG/top${RECOMMENDED_ITEM_TOPK}/$REC_MODEL}"
 MODULE3_TMP_DIR="$MODULE3_OUTPUT_DIR/tmp"
 MODULE3_ANALYSIS_DIR="${MODULE3_ANALYSIS_DIR:-$MODULE3_OUTPUT_DIR/analysis}"
 
@@ -167,7 +167,18 @@ run_stage() {
   echo "==================== ${stage_name} ===================="
   echo "dataset=${DATASET}"
   echo "time=$(date '+%F %T')"
-  stage_efficiency_run "$stage_name" "$PYTHON_BIN" main-small.py --recommendation_file "$RECOMMENDATION_FILE" "$@"
+  stage_efficiency_run \
+    "$stage_name" \
+    "$PYTHON_BIN" main-small.py \
+    --recommendation_file "$RECOMMENDATION_FILE" \
+    --review_feature_save_path_prefix "$MODULE3_OUTPUT_DIR/review_feature" \
+    --image_feature_save_path_prefix "$MODULE3_OUTPUT_DIR/image_feature" \
+    --review_base_mid_save_path_prefix "$MODULE3_TMP_DIR/review_base_mid" \
+    --review_vision_mid_save_path_prefix "$MODULE3_TMP_DIR/review_vision_mid" \
+    --image_vision_mid_save_path_prefix "$MODULE3_TMP_DIR/image_vision_mid" \
+    --text_attribute_feature_save_path "$MODULE3_OUTPUT_DIR/text_attribute_feature.csv" \
+    --num_attribute_feature_save_path "$MODULE3_OUTPUT_DIR/num_attribute_feature.csv" \
+    "$@"
   echo "finished ${stage_name} at $(date '+%F %T')"
 }
 
@@ -177,7 +188,7 @@ run_post_analysis() {
   echo "dataset=${DATASET}"
   echo "time=$(date '+%F %T')"
   stage_efficiency_run "post-analysis" \
-    env DATASET="$DATASET" USER_TOP_PCT="$USER_TOP_PCT" RECOMMENDED_ITEM_TOPK="$RECOMMENDED_ITEM_TOPK" \
+    env DATASET="$DATASET" USER_TOP_PCT="$USER_TOP_PCT" RECOMMENDED_ITEM_TOPK="$RECOMMENDED_ITEM_TOPK" REC_MODEL="$REC_MODEL" \
       "$ANALYSIS_PYTHON_BIN" "$SCRIPT_DIR/analyze_review_base_empty_rate.py"
   echo "finished post-analysis at $(date '+%F %T')"
 }

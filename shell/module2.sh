@@ -187,7 +187,14 @@ run_stage() {
   echo "==================== ${stage_name} ===================="
   echo "dataset=${DATASET}"
   echo "time=$(date '+%F %T')"
-  stage_efficiency_run "$stage_name" "$PYTHON_BIN" main-small.py "$@"
+  stage_efficiency_run \
+    "$stage_name" \
+    "$PYTHON_BIN" main-small.py \
+    --review_base_mid_save_path_prefix "$MODULE2_TMP_DIR/review_base_mid" \
+    --review_vision_mid_save_path_prefix "$MODULE2_TMP_DIR/review_vision_mid" \
+    --review_interest_save_path_prefix "$MODULE2_OUTPUT_DIR/review_interest" \
+    --user_interest_save_path_prefix "$MODULE2_OUTPUT_DIR/user_interest" \
+    "$@"
   echo "finished ${stage_name} at $(date '+%F %T')"
 }
 

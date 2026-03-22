@@ -4,6 +4,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MODULE1_ROOT="$ROOT_DIR/code/module1"
+MULTI_RUN_HELPER="$ROOT_DIR/shell/_multi_run.sh"
 STAGE_EFFICIENCY_HELPER="$ROOT_DIR/shell/_stage_efficiency.sh"
 PYTHON_BIN="${PYTHON_BIN:-python}"
 
@@ -33,6 +34,16 @@ PLOT_PYTHON_BIN="${PLOT_PYTHON_BIN:-$PYTHON_BIN}"
 PLOT_MPLCONFIGDIR="${PLOT_MPLCONFIGDIR:-/tmp/mpl_plot}"
 PLOT_OUTPUT_FILE="${PLOT_OUTPUT_FILE:-}"
 PLOT_BEST_OUTPUT_FILE="${PLOT_BEST_OUTPUT_FILE:-}"
+
+# shellcheck source=/dev/null
+source "$MULTI_RUN_HELPER"
+
+if multi_run_maybe_expand \
+  "$ROOT_DIR/shell/module1-rerank.sh" \
+  "bash shell/module1-rerank.sh" \
+  DATASET REC_MODEL USER_TOP_PCT RECOMMENDED_ITEM_TOPK FINAL_TOPK LLM_REFINE_TOPK; then
+  exit 0
+fi
 
 format_user_top_pct() {
   local value="$1"
@@ -81,20 +92,23 @@ fi
 
 USER_TOP_PCT_TAG="$(format_user_top_pct "$USER_TOP_PCT")"
 
-RECOMMENDATION_FILE="${RECOMMENDATION_FILE:-$ROOT_DIR/code/module1/SASRec/SASRec.pytorch/python/recommend/$DATASET/top${RECOMMENDED_ITEM_TOPK}.txt}"
-RECOMMENDATION_SCORE_FILE="${RECOMMENDATION_SCORE_FILE:-$ROOT_DIR/code/module1/SASRec/SASRec.pytorch/python/recommend/$DATASET/top${RECOMMENDED_ITEM_TOPK}_scores.csv}"
-RERANK_OUTPUT_DIR="${RERANK_OUTPUT_DIR:-$MODULE1_ROOT/output/$DATASET/$USER_TOP_PCT_TAG/rerank}"
+if [[ "$REC_MODEL" == "sasrec" ]]; then
+  RECOMMENDATION_FILE="${RECOMMENDATION_FILE:-$ROOT_DIR/code/module1/SASRec/SASRec.pytorch/python/recommend/$DATASET/$REC_MODEL/top${RECOMMENDED_ITEM_TOPK}.txt}"
+  RECOMMENDATION_SCORE_FILE="${RECOMMENDATION_SCORE_FILE:-$ROOT_DIR/code/module1/SASRec/SASRec.pytorch/python/recommend/$DATASET/$REC_MODEL/top${RECOMMENDED_ITEM_TOPK}_scores.csv}"
+else
+  RECOMMENDATION_FILE="${RECOMMENDATION_FILE:-$ROOT_DIR/code/module1/mf/recommend/$DATASET/top${RECOMMENDED_ITEM_TOPK}.txt}"
+  RECOMMENDATION_SCORE_FILE="${RECOMMENDATION_SCORE_FILE:-}"
+fi
+RERANK_OUTPUT_DIR="${RERANK_OUTPUT_DIR:-$MODULE1_ROOT/output/$DATASET/$REC_MODEL/$USER_TOP_PCT_TAG/rerank}"
 RERANK_BASENAME="${RERANK_BASENAME:-top${RECOMMENDED_ITEM_TOPK}_to_${FINAL_TOPK}}"
 RERANK_OUTPUT_FILE="${RERANK_OUTPUT_FILE:-$RERANK_OUTPUT_DIR/${RERANK_BASENAME}.txt}"
 DETAILS_OUTPUT_FILE="${DETAILS_OUTPUT_FILE:-$RERANK_OUTPUT_DIR/${RERANK_BASENAME}.csv}"
 METRICS_OUTPUT_FILE="${METRICS_OUTPUT_FILE:-$RERANK_OUTPUT_DIR/${RERANK_BASENAME}_metrics.json}"
 LLM_WEIGHT_SUMMARY_FILE="${LLM_WEIGHT_SUMMARY_FILE:-$RERANK_OUTPUT_DIR/${RERANK_BASENAME}_llm_weight_summary.csv}"
 
-PUBLISH_TO_MODULE3="${PUBLISH_TO_MODULE3:-0}"
 PUBLISH_TO_MODULE6="${PUBLISH_TO_MODULE6:-1}"
 PUBLISH_FULL_WITH_FALLBACK="${PUBLISH_FULL_WITH_FALLBACK:-0}"
-MODULE3_DATA_DIR="${MODULE3_DATA_DIR:-$ROOT_DIR/code/module3/data/$DATASET}"
-MODULE6_DATA_DIR="${MODULE6_DATA_DIR:-$ROOT_DIR/code/module6/explain/data/$DATASET}"
+MODULE6_DATA_DIR="${MODULE6_DATA_DIR:-$ROOT_DIR/code/module6/explain/data/$DATASET/$REC_MODEL}"
 
 # shellcheck source=/dev/null
 source "$STAGE_EFFICIENCY_HELPER"
@@ -352,14 +366,6 @@ print(f"[publish-merge] wrote base publish file to {base_output_file}")
 PY
     publish_source="$merged_publish_file"
     base_publish_source="$merged_base_publish_file"
-  fi
-
-  if [[ "$PUBLISH_TO_MODULE3" == "1" ]]; then
-    mkdir -p "$MODULE3_DATA_DIR"
-    cp "$publish_source" "$MODULE3_DATA_DIR/$target_name"
-    echo "[publish] copied to module3: $MODULE3_DATA_DIR/$target_name"
-    cp "$base_publish_source" "$MODULE3_DATA_DIR/$base_target_name"
-    echo "[publish] copied base to module3: $MODULE3_DATA_DIR/$base_target_name"
   fi
 
   if [[ "$PUBLISH_TO_MODULE6" == "1" ]]; then

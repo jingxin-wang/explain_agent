@@ -9,8 +9,11 @@
 - 根目录脚本：`shell/module1.sh`
 - 解释感知重排：`shell/module1-rerank.sh`
 - 通过 `REC_MODEL=sasrec` 或 `REC_MODEL=mf` 切换推荐器
-- 发布阶段会额外生成推荐器专属文件，例如 `Video_Games_sasrec_top10.txt`、`Video_Games_mf_top10.txt`
-- 默认别名 `Video_Games_top10.txt` 仍保留给 `SASRec`；如果希望 `MF` 也覆盖默认别名，可设置 `PUBLISH_AS_DEFAULT=1`
+- 推荐输出与发布结果统一按推荐器分目录组织，例如 `sasrec/top10.txt`、`sasrec/top10_scores.csv`、`mf/top10.txt`
+- 默认路径示例：
+  `code/module1/SASRec/SASRec.pytorch/python/recommend/<DATASET>/sasrec/top10.txt`
+  `code/module1/mf/recommend/<DATASET>/top10.txt`
+  `code/module3/data/<DATASET>/sasrec/top10.txt`
 
 ## 4. 解释感知重排
 

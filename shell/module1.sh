@@ -15,7 +15,7 @@ PYTHON_BIN="${PYTHON_BIN:-python}"
 DATASET="${DATASET:-Video_Games}"
 STAGES="${STAGES:-transfer train recommend publish}"
 REC_MODEL="${REC_MODEL:-sasrec}"
-RECOMMEND_DIR="$PYTHON_DIR/recommend/$DATASET"
+RECOMMEND_DIR=""
 
 INPUT_CSV="${INPUT_CSV:-$ROOT_DIR/code/module1/data/$DATASET/interact.csv}"
 OUTPUT_TXT="${OUTPUT_TXT:-$PYTHON_DIR/data/$DATASET.txt}"
@@ -136,6 +136,11 @@ update_topk_outputs() {
 
 
 REC_MODEL="$(normalize_rec_model "$REC_MODEL")"
+if [[ "$REC_MODEL" == "sasrec" ]]; then
+  RECOMMEND_DIR="${RECOMMEND_DIR:-$PYTHON_DIR/recommend/$DATASET/$REC_MODEL}"
+else
+  RECOMMEND_DIR="${RECOMMEND_DIR:-$MF_ROOT/recommend/$DATASET}"
+fi
 MF_OUTPUT_DIR="${MF_OUTPUT_DIR:-$MF_ROOT/output/${DATASET}_${TRAIN_DIR}}"
 
 if [[ -z "${STATE_DICT_PATH:-}" ]]; then
@@ -389,12 +394,13 @@ run_publish_impl() {
   fi
 
   if [[ "$PUBLISH_TO_MODULE3" == "1" ]]; then
-    mkdir -p "$MODULE3_DATA_DIR"
-    cp "$source_file" "$MODULE3_DATA_DIR/${DATASET}_${REC_MODEL}_top${TOPK}.txt"
-    echo "[publish] copied to module3: $MODULE3_DATA_DIR/${DATASET}_${REC_MODEL}_top${TOPK}.txt"
+    local module3_model_dir="$MODULE3_DATA_DIR/$REC_MODEL"
+    mkdir -p "$module3_model_dir"
+    cp "$source_file" "$module3_model_dir/top${TOPK}.txt"
+    echo "[publish] copied to module3: $module3_model_dir/top${TOPK}.txt"
     if [[ -n "$RECOMMEND_SCORE_OUTPUT_FILE" && -f "$RECOMMEND_SCORE_OUTPUT_FILE" ]]; then
-      cp "$RECOMMEND_SCORE_OUTPUT_FILE" "$MODULE3_DATA_DIR/${DATASET}_${REC_MODEL}_top${TOPK}_scores.csv"
-      echo "[publish] copied score file to module3: $MODULE3_DATA_DIR/${DATASET}_${REC_MODEL}_top${TOPK}_scores.csv"
+      cp "$RECOMMEND_SCORE_OUTPUT_FILE" "$module3_model_dir/top${TOPK}_scores.csv"
+      echo "[publish] copied score file to module3: $module3_model_dir/top${TOPK}_scores.csv"
     fi
   fi
 

@@ -60,6 +60,12 @@ def save_checkpoint(
     )
 
 
+def format_log_metric(value: float) -> str:
+    if isinstance(value, float) and math.isnan(value):
+        return ""
+    return f"{value:.6f}"
+
+
 def train(args: argparse.Namespace) -> None:
     ensure_dir(args.output_dir)
     write_args(args.output_dir, args)
@@ -188,13 +194,12 @@ def train(args: argparse.Namespace) -> None:
                         },
                     )
 
-            log_f.write(
-                f"{epoch}\t{avg_epoch_loss:.6f}\t{valid_ndcg:.6f}\t{valid_hr:.6f}\t"
-                f"{test_ndcg:.6f}\t{test_hr:.6f}\t{valid_users}\n"
-            )
-            log_f.flush()
-
             if should_eval:
+                log_f.write(
+                    f"{epoch}\t{avg_epoch_loss:.6f}\t{format_log_metric(valid_ndcg)}\t{format_log_metric(valid_hr)}\t"
+                    f"{format_log_metric(test_ndcg)}\t{format_log_metric(test_hr)}\t{valid_users}\n"
+                )
+                log_f.flush()
                 print(
                     "epoch=%d loss=%.6f valid_ndcg=%.4f valid_hr=%.4f test_ndcg=%.4f test_hr=%.4f"
                     % (epoch, avg_epoch_loss, valid_ndcg, valid_hr, test_ndcg, test_hr)

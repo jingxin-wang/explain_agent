@@ -1047,8 +1047,7 @@ def combine_user_interest_file(args):
         exploded_df.to_csv(review_points_save_path, index=False)
         print(f"[COMBINE] saved review_interest points: {review_points_save_path} | rows={len(exploded_df)}")
 
-    tmp_path = _with_dataset_subdir('output/tmp', args.dataset, args.user_top_pct)
-    tmp_path = os.path.join(tmp_path, '')
+    tmp_path = os.path.join(os.path.dirname(args.review_base_mid_save_path_prefix), '')
     os.makedirs(tmp_path, exist_ok=True)
     for _, _, file_path in review_chain:
         dest_path = f'{tmp_path}{os.path.basename(file_path)}'

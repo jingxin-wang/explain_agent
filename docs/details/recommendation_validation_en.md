@@ -58,6 +58,7 @@ Results are organized under the following four scales:
 - `0.01`
 - `0.05`
 - `0.1`
+- `0.5`
 - `1.0`
 
 ## 4. Recommendation Result Table Template
@@ -206,6 +207,66 @@ Results are organized under the following four scales:
     <tr><td style="text-align:left;"><code>NDCG@5</code></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td></tr>
     <tr><td style="text-align:left;"><code>NDCG@10</code></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td></tr>
     <tr><td style="text-align:left;"><code>MRR@10</code></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td></tr>
+    <tr><td rowspan="6" style="text-align:center;">Video_Games</td><td style="text-align:left;"><code>HR@1</code></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td></tr>
+    <tr><td style="text-align:left;"><code>HR@5</code></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td></tr>
+    <tr><td style="text-align:left;"><code>HR@10</code></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td></tr>
+    <tr><td style="text-align:left;"><code>NDCG@5</code></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td></tr>
+    <tr><td style="text-align:left;"><code>NDCG@10</code></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td></tr>
+    <tr><td style="text-align:left;"><code>MRR@10</code></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td></tr>
+    <tr><td rowspan="6" style="text-align:center;">Office_Products</td><td style="text-align:left;"><code>HR@1</code></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td></tr>
+    <tr><td style="text-align:left;"><code>HR@5</code></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td></tr>
+    <tr><td style="text-align:left;"><code>HR@10</code></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td></tr>
+    <tr><td style="text-align:left;"><code>NDCG@5</code></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td></tr>
+    <tr><td style="text-align:left;"><code>NDCG@10</code></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td></tr>
+    <tr><td style="text-align:left;"><code>MRR@10</code></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td></tr>
+    <tr><td rowspan="6" style="text-align:center;">Movies_and_TV</td><td style="text-align:left;"><code>HR@1</code></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td></tr>
+    <tr><td style="text-align:left;"><code>HR@5</code></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td></tr>
+    <tr><td style="text-align:left;"><code>HR@10</code></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td></tr>
+    <tr><td style="text-align:left;"><code>NDCG@5</code></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td></tr>
+    <tr><td style="text-align:left;"><code>NDCG@10</code></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td></tr>
+    <tr><td style="text-align:left;"><code>MRR@10</code></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td></tr>
+    <tr><td rowspan="6" style="text-align:center;">TripAdvisor</td><td style="text-align:left;"><code>HR@1</code></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td></tr>
+    <tr><td style="text-align:left;"><code>HR@5</code></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td></tr>
+    <tr><td style="text-align:left;"><code>HR@10</code></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td></tr>
+    <tr><td style="text-align:left;"><code>NDCG@5</code></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td></tr>
+    <tr><td style="text-align:left;"><code>NDCG@10</code></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td></tr>
+    <tr><td style="text-align:left;"><code>MRR@10</code></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td></tr>
+    <tr><td rowspan="6" style="text-align:center;">Yelp</td><td style="text-align:left;"><code>HR@1</code></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td></tr>
+    <tr><td style="text-align:left;"><code>HR@5</code></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td></tr>
+    <tr><td style="text-align:left;"><code>HR@10</code></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td></tr>
+    <tr><td style="text-align:left;"><code>NDCG@5</code></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td></tr>
+    <tr><td style="text-align:left;"><code>NDCG@10</code></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td></tr>
+    <tr><td style="text-align:left;"><code>MRR@10</code></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td></tr>
+  </tbody>
+</table>
+
+#### USER_TOP_PCT = 0.5
+
+<table>
+  <thead>
+    <tr>
+      <th rowspan="2" style="text-align:center;">Datasets</th>
+      <th rowspan="2" style="text-align:center;">Metric</th>
+      <th colspan="3" style="text-align:center;">MF</th>
+      <th colspan="3" style="text-align:center;">SASRec</th>
+      <th rowspan="2" style="text-align:center;">▲%</th>
+    </tr>
+    <tr>
+      <th style="text-align:center;"><code>Vanilla</code></th>
+      <th style="text-align:center;"><code>Candidate-Cut</code></th>
+      <th style="text-align:center;"><code>EviXRec</code></th>
+      <th style="text-align:center;"><code>Vanilla</code></th>
+      <th style="text-align:center;"><code>Candidate-Cut</code></th>
+      <th style="text-align:center;"><code>EviXRec</code></th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr><td rowspan="6" style="text-align:center;">Industrial_and_Scientific</td><td style="text-align:left;"><code>HR@1</code></td><td style="text-align:center;"><u>0.0294</u></td><td style="text-align:center;"><u>0.0294</u></td><td style="text-align:center;"><u>0.0294</u> (w=0.0)</td><td style="text-align:center;">0.0882</td><td style="text-align:center;">0.0882</td><td style="text-align:center;"><strong>0.1176</strong> (w=0.4)</td><td style="text-align:center;">33.33%</td></tr>
+    <tr><td style="text-align:left;"><code>HR@5</code></td><td style="text-align:center;">0.1471</td><td style="text-align:center;">0.1471</td><td style="text-align:center;"><u>0.1765</u> (w=0.0)</td><td style="text-align:center;">0.2353</td><td style="text-align:center;">0.2353</td><td style="text-align:center;"><strong>0.2647</strong> (w=0.2)</td><td style="text-align:center;">12.50%</td></tr>
+    <tr><td style="text-align:left;"><code>HR@10</code></td><td style="text-align:center;">0.1765</td><td style="text-align:center;">0.1765</td><td style="text-align:center;"><u>0.2353</u> (w=1.0)</td><td style="text-align:center;">0.2647</td><td style="text-align:center;">0.2647</td><td style="text-align:center;"><strong>0.3235</strong> (w=0.3)</td><td style="text-align:center;">22.22%</td></tr>
+    <tr><td style="text-align:left;"><code>NDCG@5</code></td><td style="text-align:center;">0.0939</td><td style="text-align:center;">0.0939</td><td style="text-align:center;"><u>0.0977</u> (w=0.0)</td><td style="text-align:center;">0.1772</td><td style="text-align:center;">0.1772</td><td style="text-align:center;"><strong>0.2033</strong> (w=0.2)</td><td style="text-align:center;">14.73%</td></tr>
+    <tr><td style="text-align:left;"><code>NDCG@10</code></td><td style="text-align:center;">0.1037</td><td style="text-align:center;">0.1037</td><td style="text-align:center;"><u>0.1118</u> (w=1.0)</td><td style="text-align:center;">0.1860</td><td style="text-align:center;">0.1860</td><td style="text-align:center;"><strong>0.2288</strong> (w=0.3)</td><td style="text-align:center;">23.01%</td></tr>
+    <tr><td style="text-align:left;"><code>MRR@10</code></td><td style="text-align:center;"><u>0.0802</u></td><td style="text-align:center;"><u>0.0802</u></td><td style="text-align:center;">0.0734 (w=1.0)</td><td style="text-align:center;">0.1601</td><td style="text-align:center;">0.1601</td><td style="text-align:center;"><strong>0.1991</strong> (w=0.3)</td><td style="text-align:center;">24.36%</td></tr>
     <tr><td rowspan="6" style="text-align:center;">Video_Games</td><td style="text-align:left;"><code>HR@1</code></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td></tr>
     <tr><td style="text-align:left;"><code>HR@5</code></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td></tr>
     <tr><td style="text-align:left;"><code>HR@10</code></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td><td style="text-align:center;"></td></tr>

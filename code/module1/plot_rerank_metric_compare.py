@@ -116,6 +116,16 @@ def _infer_topks_from_metrics_path(metrics_path: str) -> tuple[int | None, int |
 
 
 def _default_direct_file(dataset: str, rec_model: str, final_topk: int) -> str:
+    if rec_model == "mf":
+        return os.path.join(
+            REPO_ROOT,
+            "code",
+            "module1",
+            "mf",
+            "recommend",
+            dataset,
+            f"top{final_topk}.txt",
+        )
     return os.path.join(
         REPO_ROOT,
         "code",
@@ -125,11 +135,22 @@ def _default_direct_file(dataset: str, rec_model: str, final_topk: int) -> str:
         "python",
         "recommend",
         dataset,
+        rec_model,
         f"top{final_topk}.txt",
     )
 
 
 def _default_candidate_file(dataset: str, rec_model: str, recall_topk: int) -> str:
+    if rec_model == "mf":
+        return os.path.join(
+            REPO_ROOT,
+            "code",
+            "module1",
+            "mf",
+            "recommend",
+            dataset,
+            f"top{recall_topk}.txt",
+        )
     return os.path.join(
         REPO_ROOT,
         "code",
@@ -139,6 +160,7 @@ def _default_candidate_file(dataset: str, rec_model: str, recall_topk: int) -> s
         "python",
         "recommend",
         dataset,
+        rec_model,
         f"top{recall_topk}.txt",
     )
 
@@ -310,9 +332,9 @@ def _render_weight_line_chart(
         direct_y = float(direct_metrics[metric_key])
         base_y = float(recall_base_metrics[metric_key])
 
-        ax.plot(xs, ys, marker="o", linewidth=2.0, color="#C75C5C", label=f"Recall{recall_topk}-Rerank{final_topk}")
-        ax.axhline(direct_y, linestyle="--", linewidth=1.5, color="#6C8EAD", label=f"Direct-{final_topk}")
-        ax.axhline(base_y, linestyle="-.", linewidth=1.5, color="#E4B363", label=f"Recall{recall_topk}-Base{final_topk}")
+        ax.plot(xs, ys, marker="o", linewidth=2.0, color="#C75C5C", label="EviXRec")
+        ax.axhline(direct_y, linestyle="--", linewidth=1.5, color="#6C8EAD", label="Vanilla")
+        ax.axhline(base_y, linestyle="-.", linewidth=1.5, color="#E4B363", label="Candidate-Cut")
         ax.set_xlabel("LLM Weight")
         ax.set_ylabel(metric_label)
         ax.grid(True, linestyle="--", alpha=0.25)
@@ -335,7 +357,7 @@ def _render_weight_line_chart(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Plot Direct-K / RecallN-BaseK / RecallN-RerankK comparisons.")
+    parser = argparse.ArgumentParser(description="Plot Vanilla / Candidate-Cut / EviXRec comparisons.")
     parser.add_argument("--dataset", default="Office_Products")
     parser.add_argument("--rec_model", default="sasrec")
     parser.add_argument("--user_top_pct", default="0.1")
@@ -348,17 +370,17 @@ def main() -> None:
     parser.add_argument(
         "--candidate_file",
         default="",
-        help="Candidate recommendation file for RecallN-BaseK. If omitted, infer from rerank_metrics_file.",
+        help="Candidate-Cut recommendation file. If omitted, infer from rerank_metrics_file.",
     )
     parser.add_argument(
         "--rerank_metrics_file",
         default="code/module1/output/Office_Products/rerank/Office_Products_evidence_top50_to_5_llm_scorefix_top5_metrics_good.json",
-        help="Rerank metric json whose after-metrics represent RecallN-RerankK.",
+        help="Rerank metric json whose after-metrics represent EviXRec.",
     )
     parser.add_argument(
         "--direct_metrics_output",
         default="",
-        help="Where to save computed Direct-K metrics. If omitted, save under the rerank file's analysis directory.",
+        help="Where to save computed Vanilla metrics. If omitted, save under the rerank file's analysis directory.",
     )
     parser.add_argument(
         "--output",
@@ -385,7 +407,7 @@ def main() -> None:
         "--limit_to_interest_users",
         action="store_true",
         default=True,
-        help="Filter Direct-5 and Recall50-Base5 to the same interested-user subset as rerank.",
+        help="Filter Vanilla and Candidate-Cut to the same interested-user subset as rerank.",
     )
     args = parser.parse_args()
 
@@ -395,7 +417,7 @@ def main() -> None:
     recall_topk = inferred_recall_topk or max(final_topk, 50)
     direct_file = os.path.abspath(args.direct_file) if args.direct_file else _default_direct_file(args.dataset, args.rec_model, final_topk)
     candidate_file = os.path.abspath(args.candidate_file) if args.candidate_file else _default_candidate_file(args.dataset, args.rec_model, recall_topk)
-    title = args.title or f"Direct-{final_topk} vs Recall{recall_topk}-Base{final_topk} vs Recall{recall_topk}-Rerank{final_topk}"
+    title = args.title or "Vanilla vs Candidate-Cut vs EviXRec"
 
     direct_rec_map = _read_recommendation_map(direct_file)
     candidate_rec_map = _read_recommendation_map(candidate_file)
@@ -432,20 +454,20 @@ def main() -> None:
         if not base.endswith(weight_tag):
             output_path = f"{base}{weight_tag}{ext}"
     base_groups = [
-        (f"Direct-{final_topk}", direct_metrics),
-        (f"Recall{recall_topk}-Base{final_topk}", recall_base_metrics),
+        ("Vanilla", direct_metrics),
+        ("Candidate-Cut", recall_base_metrics),
     ]
 
     if args.llm_weight:
         if args.llm_weight == "best" and selected_weight:
             title = f"{title} (best {args.best_by} @ w={selected_weight})"
-        groups = base_groups + [(f"Recall{recall_topk}-Rerank{final_topk}", recall50_rerank_metrics)]
+        groups = base_groups + [("EviXRec", recall50_rerank_metrics)]
         _render_compare_figure(groups, title, output_path)
         print(f"[Output] saved plot to {output_path}")
     else:
         all_rerank_metrics = _resolve_all_rerank_metrics(rerank_metric)
         if len(all_rerank_metrics) == 1:
-            groups = base_groups + [(f"Recall{recall_topk}-Rerank{final_topk}", all_rerank_metrics[0][1])]
+            groups = base_groups + [("EviXRec", all_rerank_metrics[0][1])]
             _render_compare_figure(groups, title, output_path)
             print(f"[Output] saved plot to {output_path}")
         else:
