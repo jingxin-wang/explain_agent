@@ -101,12 +101,11 @@ def main():
     if exp_tag not in output_dir.replace("\\", "/").split("/"):
         output_dir = os.path.join(output_dir, exp_tag)
 
-    slug = _dataset_slug(dataset)
     file_map = {
-        "history_only": os.path.join(output_dir, f"explain_history_only_{slug}.json"),
-        "user_interest": os.path.join(output_dir, f"explain_user_interest_{slug}.json"),
-        "item_feature": os.path.join(output_dir, f"explain_item_feature_{slug}.json"),
-        "joint": os.path.join(output_dir, f"explain_user_interest_and_item_feature_{slug}.json"),
+        "history_only": os.path.join(output_dir, "history-only.json"),
+        "user_interest": os.path.join(output_dir, "user-interest.json"),
+        "item_feature": os.path.join(output_dir, "item-feature.json"),
+        "joint": os.path.join(output_dir, "user-interest-and-item-feature.json"),
     }
 
     counts = {name: _read_count(path) for name, path in file_map.items()}
@@ -141,6 +140,14 @@ def main():
             f"- `user_interest`: {counts['user_interest']} samples. These keep only cases with usable user-interest evidence.",
             f"- `item_feature`: {counts['item_feature']} samples. These keep only cases with usable item-feature evidence.",
             f"- `joint`: {counts['joint']} samples. These keep only cases where both user-interest and item-feature evidence are available.",
+            "",
+            "## Relation To Pseudo-Gold Analysis",
+            "",
+            "- This table reports inclusive training-set sizes for each target kind.",
+            "- The four target kinds are not mutually exclusive.",
+            "- A sample with both usable `user_interest` and `item_feature` may appear in multiple SFT subsets at the same time.",
+            "- Therefore, these counts are not expected to match the pseudo-gold prompt-mode distribution row by row.",
+            "- Small count gaps may also appear if some samples are filtered out during downstream SFT construction.",
         ]
     )
     lines.extend(_build_relationship_lines(counts))

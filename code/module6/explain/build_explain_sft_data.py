@@ -19,7 +19,11 @@ from call_llm_local import (
     is_local_vllm_enabled,
     warmup_local_vllm,
 )
-from artifact_locator import resolve_module2_output_prefix, resolve_module3_output_prefix
+from artifact_locator import (
+    module3_item_feature_candidates,
+    resolve_module2_output_prefix,
+    resolve_module3_output_prefix,
+)
 from explain_prompt_template import en_prompt_template
 from explain_prompt_renderer import _controlled_sections, render_interest_selector_prompt
 from interest_selector import (
@@ -195,13 +199,7 @@ def _apply_dataset_paths(args):
         _with_dataset_subdir(pattern, args.dataset)
         for pattern in (args.joint_explain_patterns or [])
     ]
-    base_output_dir = str(getattr(args, "output_dir", "") or "").strip()
-    exp_tag = f"{args.user_top_pct}+top{args.recommended_item_topk}"
-    if base_output_dir:
-        normalized = os.path.normpath(base_output_dir)
-        path_parts = normalized.replace("\\", "/").split("/")
-        if exp_tag not in path_parts:
-            args.output_dir = os.path.join(base_output_dir, exp_tag)
+    args.output_dir = str(getattr(args, "output_dir", "") or "").strip()
 
 
 def _clip_text(text: str, max_chars: int) -> str:
@@ -1693,6 +1691,13 @@ def _append_jobs_for_item(
 
 
 def _save_generated_artifacts(kind: str, examples: List[Dict], jobs: List[Dict], paths: Dict[str, str], prompt_paths: Dict[str, str]):
+    if not examples:
+        for stale_path in [paths[kind], prompt_paths[kind]]:
+            if os.path.exists(stale_path):
+                os.remove(stale_path)
+                print(f"[Removed Empty] {kind} -> {stale_path}")
+        print(f"[Skip Empty] {kind}=0")
+        return
     with open(paths[kind], "w", encoding="utf-8") as f:
         json.dump(examples, f, ensure_ascii=False, indent=2)
     with open(prompt_paths[kind], "w", encoding="utf-8") as f:
@@ -1749,14 +1754,12 @@ def build_datasets(args):
 
     item_feature_paths = list(args.item_feature_files or [])
     if not item_feature_paths:
-        for prefix in [
-            args.review_feature_prefix,
-            args.image_feature_prefix,
-            args.text_attribute_feature_prefix,
-        ]:
-            auto_path = _locate_combined_output(prefix, args.item_feature_suffix, start_idx_plus_1=1)
-            if auto_path:
-                item_feature_paths.append(auto_path)
+        base_dir = os.path.normpath(
+            os.path.join(os.path.dirname(__file__), "..", "..", "module3", "output", args.dataset)
+        )
+        item_feature_paths = [
+            path for path in module3_item_feature_candidates(base_dir, args.user_top_pct, args.recommended_item_topk) if path
+        ]
 
     user_interest_map = _merge_user_interest_maps(user_interest_paths, 0)
     user_interest_source_map = _load_user_interest_source_maps(user_interest_paths, 0)
@@ -1988,18 +1991,17 @@ def build_datasets(args):
         warmup_local_vllm()
 
     os.makedirs(args.output_dir, exist_ok=True)
-    slug = _dataset_slug(args.dataset)
     paths = {
-        "history_only": os.path.join(args.output_dir, f"explain_history_only_{slug}.json"),
-        "user_interest": os.path.join(args.output_dir, f"explain_user_interest_{slug}.json"),
-        "item_feature": os.path.join(args.output_dir, f"explain_item_feature_{slug}.json"),
-        "joint": os.path.join(args.output_dir, f"explain_user_interest_and_item_feature_{slug}.json"),
+        "history_only": os.path.join(args.output_dir, "history-only.json"),
+        "user_interest": os.path.join(args.output_dir, "user-interest.json"),
+        "item_feature": os.path.join(args.output_dir, "item-feature.json"),
+        "joint": os.path.join(args.output_dir, "user-interest-and-item-feature.json"),
     }
     prompt_paths = {
-        "history_only": os.path.join(args.output_dir, f"explain_history_only_{slug}_prompts.json"),
-        "user_interest": os.path.join(args.output_dir, f"explain_user_interest_{slug}_prompts.json"),
-        "item_feature": os.path.join(args.output_dir, f"explain_item_feature_{slug}_prompts.json"),
-        "joint": os.path.join(args.output_dir, f"explain_user_interest_and_item_feature_{slug}_prompts.json"),
+        "history_only": os.path.join(args.output_dir, "history-only_prompts.json"),
+        "user_interest": os.path.join(args.output_dir, "user-interest_prompts.json"),
+        "item_feature": os.path.join(args.output_dir, "item-feature_prompts.json"),
+        "joint": os.path.join(args.output_dir, "user-interest-and-item-feature_prompts.json"),
     }
 
     if args.input_only:

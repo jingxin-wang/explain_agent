@@ -101,6 +101,14 @@ def _analyze_gold(dataset: str, tag: str, output_dir: str) -> None:
             "",
             "- Counts are derived from the pseudo-gold prompt file and reflect which prompt mode each sample actually used.",
             f"- Total pseudo-gold samples counted: {total}.",
+            "",
+            "## Relation To SFT Analysis",
+            "",
+            "- This table reports the exclusive prompt-mode distribution used during pseudo-gold generation.",
+            "- Each sample is assigned to exactly one mode: `history_only`, `user_interest`, `item_feature`, or `joint`.",
+            "- Therefore, these counts are not expected to match the SFT table row by row.",
+            "- The SFT analysis reports inclusive training-set sizes for each target kind, so one sample may contribute to multiple SFT subsets.",
+            "- Small count gaps may additionally come from downstream SFT-side filtering after pseudo-gold generation.",
         ]
     )
     with open(readme_path, "w", encoding="utf-8") as f:
@@ -165,6 +173,12 @@ def _analyze_explain(dataset: str, tag: str, output_dir: str) -> None:
             "",
             "- Counts are derived from the generated explain CSV files (gen1) for each evidence configuration.",
             f"- Total generated explanations counted: {total}.",
+            "",
+            "## Relation To SFT Analysis",
+            "",
+            "- This table reports generated explanation counts per evidence configuration.",
+            "- These counts may differ from SFT training-set sizes because SFT counts are measured before explanation generation.",
+            "- In addition, explain-side routing or stage-specific filtering can further change the final counts.",
         ]
     )
     with open(readme_path, "w", encoding="utf-8") as f:

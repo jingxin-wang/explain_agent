@@ -853,6 +853,8 @@ def _build_job_specs(
             if allowed_pairs is not None and (user_id, item_id) not in allowed_pairs:
                 continue
             item_title = meta_items[item_id]["title"]
+            if not str(item_title or "").strip():
+                continue
             user_interest_full = user_interest_map.get(user_id, "N/A")
             item_feature = item_feature_map.get(item_id, "N/A")
             yield {
@@ -1066,7 +1068,7 @@ def get_explain(args):
     recommendation_file = args.recommendation_file
 
     meta_item_df = pd.read_csv(meta_item_file)
-    meta_items = meta_item_df.set_index("item_id")[["title"]].to_dict("index")
+    meta_items = meta_item_df.set_index("item_id")[["title"]].fillna("").to_dict("index")
     user_hist: Dict[int, List[int]] = {}
     with open(history_file, "r", encoding="utf-8") as f:
         next(f)

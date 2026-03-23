@@ -36,43 +36,48 @@ def target_prefix(target_kind: str) -> str:
     return mapping[target_kind]
 
 
-def dataset_info_name(target_kind: str, dataset: str, user_top_pct: str, topk: str) -> str:
+def dataset_info_name(target_kind: str, dataset: str, rec_model: str, user_top_pct: str, topk: str) -> str:
     slug = dataset_slug(dataset)
     pct_tag = percent_tag(user_top_pct)
     if target_kind == "joint":
-        return f"explain_user_interest_and_item_feature_{slug}_{pct_tag}_top{topk}_local"
-    if target_kind == "history_only":
-        return f"explain_history_only_{slug}_{pct_tag}_top{topk}_local"
-    return f"explain_{target_kind}_{slug}_{pct_tag}_top{topk}_local"
+        target_tag = "user_interest_and_item_feature"
+    else:
+        target_tag = target_kind
+    return f"{slug}_{pct_tag}_top{topk}_{rec_model}_{target_tag}"
 
 
 def data_file_name(target_kind: str, dataset: str) -> str:
-    slug = dataset_slug(dataset)
     if target_kind == "joint":
-        return f"explain_user_interest_and_item_feature_{slug}.json"
+        return "user-interest-and-item-feature.json"
     if target_kind == "history_only":
-        return f"explain_history_only_{slug}.json"
-    return f"explain_{target_kind}_{slug}.json"
+        return "history-only.json"
+    if target_kind == "user_interest":
+        return "user-interest.json"
+    if target_kind == "item_feature":
+        return "item-feature.json"
+    raise ValueError(f"Unsupported target kind: {target_kind}")
 
 
-def yaml_file_name(target_kind: str, dataset: str, user_top_pct: str, topk: str) -> str:
+def yaml_file_name(target_kind: str, dataset: str, rec_model: str, user_top_pct: str, topk: str) -> str:
     slug = dataset_slug(dataset)
     pct_tag = percent_tag(user_top_pct)
-    return f"{target_prefix(target_kind)}_{slug}_{pct_tag}_top{topk}_lora_sft.yaml"
-
-
-def yaml_dataset_name(target_kind: str, dataset: str, user_top_pct: str, topk: str) -> str:
-    return dataset_info_name(target_kind, dataset, user_top_pct, topk)
-
-
-def yaml_output_dir(llama_factory_dir: str, target_kind: str, dataset: str, tag: str) -> str:
-    dirname = target_dirname(target_kind)
     if target_kind == "joint":
-        return os.path.join(
-            llama_factory_dir, "models", "explain_agent", dirname, dataset, tag, "lora"
-        )
+        target_tag = "user_interest_and_item_feature"
+    else:
+        target_tag = target_kind
+    return f"{slug}_{pct_tag}_top{topk}_{rec_model}_{target_tag}.yaml"
+
+
+def yaml_dataset_name(target_kind: str, dataset: str, rec_model: str, user_top_pct: str, topk: str) -> str:
+    return dataset_info_name(target_kind, dataset, rec_model, user_top_pct, topk)
+
+
+def yaml_output_dir(
+    llama_factory_dir: str, target_kind: str, dataset: str, rec_model: str, user_top_pct: str, tag: str
+) -> str:
+    dirname = target_dirname(target_kind)
     return os.path.join(
-        llama_factory_dir, "models", "explain_agent", dirname, dataset, tag, "lora"
+        llama_factory_dir, "models", "explain_agent", dirname, dataset, rec_model, user_top_pct, tag, "lora"
     )
 
 
@@ -84,9 +89,9 @@ def ensure_dataset_info(args) -> Dict[str, str]:
     ensured = {}
     changed = False
     for target_kind in args.target_kinds:
-        entry_name = dataset_info_name(target_kind, args.dataset, args.user_top_pct, args.recommended_item_topk)
+        entry_name = dataset_info_name(target_kind, args.dataset, args.rec_model, args.user_top_pct, args.recommended_item_topk)
         file_name = os.path.join(
-            args.dataset, args.tag, data_file_name(target_kind, args.dataset)
+            args.dataset, args.user_top_pct, args.tag, args.rec_model, data_file_name(target_kind, args.dataset)
         ).replace("\\", "/")
         ensured[target_kind] = entry_name
         if entry_name in dataset_info:
@@ -107,13 +112,15 @@ def ensure_dataset_info(args) -> Dict[str, str]:
 def ensure_yaml(args, dataset_names: Dict[str, str]) -> None:
     examples_dir = os.path.join(args.llama_factory_dir, "examples", "train_lora")
     for target_kind in args.target_kinds:
-        yaml_name = yaml_file_name(target_kind, args.dataset, args.user_top_pct, args.recommended_item_topk)
+        yaml_name = yaml_file_name(target_kind, args.dataset, args.rec_model, args.user_top_pct, args.recommended_item_topk)
         yaml_path = os.path.join(examples_dir, yaml_name)
         if os.path.exists(yaml_path):
             print(f"[train_yaml] exists: {yaml_path}")
             continue
 
-        output_dir = yaml_output_dir(args.llama_factory_dir, target_kind, args.dataset, args.tag)
+        output_dir = yaml_output_dir(
+            args.llama_factory_dir, target_kind, args.dataset, args.rec_model, args.user_top_pct, args.tag
+        )
         content = "\n".join(
             [
                 f"model_name_or_path: {args.base_model_path}",
@@ -161,6 +168,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--llama_factory_dir", required=True)
     parser.add_argument("--dataset", required=True)
+    parser.add_argument("--rec_model", required=True)
     parser.add_argument("--user_top_pct", required=True)
     parser.add_argument("--recommended_item_topk", required=True)
     parser.add_argument("--tag", required=True)

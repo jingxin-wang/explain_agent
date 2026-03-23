@@ -30,16 +30,17 @@ def _normalize_mode(value: str) -> str:
 def main() -> None:
     script_dir = os.path.dirname(os.path.abspath(__file__))
     dataset = os.environ.get("DATASET", "Video_Games")
+    rec_model = os.environ.get("REC_MODEL", "sasrec")
     user_top_pct = _format_user_top_pct(os.environ.get("USER_TOP_PCT", "1"))
     recommended_item_topk = os.environ.get("RECOMMENDED_ITEM_TOPK", "2")
     tag = os.environ.get("TAG", f"top{recommended_item_topk}")
     gold_prompt_file = os.environ.get(
         "GOLD_PROMPT_FILE",
-        os.path.join(script_dir, "outputs", dataset, user_top_pct, "pseudo-gold", tag, "pseudo_gold_joint_gen_prompts.csv"),
+        os.path.join(script_dir, "outputs", dataset, user_top_pct, tag, rec_model, "pseudo-gold", "pseudo_gold_joint_gen_prompts.csv"),
     )
     routing_dir = os.environ.get(
         "ROUTING_OUTPUT_DIR",
-        os.path.join(script_dir, "outputs", dataset, user_top_pct, tag, "ours", "routing"),
+        os.path.join(script_dir, "outputs", dataset, user_top_pct, tag, rec_model, "ours", "routing"),
     )
 
     if not os.path.exists(gold_prompt_file):
@@ -53,6 +54,8 @@ def main() -> None:
         for row in reader:
             mode = _normalize_mode(row.get("prompt_mode", ""))
             if mode not in rows:
+                continue
+            if not str(row.get("item_title", "") or "").strip():
                 continue
             try:
                 user_id = int(row["user_id"])

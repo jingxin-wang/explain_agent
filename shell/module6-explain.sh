@@ -16,6 +16,7 @@ PYTHON_BIN="${PYTHON_BIN:-python}"
 ANALYSIS_PYTHON_BIN="${ANALYSIS_PYTHON_BIN:-python}"
 
 DATASET="${DATASET:-Video_Games}"
+REC_MODEL="${REC_MODEL:-sasrec}"
 RECOMMENDATION_FILE="${RECOMMENDATION_FILE:-}"
 USER_TOP_PCT="${USER_TOP_PCT:-1}"
 SUBSET_STRATEGY="${SUBSET_STRATEGY:-hybrid}"
@@ -82,12 +83,14 @@ format_user_top_pct() {
 
 USER_TOP_PCT_TAG="$(format_user_top_pct "$USER_TOP_PCT")"
 TAG="${TAG:-top${RECOMMENDED_ITEM_TOPK}}"
-RECOMMENDATION_FILE="${RECOMMENDATION_FILE:-$SCRIPT_DIR/data/$DATASET/top${RECOMMENDED_ITEM_TOPK}.txt}"
-EXPLAIN_OUTPUT_ROOT="${EXPLAIN_OUTPUT_ROOT:-$SCRIPT_DIR/outputs/$DATASET/$USER_TOP_PCT_TAG}"
-MODULE6_EXPLAIN_ANALYSIS_DIR="${MODULE6_EXPLAIN_ANALYSIS_DIR:-$EXPLAIN_OUTPUT_ROOT/$TAG/$EXPLAIN_OUTPUT_NAME/analysis}"
+RECOMMENDATION_FILE="${RECOMMENDATION_FILE:-$SCRIPT_DIR/data/$DATASET/$REC_MODEL/top${RECOMMENDED_ITEM_TOPK}.txt}"
+EXPLAIN_OUTPUT_ROOT="${EXPLAIN_OUTPUT_ROOT:-$SCRIPT_DIR/outputs/$DATASET/$USER_TOP_PCT_TAG/$TAG/$REC_MODEL}"
+MODULE6_EXPLAIN_ANALYSIS_DIR="${MODULE6_EXPLAIN_ANALYSIS_DIR:-$EXPLAIN_OUTPUT_ROOT/$EXPLAIN_OUTPUT_NAME/analysis}"
+SFT_OUTPUT_DIR="${SFT_OUTPUT_DIR:-$LLAMA_FACTORY_DIR/data/$DATASET/$USER_TOP_PCT_TAG/$TAG/$REC_MODEL}"
 
 stage_efficiency_init "$MODULE6_EXPLAIN_ANALYSIS_DIR" "module6-explain"
 stage_efficiency_add_metadata "dataset" "$DATASET"
+stage_efficiency_add_metadata "rec_model" "$REC_MODEL"
 stage_efficiency_add_metadata "user_top_pct" "$USER_TOP_PCT"
 stage_efficiency_add_metadata "recommended_item_topk" "$RECOMMENDED_ITEM_TOPK"
 stage_efficiency_add_metadata "tag" "$TAG"
@@ -139,6 +142,57 @@ require_dir() {
 }
 
 
+target_kind_dataset_file() {
+  local target_kind="$1"
+  local slug
+  slug="$(printf '%s' "$DATASET" | tr '[:upper:]' '[:lower:]')"
+
+  case "$target_kind" in
+    history_only|history-only) printf '%s' "$SFT_OUTPUT_DIR/history-only.json" ;;
+    user_interest) printf '%s' "$SFT_OUTPUT_DIR/user-interest.json" ;;
+    item_feature) printf '%s' "$SFT_OUTPUT_DIR/item-feature.json" ;;
+    joint) printf '%s' "$SFT_OUTPUT_DIR/user-interest-and-item-feature.json" ;;
+    *)
+      echo "unsupported TARGET_KIND: $target_kind" >&2
+      exit 1
+      ;;
+  esac
+}
+
+
+json_file_has_samples() {
+  local path="$1"
+  if [[ ! -f "$path" ]]; then
+    return 1
+  fi
+  if [[ ! -s "$path" ]]; then
+    return 1
+  fi
+
+  local first_non_ws
+  first_non_ws="$(tr -d '[:space:]' < "$path" | cut -c1-2)"
+  [[ "$first_non_ws" != "[]" ]]
+}
+
+
+resolve_available_target_kinds() {
+  local requested_args=("$@")
+  local available=()
+  local target_kind
+  for target_kind in "${requested_args[@]}"; do
+    local dataset_file
+    dataset_file="$(target_kind_dataset_file "$target_kind")"
+    if json_file_has_samples "$dataset_file"; then
+      available+=("$target_kind")
+    else
+      echo "[skip-empty] explain target_kind=$target_kind dataset_file=$dataset_file" >&2
+    fi
+  done
+
+  printf '%s\n' "${available[@]}"
+}
+
+
 resolve_text_model_path_for_kind() {
   local target_kind="$1"
   case "$target_kind" in
@@ -175,7 +229,7 @@ resolve_text_model_path_for_kind() {
 
   local target_dirname
   target_dirname="$(target_kind_dirname "$target_kind")"
-  printf '%s' "${MODEL_ROOT}/${target_dirname}/${DATASET}/${USER_TOP_PCT_TAG}/${TAG}/merged"
+  printf '%s' "${MODEL_ROOT}/${target_dirname}/${DATASET}/${REC_MODEL}/${USER_TOP_PCT_TAG}/${TAG}/merged"
 }
 
 
@@ -225,7 +279,7 @@ run_explain_for_kind() {
 
   local text_model_path
   text_model_path="$(resolve_text_model_path_for_kind "$target_kind")"
-  local final_output_dir="${EXPLAIN_OUTPUT_ROOT}/${TAG}/${EXPLAIN_OUTPUT_NAME}"
+  local final_output_dir="${EXPLAIN_OUTPUT_ROOT}/${EXPLAIN_OUTPUT_NAME}"
   local temp_root_dir="${final_output_dir}/tmp"
   local temp_output_dir="${temp_root_dir}/${target_dirname}"
   local allowed_pairs_file=""
@@ -326,6 +380,7 @@ run_explain_for_kind() {
 echo "module6 explain pipeline start"
 echo "python=$PYTHON_BIN"
 echo "dataset=$DATASET"
+echo "rec_model=$REC_MODEL"
 if [[ -n "${MULTI_RUN_INDEX:-}" && -n "${MULTI_RUN_TOTAL:-}" ]]; then
   echo "multi_run=${MULTI_RUN_INDEX}/${MULTI_RUN_TOTAL}"
 fi
@@ -358,10 +413,11 @@ if [[ "$USE_ROUTING" == "1" ]] && contains_stage "prepare-routing"; then
   run_stage "prepare-routing" \
     env \
       DATASET="$DATASET" \
+      REC_MODEL="$REC_MODEL" \
       USER_TOP_PCT="$USER_TOP_PCT" \
       RECOMMENDED_ITEM_TOPK="$RECOMMENDED_ITEM_TOPK" \
       TAG="$TAG" \
-      ROUTING_OUTPUT_DIR="$EXPLAIN_OUTPUT_ROOT/$TAG/$EXPLAIN_OUTPUT_NAME/routing" \
+      ROUTING_OUTPUT_DIR="$EXPLAIN_OUTPUT_ROOT/$EXPLAIN_OUTPUT_NAME/routing" \
       "$ANALYSIS_PYTHON_BIN" "$SCRIPT_DIR/prepare_explain_routing.py"
 elif [[ "$USE_ROUTING" != "1" ]] && contains_stage "prepare-routing"; then
   echo
@@ -370,6 +426,10 @@ fi
 
 if contains_stage "explain"; then
   read -r -a target_kinds_args <<< "$TARGET_KINDS"
+  mapfile -t target_kinds_args < <(resolve_available_target_kinds "${target_kinds_args[@]}")
+  if [[ "${#target_kinds_args[@]}" -eq 0 ]]; then
+    echo "[explain] no non-empty target kinds found under $SFT_OUTPUT_DIR"
+  fi
   for target_kind in "${target_kinds_args[@]}"; do
     run_explain_for_kind "$target_kind"
   done
@@ -380,8 +440,8 @@ if contains_stage "merge"; then
     env \
       DATASET="$DATASET" \
       TAG="$TAG" \
-      EXPLAIN_OUTPUT_DIR="$EXPLAIN_OUTPUT_ROOT/$TAG/$EXPLAIN_OUTPUT_NAME" \
-      EXPLAIN_TMP_ROOT="$EXPLAIN_OUTPUT_ROOT/$TAG/$EXPLAIN_OUTPUT_NAME/tmp" \
+      EXPLAIN_OUTPUT_DIR="$EXPLAIN_OUTPUT_ROOT/$EXPLAIN_OUTPUT_NAME" \
+      EXPLAIN_TMP_ROOT="$EXPLAIN_OUTPUT_ROOT/$EXPLAIN_OUTPUT_NAME/tmp" \
       "$ANALYSIS_PYTHON_BIN" "$SCRIPT_DIR/merge_explain_outputs.py"
 fi
 
@@ -393,7 +453,7 @@ if contains_stage "analyze"; then
       RECOMMENDED_ITEM_TOPK="$RECOMMENDED_ITEM_TOPK" \
       TAG="$TAG" \
       ANALYZE_MODE="explain" \
-      EXPLAIN_OUTPUT_DIR="$EXPLAIN_OUTPUT_ROOT/$TAG/$EXPLAIN_OUTPUT_NAME" \
+      EXPLAIN_OUTPUT_DIR="$EXPLAIN_OUTPUT_ROOT/$EXPLAIN_OUTPUT_NAME" \
       "$ANALYSIS_PYTHON_BIN" "$SCRIPT_DIR/analyze_generation_outputs.py"
 fi
 

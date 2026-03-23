@@ -728,12 +728,14 @@ def _build_jobs(
     max_history_items: int,
     recommended_item_topk: int,
     keep_full_history: bool,
-) -> List[Dict]:
+) -> tuple[List[Dict], Counter]:
     topk = min(10, max(1, int(recommended_item_topk)))
     specs: List[Dict] = []
+    drop_counter: Counter = Counter()
     for user_id in kept_users_sorted:
         items = user_hist.get(user_id, [])
         if not items:
+            drop_counter["missing_history_items"] += 1
             continue
         user_hist_no_last = items if keep_full_history else items[:-1]
         last_item_id = items[-1] if items else None
@@ -743,11 +745,15 @@ def _build_jobs(
         rec_list = user_recommend_items.get(user_id, [])[:topk]
         candidates = [it for it in rec_list if it in meta_items]
         if not candidates:
+            drop_counter["missing_recommendation_candidates"] += 1
             continue
         history_titles = user_hist_no_last_titles[-max_history_items:] if max_history_items > 0 else user_hist_no_last_titles
         history_str = _format_history_block(history_titles)
         for item_id in candidates:
             item_title = meta_items[item_id]["title"]
+            if not str(item_title or "").strip():
+                drop_counter["missing_item_title"] += 1
+                continue
             user_interest = user_interest_map.get(user_id, "")
             item_feature = item_feature_map.get(item_id, "")
             specs.append({
@@ -759,7 +765,7 @@ def _build_jobs(
                 "user_interest": user_interest,
                 "item_feature": item_feature,
             })
-    return specs
+    return specs, drop_counter
 
 
 def _finalize_jobs(specs: List[Dict], args) -> List[Dict]:
@@ -977,7 +983,7 @@ def _run_jobs_vllm(jobs: List[Dict], args, out_file: str, cols: List[str], promp
 def generate_pseudo_gold(args):
     os.makedirs(args.output_dir, exist_ok=True)
     meta_item_df = pd.read_csv(args.meta_item_file)
-    meta_items = meta_item_df.set_index("item_id")[["title"]].to_dict("index")
+    meta_items = meta_item_df.set_index("item_id")[["title"]].fillna("").to_dict("index")
     all_item_ids = set(meta_items.keys())
 
     user_hist: Dict[int, List[int]] = {}
@@ -1031,7 +1037,7 @@ def generate_pseudo_gold(args):
         recommended_item_ids,
     )
 
-    job_specs = _build_jobs(
+    job_specs, drop_counter = _build_jobs(
         kept_users_sorted,
         user_hist,
         user_recommend_items,
@@ -1042,6 +1048,9 @@ def generate_pseudo_gold(args):
         args.recommended_item_topk,
         args.keep_full_history,
     )
+    print(f"[Jobs] kept={len(job_specs)}")
+    for reason, count in sorted(drop_counter.items()):
+        print(f"[Drop Reason] {reason}={count}")
     selector_uses_llm = args.interest_selector in {"llm", "embedding_llm"}
     if is_local_vllm_enabled(args.text_infer_backend) and selector_uses_llm:
         selector_model_path = str(args.selector_vllm_model_path or args.vllm_model_path).strip()
