@@ -10,20 +10,6 @@ from matplotlib import colors as mcolors
 DEFAULT_DATASET = "amazon_industrial_and_scientific"
 
 
-def _with_dataset_subdir(path: str, dataset: str) -> str:
-    p = str(path or "").strip()
-    if (not p) or os.path.isabs(p):
-        return p
-    norm = p.replace("\\", "/")
-    for root in ("evaluate-result/",):
-        if norm.startswith(root):
-            tail = norm[len(root):]
-            if tail == dataset or tail.startswith(dataset + "/"):
-                return p
-            return f"{root}{dataset}/{tail}"
-    return p
-
-
 GEN_PREFIX = "recommend_explain_gen"
 DETAIL_FILE_PATTERNS = {
     "all": "detail_recommend_explain_gen*.csv",
@@ -75,16 +61,7 @@ def _resolve_models(models_arg: str) -> List[str]:
 
 
 def _filter_model_dirs_by_subset(model_dirs: List[str], eval_root: str, subset_tag: str) -> List[str]:
-    tag = str(subset_tag or "").strip()
-    if not tag:
-        return model_dirs
-    keep: List[str] = []
-    for model_dir in model_dirs:
-        rel = os.path.relpath(model_dir, eval_root).replace("\\", "/")
-        parts = rel.split("/")
-        if tag in parts:
-            keep.append(model_dir)
-    return keep
+    return model_dirs
 
 
 def _rel_model_dir(model_dir: str, eval_root: str) -> str:
@@ -96,8 +73,6 @@ def _strip_metric_parts(parts: List[str]) -> List[str]:
 
 
 def _strip_subset_prefix(parts: List[str]) -> List[str]:
-    if parts and parts[0].startswith("top") and len(parts) >= 2:
-        return parts[1:]
     return parts
 
 
@@ -276,10 +251,8 @@ def _display_label(source_dir: str) -> str:
     if not filtered:
         return str(source_dir or "")
     if len(filtered) >= 3:
-        return "/".join(filtered[-2:])
-    if filtered:
-        return "/".join(filtered)
-    return str(source_dir or "")
+        return "/".join([filtered[0], filtered[-1]])
+    return "/".join(filtered)
 
 
 def _generation_span_label(rows: List[Dict[str, float]]) -> str:
@@ -462,12 +435,12 @@ def main():
         help="Optional subset directory filter, for example 0.5+0.5 or 1+1.",
     )
     args = parser.parse_args()
-    args.eval_root = _with_dataset_subdir(args.eval_root, args.dataset)
-    args.output_csv = _with_dataset_subdir(args.output_csv, args.dataset)
-    args.output_plot = _with_dataset_subdir(args.output_plot, args.dataset)
-    args.output_plot_dir = _with_dataset_subdir(args.output_plot_dir, args.dataset)
+    args.eval_root = os.path.abspath(args.eval_root)
+    args.output_csv = os.path.abspath(args.output_csv)
+    args.output_plot = os.path.abspath(args.output_plot)
+    args.output_plot_dir = os.path.abspath(args.output_plot_dir)
 
-    eval_root = os.path.abspath(args.eval_root)
+    eval_root = args.eval_root
     detail_pattern = DETAIL_FILE_PATTERNS[args.metric_group]
     model_dirs = _discover_model_dirs(eval_root, detail_pattern)
     model_dirs = _filter_model_dirs_by_subset(model_dirs, eval_root, args.subset_tag)

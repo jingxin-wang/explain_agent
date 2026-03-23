@@ -555,6 +555,16 @@ def _resolve_prompt_mode(user_interest: str, item_feature: str) -> str:
     return "history-only"
 
 
+def _context_availability_flags(user_interest: str, item_feature: str) -> Dict[str, int]:
+    has_user_interest = int(_has_usable_text(user_interest))
+    has_item_feature = int(_has_usable_text(item_feature))
+    return {
+        "has_user_interest": has_user_interest,
+        "has_item_feature": has_item_feature,
+        "has_full_context": int(has_user_interest and has_item_feature),
+    }
+
+
 def _build_interest_selector_prompt(
     entries: List[str],
     *,
@@ -829,12 +839,14 @@ def _finalize_jobs(specs: List[Dict], args) -> List[Dict]:
             )
 
         final_mode = _resolve_prompt_mode(selected_user_interest, item_feature)
+        context_flags = _context_availability_flags(selected_user_interest, item_feature)
         jobs.append(
             {
                 **spec,
                 "user_interest_full": user_interest_full,
                 "user_interest": selected_user_interest or "N/A",
                 "item_feature": item_feature or "N/A",
+                **context_flags,
                 "prompt_mode": final_mode,
                 "prompt_mode_label": _PROMPT_MODE_LABELS[final_mode],
                 "selector_prompt": selector_prompt,
@@ -898,12 +910,14 @@ def _finalize_jobs(specs: List[Dict], args) -> List[Dict]:
                 selected_user_interest = format_interest_entries(selected_entries) or user_interest_full
 
             final_mode = _resolve_prompt_mode(selected_user_interest, item_feature)
+            context_flags = _context_availability_flags(selected_user_interest, item_feature)
             jobs.append(
                 {
                     **spec,
                     "user_interest_full": user_interest_full,
                     "user_interest": selected_user_interest or "N/A",
                     "item_feature": item_feature or "N/A",
+                    **context_flags,
                     "prompt_mode": final_mode,
                     "prompt_mode_label": _PROMPT_MODE_LABELS[final_mode],
                     "selector_prompt": selector_prompt,
@@ -954,6 +968,9 @@ def _run_jobs_vllm(jobs: List[Dict], args, out_file: str, cols: List[str], promp
                         "prompt_mode": job.get("prompt_mode_label", ""),
                         "selected_user_interest": job.get("user_interest", ""),
                         "item_feature": job.get("item_feature", ""),
+                        "has_user_interest": job.get("has_user_interest", 0),
+                        "has_item_feature": job.get("has_item_feature", 0),
+                        "has_full_context": job.get("has_full_context", 0),
                         "selector_prompt": job.get("selector_prompt", ""),
                         "prompt": job["prompt"],
                     }
@@ -1097,6 +1114,9 @@ def generate_pseudo_gold(args):
         "prompt_mode",
         "selected_user_interest",
         "item_feature",
+        "has_user_interest",
+        "has_item_feature",
+        "has_full_context",
         "selector_prompt",
         "prompt",
     ]

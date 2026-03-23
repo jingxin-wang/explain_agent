@@ -14,6 +14,7 @@ cd "$SCRIPT_DIR"
 PYTHON_BIN="${PYTHON_BIN:-python}"
 
 DATASET="${DATASET:-Video_Games}"
+REC_MODEL="${REC_MODEL:-sasrec}"
 USER_TOP_PCT="${USER_TOP_PCT:-1}"
 RECOMMENDED_ITEM_TOPK="${RECOMMENDED_ITEM_TOPK:-5}"
 TARGET_KINDS="${TARGET_KINDS:-history_only user_interest item_feature joint}"
@@ -59,7 +60,7 @@ source "$MULTI_RUN_HELPER"
 if multi_run_maybe_expand \
   "$SELF_PATH" \
   "bash shell/module6-evaluate.sh" \
-  DATASET USER_TOP_PCT RECOMMENDED_ITEM_TOPK TAG MAX_SAMPLES; then
+  DATASET REC_MODEL USER_TOP_PCT RECOMMENDED_ITEM_TOPK TAG MAX_SAMPLES; then
   exit 0
 fi
 
@@ -79,13 +80,14 @@ format_user_top_pct() {
 
 USER_TOP_PCT_TAG="$(format_user_top_pct "$USER_TOP_PCT")"
 TAG="${TAG:-top${RECOMMENDED_ITEM_TOPK}}"
-OUT_ROOT="${OUT_ROOT:-$SCRIPT_DIR/outputs/$DATASET/$USER_TOP_PCT_TAG}"
-EVAL_ROOT="${EVAL_ROOT:-$SCRIPT_DIR/evaluate-result/$DATASET/$USER_TOP_PCT_TAG}"
-PSEUDO_GOLD_OUTPUT_DIR="${PSEUDO_GOLD_OUTPUT_DIR:-$SCRIPT_DIR/outputs/$DATASET/$USER_TOP_PCT_TAG/pseudo-gold}"
-MODULE6_EVALUATE_ANALYSIS_DIR="${MODULE6_EVALUATE_ANALYSIS_DIR:-$EVAL_ROOT/$TAG/analysis}"
+OUT_ROOT="${OUT_ROOT:-$SCRIPT_DIR/outputs/$DATASET/$USER_TOP_PCT_TAG/$TAG/$REC_MODEL}"
+EVAL_ROOT="${EVAL_ROOT:-$SCRIPT_DIR/evaluate-result/$DATASET/$USER_TOP_PCT_TAG/$TAG/$REC_MODEL}"
+PSEUDO_GOLD_OUTPUT_DIR="${PSEUDO_GOLD_OUTPUT_DIR:-$SCRIPT_DIR/outputs/$DATASET/$USER_TOP_PCT_TAG/$TAG/$REC_MODEL/pseudo-gold}"
+MODULE6_EVALUATE_ANALYSIS_DIR="${MODULE6_EVALUATE_ANALYSIS_DIR:-$EVAL_ROOT/analysis}"
 
 stage_efficiency_init "$MODULE6_EVALUATE_ANALYSIS_DIR" "module6-evaluate"
 stage_efficiency_add_metadata "dataset" "$DATASET"
+stage_efficiency_add_metadata "rec_model" "$REC_MODEL"
 stage_efficiency_add_metadata "user_top_pct" "$USER_TOP_PCT"
 stage_efficiency_add_metadata "recommended_item_topk" "$RECOMMENDED_ITEM_TOPK"
 stage_efficiency_add_metadata "tag" "$TAG"
@@ -234,6 +236,7 @@ require_file() {
 echo "module6 evaluate pipeline start"
 echo "python=$PYTHON_BIN"
 echo "dataset=$DATASET"
+echo "rec_model=$REC_MODEL"
 if [[ -n "${MULTI_RUN_INDEX:-}" && -n "${MULTI_RUN_TOTAL:-}" ]]; then
   echo "multi_run=${MULTI_RUN_INDEX}/${MULTI_RUN_TOTAL}"
 fi
@@ -261,13 +264,13 @@ if [[ -z "$MODELS_CSV" ]]; then
 fi
 stage_efficiency_add_metadata "models_csv_resolved" "$MODELS_CSV"
 COMPARE_PARENT_DIR="${COMPARE_PARENT_DIR:-$(common_model_parent_from_csv "$MODELS_CSV")}"
-COMPARE_OUTPUT_BASE="${COMPARE_OUTPUT_BASE:-$EVAL_ROOT/$TAG}"
+COMPARE_OUTPUT_BASE="${COMPARE_OUTPUT_BASE:-$EVAL_ROOT}"
 if [[ -n "$COMPARE_PARENT_DIR" ]]; then
   COMPARE_OUTPUT_BASE="$COMPARE_OUTPUT_BASE/$COMPARE_PARENT_DIR"
 fi
 stage_efficiency_add_metadata "compare_parent_dir" "$COMPARE_PARENT_DIR"
 stage_efficiency_add_metadata "compare_output_base" "$COMPARE_OUTPUT_BASE"
-REFERENCE_FILE="${REFERENCE_FILE:-$PSEUDO_GOLD_OUTPUT_DIR/$TAG/$PSEUDO_GOLD_OUTPUT_FILE}"
+REFERENCE_FILE="${REFERENCE_FILE:-$PSEUDO_GOLD_OUTPUT_DIR/$PSEUDO_GOLD_OUTPUT_FILE}"
 
 require_file "$REFERENCE_FILE"
 

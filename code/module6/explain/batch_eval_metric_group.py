@@ -13,7 +13,6 @@ from eval import (
     _group_detail_paths,
     _save_group_summary,
     _summarize_group_detail_file,
-    _with_dataset_subdir,
     close_local_vllm,
     configure_local_vllm,
     ensure_parent_dir,
@@ -43,22 +42,16 @@ def _resolve_models(models_arg: str) -> List[str]:
     return models or DEFAULT_MODELS
 
 
-def _pattern_for_model(out_root: str, model_name: str, subset_tag: str) -> str:
-    if model_name == MERGED_MODEL_NAME:
-        merged_pattern = os.path.join(out_root, subset_tag, "ours", "recommend_explain_gen*.csv")
-        return merged_pattern
-    nested_pattern = os.path.join(out_root, subset_tag, model_name, "recommend_explain_gen*.csv")
-    flat_pattern = os.path.join(out_root, subset_tag, "ours", f"{model_name}_recommend_explain_gen*.csv")
-    tmp_pattern = os.path.join(out_root, subset_tag, "ours", "tmp", model_name, "recommend_explain_gen*.csv")
-    return f"{nested_pattern}||{flat_pattern}||{tmp_pattern}"
+def _pattern_for_model(out_root: str, model_name: str) -> str:
+    return os.path.join(out_root, model_name, "recommend_explain_gen*.csv")
 
 
-def _save_base_for_model(eval_root: str, model_name: str, subset_tag: str) -> str:
-    return os.path.join(eval_root, subset_tag, model_name)
+def _save_base_for_model(eval_root: str, model_name: str) -> str:
+    return os.path.join(eval_root, model_name)
 
 
-def _explain_files_for_model(out_root: str, model_name: str, subset_tag: str) -> List[str]:
-    patterns = _pattern_for_model(out_root, model_name, subset_tag).split("||")
+def _explain_files_for_model(out_root: str, model_name: str) -> List[str]:
+    patterns = _pattern_for_model(out_root, model_name).split("||")
     files = []
     for pattern in patterns:
         files.extend(glob.glob(pattern))
@@ -136,11 +129,11 @@ def _evaluate_metric_group(args, models: List[str]) -> None:
             warmup_local_vllm()
 
         for model_name in models:
-            explain_files = _explain_files_for_model(args.out_root, model_name, args.subset_tag)
+            explain_files = _explain_files_for_model(args.out_root, model_name)
             if not explain_files:
                 raise ValueError(f"No explain files found for model={model_name}")
 
-            save_base = _save_base_for_model(args.eval_root, model_name, args.subset_tag)
+            save_base = _save_base_for_model(args.eval_root, model_name)
             save_dir = _metric_save_dir(save_base, args.metric_group)
             rows_total: List[Dict[str, float]] = []
 
@@ -193,11 +186,11 @@ def _evaluate_gptscore(args, models: List[str]) -> None:
 
     scorer = FLANScorer(device=args.device, checkpoint=args.gptscore_checkpoint)
     for model_name in models:
-        explain_files = _explain_files_for_model(args.out_root, model_name, args.subset_tag)
+        explain_files = _explain_files_for_model(args.out_root, model_name)
         if not explain_files:
             raise ValueError(f"No explain files found for model={model_name}")
 
-        save_base = _save_base_for_model(args.eval_root, model_name, args.subset_tag)
+        save_base = _save_base_for_model(args.eval_root, model_name)
         semantic_dir = os.path.join(save_base, "semantic")
         for explain_file in explain_files:
             evaluate_gptscore_one_file(
@@ -217,11 +210,11 @@ def _evaluate_gptscore(args, models: List[str]) -> None:
 
 def _evaluate_mismatch(args, models: List[str]) -> None:
     for model_name in models:
-        explain_files = _explain_files_for_model(args.out_root, model_name, args.subset_tag)
+        explain_files = _explain_files_for_model(args.out_root, model_name)
         if not explain_files:
             raise ValueError(f"No explain files found for model={model_name}")
 
-        save_base = _save_base_for_model(args.eval_root, model_name, args.subset_tag)
+        save_base = _save_base_for_model(args.eval_root, model_name)
         save_dir = _metric_save_dir(save_base, "mismatch")
         rows_total: List[Dict[str, float]] = []
 
@@ -279,9 +272,9 @@ def main() -> None:
     parser.add_argument("--gptscore_aspect", type=str, default="quality")
     args = parser.parse_args()
 
-    args.out_root = _with_dataset_subdir(args.out_root, args.dataset)
-    args.eval_root = _with_dataset_subdir(args.eval_root, args.dataset)
-    args.reference_file = _with_dataset_subdir(args.reference_file, args.dataset) if args.reference_file else ""
+    args.out_root = os.path.abspath(args.out_root)
+    args.eval_root = os.path.abspath(args.eval_root)
+    args.reference_file = os.path.abspath(args.reference_file) if args.reference_file else ""
     if args.metric_group not in {"llm", "mismatch"} and not args.reference_file:
         raise ValueError("--reference_file is required unless --metric_group llm/mismatch is used")
     os.makedirs(args.eval_root, exist_ok=True)

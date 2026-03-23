@@ -44,7 +44,7 @@ SELECTOR_VLLM_MODEL_PATH="${SELECTOR_VLLM_MODEL_PATH:-Qwen/Qwen2.5-14B-Instruct-
 SELECTOR_VLLM_MAX_NEW_TOKENS="${SELECTOR_VLLM_MAX_NEW_TOKENS:-64}"
 SELECTOR_VLLM_BATCH_SIZE="${SELECTOR_VLLM_BATCH_SIZE:-256}"
 
-MODEL_ROOT="${MODEL_ROOT:-$LLAMA_FACTORY_DIR/models/explain_agent}"
+MODEL_ROOT="${MODEL_ROOT:-$LLAMA_FACTORY_DIR/models}"
 BASE_MODEL_PATH="${BASE_MODEL_PATH:-}"
 HISTORY_ONLY_MODEL_PATH="${HISTORY_ONLY_MODEL_PATH:-}"
 USER_INTEREST_MODEL_PATH="${USER_INTEREST_MODEL_PATH:-}"
@@ -54,6 +54,20 @@ EXPLAIN_OUTPUT_ROOT="${EXPLAIN_OUTPUT_ROOT:-}"
 EXPLAIN_OUTPUT_NAME="${EXPLAIN_OUTPUT_NAME:-ours}"
 STAGES="${STAGES:-prepare-routing explain merge analyze}"
 USE_ROUTING="${USE_ROUTING:-1}"
+SELECTION_MODE="${SELECTION_MODE:-simple}"
+CONTEXT_FILTER_MODE="${CONTEXT_FILTER_MODE:-all}"
+MOE_CANDIDATE_KINDS="${MOE_CANDIDATE_KINDS:-history_only item_feature joint}"
+MOE_JUDGE_MODEL_PATH="${MOE_JUDGE_MODEL_PATH:-Qwen/Qwen2.5-14B-Instruct-AWQ}"
+MOE_JUDGE_MAX_NEW_TOKENS="${MOE_JUDGE_MAX_NEW_TOKENS:-96}"
+MOE_JUDGE_BATCH_SIZE="${MOE_JUDGE_BATCH_SIZE:-256}"
+SELECTOR_MODEL_DIR="${SELECTOR_MODEL_DIR:-}"
+SELECTOR_TOPK="${SELECTOR_TOPK:-1}"
+SELECTOR_CONFIDENCE_THRESHOLD="${SELECTOR_CONFIDENCE_THRESHOLD:-}"
+SELECTOR_HIGH_CONF_TOPK="${SELECTOR_HIGH_CONF_TOPK:-1}"
+SELECTOR_LOW_CONF_TOPK="${SELECTOR_LOW_CONF_TOPK:-2}"
+ROUTER_LLM_MODEL_PATH="${ROUTER_LLM_MODEL_PATH:-Qwen/Qwen2.5-14B-Instruct-AWQ}"
+ROUTER_LLM_MAX_NEW_TOKENS="${ROUTER_LLM_MAX_NEW_TOKENS:-96}"
+ROUTER_LLM_BATCH_SIZE="${ROUTER_LLM_BATCH_SIZE:-256}"
 
 # shellcheck source=/dev/null
 source "$MULTI_RUN_HELPER"
@@ -81,12 +95,42 @@ format_user_top_pct() {
 }
 
 
+normalize_selection_mode() {
+  case "$1" in
+    ""|route|simple) printf '%s' "simple" ;;
+    llm|llm_router) printf '%s' "llm" ;;
+    *)
+      echo "unsupported SELECTION_MODE: $1 (supported: simple, llm)" >&2
+      exit 1
+      ;;
+  esac
+}
+
+
+normalize_context_filter_mode() {
+  case "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" in
+    ""|all|none) printf '%s' "all" ;;
+    both|full|full_context|has_full_context|all_used) printf '%s' "has_full_context" ;;
+    has_user_interest|user_interest) printf '%s' "has_user_interest" ;;
+    has_item_feature|item_feature) printf '%s' "has_item_feature" ;;
+    *)
+      echo "unsupported CONTEXT_FILTER_MODE: $1 (supported: all, has_user_interest, has_item_feature, has_full_context)" >&2
+      exit 1
+      ;;
+  esac
+}
+
+
 USER_TOP_PCT_TAG="$(format_user_top_pct "$USER_TOP_PCT")"
 TAG="${TAG:-top${RECOMMENDED_ITEM_TOPK}}"
 RECOMMENDATION_FILE="${RECOMMENDATION_FILE:-$SCRIPT_DIR/data/$DATASET/$REC_MODEL/top${RECOMMENDED_ITEM_TOPK}.txt}"
 EXPLAIN_OUTPUT_ROOT="${EXPLAIN_OUTPUT_ROOT:-$SCRIPT_DIR/outputs/$DATASET/$USER_TOP_PCT_TAG/$TAG/$REC_MODEL}"
 MODULE6_EXPLAIN_ANALYSIS_DIR="${MODULE6_EXPLAIN_ANALYSIS_DIR:-$EXPLAIN_OUTPUT_ROOT/$EXPLAIN_OUTPUT_NAME/analysis}"
 SFT_OUTPUT_DIR="${SFT_OUTPUT_DIR:-$LLAMA_FACTORY_DIR/data/$DATASET/$USER_TOP_PCT_TAG/$TAG/$REC_MODEL}"
+GOLD_PROMPT_FILE="${GOLD_PROMPT_FILE:-$EXPLAIN_OUTPUT_ROOT/pseudo-gold/pseudo_gold_joint_gen_prompts.csv}"
+
+SELECTION_MODE="$(normalize_selection_mode "$SELECTION_MODE")"
+CONTEXT_FILTER_MODE="$(normalize_context_filter_mode "$CONTEXT_FILTER_MODE")"
 
 stage_efficiency_init "$MODULE6_EXPLAIN_ANALYSIS_DIR" "module6-explain"
 stage_efficiency_add_metadata "dataset" "$DATASET"
@@ -103,7 +147,15 @@ stage_efficiency_add_metadata "explain_output_name" "$EXPLAIN_OUTPUT_NAME"
 stage_efficiency_add_metadata "recommendation_file" "$RECOMMENDATION_FILE"
 stage_efficiency_add_metadata "base_model_path" "$BASE_MODEL_PATH"
 stage_efficiency_add_metadata "use_routing" "$USE_ROUTING"
-
+stage_efficiency_add_metadata "selection_mode" "$SELECTION_MODE"
+stage_efficiency_add_metadata "context_filter_mode" "$CONTEXT_FILTER_MODE"
+stage_efficiency_add_metadata "moe_candidate_kinds" "$MOE_CANDIDATE_KINDS"
+stage_efficiency_add_metadata "selector_model_dir" "$SELECTOR_MODEL_DIR"
+stage_efficiency_add_metadata "selector_topk" "$SELECTOR_TOPK"
+stage_efficiency_add_metadata "selector_confidence_threshold" "$SELECTOR_CONFIDENCE_THRESHOLD"
+stage_efficiency_add_metadata "selector_high_conf_topk" "$SELECTOR_HIGH_CONF_TOPK"
+stage_efficiency_add_metadata "selector_low_conf_topk" "$SELECTOR_LOW_CONF_TOPK"
+stage_efficiency_add_metadata "router_llm_model_path" "$ROUTER_LLM_MODEL_PATH"
 
 target_kind_dirname() {
   case "$1" in
@@ -229,7 +281,7 @@ resolve_text_model_path_for_kind() {
 
   local target_dirname
   target_dirname="$(target_kind_dirname "$target_kind")"
-  printf '%s' "${MODEL_ROOT}/${target_dirname}/${DATASET}/${REC_MODEL}/${USER_TOP_PCT_TAG}/${TAG}/merged"
+  printf '%s' "${MODEL_ROOT}/${DATASET}/${USER_TOP_PCT_TAG}/${TAG}/${REC_MODEL}/${target_dirname}/merged"
 }
 
 
@@ -246,6 +298,32 @@ count_allowed_pairs() {
     return 0
   fi
   echo $((lines - 1))
+}
+
+
+build_context_filtered_pairs_file() {
+  local base_pairs_file="${1:-}"
+  if [[ "$CONTEXT_FILTER_MODE" == "all" ]]; then
+    printf '%s' "$base_pairs_file"
+    return 0
+  fi
+
+  local final_output_dir="${EXPLAIN_OUTPUT_ROOT}/${EXPLAIN_OUTPUT_NAME}"
+  local filter_dir="${final_output_dir}/filters"
+  local filter_pairs_file="${filter_dir}/${CONTEXT_FILTER_MODE}_pairs.csv"
+  local filter_args=()
+
+  mkdir -p "$filter_dir"
+  if [[ -n "$base_pairs_file" ]]; then
+    filter_args+=(--base_pairs_file "$base_pairs_file")
+  fi
+  "$ANALYSIS_PYTHON_BIN" "$SCRIPT_DIR/build_context_filtered_pairs.py" \
+    --gold_prompt_file "$GOLD_PROMPT_FILE" \
+    --output_pairs_file "$filter_pairs_file" \
+    --filter_mode "$CONTEXT_FILTER_MODE" \
+    "${filter_args[@]}" >&2
+
+  printf '%s' "$filter_pairs_file"
 }
 
 
@@ -283,9 +361,27 @@ run_explain_for_kind() {
   local temp_root_dir="${final_output_dir}/tmp"
   local temp_output_dir="${temp_root_dir}/${target_dirname}"
   local allowed_pairs_file=""
-  if [[ "$USE_ROUTING" == "1" ]]; then
+  if [[ "$SELECTION_MODE" == "llm" ]]; then
+    local routing_dir="${final_output_dir}/routing"
+    case "$target_kind" in
+      history_only|history-only) allowed_pairs_file="${routing_dir}/history_only_pairs.csv" ;;
+      user_interest) allowed_pairs_file="${routing_dir}/user_interest_pairs.csv" ;;
+      item_feature) allowed_pairs_file="${routing_dir}/item_feature_pairs.csv" ;;
+      joint) allowed_pairs_file="${routing_dir}/joint_pairs.csv" ;;
+    esac
+    allowed_pairs_file="$(build_context_filtered_pairs_file "$allowed_pairs_file")"
+    local allowed_pair_count
+    allowed_pair_count="$(count_allowed_pairs "$allowed_pairs_file")"
+    if [[ "$allowed_pair_count" -eq 0 ]]; then
+      rm -rf "$temp_output_dir"
+      echo "[Skip] ${target_kind}: no llm-routed samples in ${allowed_pairs_file}"
+      return 0
+    fi
+    echo "[LLM Routing] ${target_kind}: allowed_pairs=${allowed_pair_count}"
+  elif [[ "$USE_ROUTING" == "1" ]]; then
     local routing_dir="${final_output_dir}/routing"
     allowed_pairs_file="${routing_dir}/${target_kind}_pairs.csv"
+    allowed_pairs_file="$(build_context_filtered_pairs_file "$allowed_pairs_file")"
     local allowed_pair_count
     allowed_pair_count="$(count_allowed_pairs "$allowed_pairs_file")"
     if [[ "$allowed_pair_count" -eq 0 ]]; then
@@ -294,6 +390,16 @@ run_explain_for_kind() {
       return 0
     fi
     echo "[Routing] ${target_kind}: allowed_pairs=${allowed_pair_count}"
+  elif [[ "$CONTEXT_FILTER_MODE" != "all" ]]; then
+    allowed_pairs_file="$(build_context_filtered_pairs_file "")"
+    local allowed_pair_count
+    allowed_pair_count="$(count_allowed_pairs "$allowed_pairs_file")"
+    if [[ "$allowed_pair_count" -eq 0 ]]; then
+      rm -rf "$temp_output_dir"
+      echo "[Skip] ${target_kind}: no context-filtered samples in ${allowed_pairs_file}"
+      return 0
+    fi
+    echo "[Context Filter] ${target_kind}: allowed_pairs=${allowed_pair_count}"
   else
     echo "[Routing Disabled] ${target_kind}: using all pairs from ${RECOMMENDATION_FILE}"
   fi
@@ -398,6 +504,15 @@ echo "explain_output_root=$EXPLAIN_OUTPUT_ROOT"
 echo "explain_output_name=$EXPLAIN_OUTPUT_NAME"
 echo "recommendation_file=$RECOMMENDATION_FILE"
 echo "use_routing=$USE_ROUTING"
+echo "selection_mode=$SELECTION_MODE"
+echo "context_filter_mode=$CONTEXT_FILTER_MODE"
+echo "moe_candidate_kinds=$MOE_CANDIDATE_KINDS"
+echo "selector_model_dir=${SELECTOR_MODEL_DIR:-<unset>}"
+echo "selector_topk=$SELECTOR_TOPK"
+echo "selector_confidence_threshold=${SELECTOR_CONFIDENCE_THRESHOLD:-<unset>}"
+echo "selector_high_conf_topk=$SELECTOR_HIGH_CONF_TOPK"
+echo "selector_low_conf_topk=$SELECTOR_LOW_CONF_TOPK"
+echo "router_llm_model_path=$ROUTER_LLM_MODEL_PATH"
 echo "interest_selector=$INTEREST_SELECTOR"
 echo "selector_vllm_model_path=$SELECTOR_VLLM_MODEL_PATH"
 echo "max_history_items=${MAX_HISTORY_ITEMS:-<script-default>}"
@@ -409,7 +524,37 @@ if [[ -z "$BASE_MODEL_PATH" && -z "$HISTORY_ONLY_MODEL_PATH" && -z "$USER_INTERE
   require_dir "$MODEL_ROOT"
 fi
 
-if [[ "$USE_ROUTING" == "1" ]] && contains_stage "prepare-routing"; then
+if [[ "$SELECTION_MODE" == "llm" ]] && contains_stage "prepare-routing"; then
+  llm_router_args=(
+    --gold_prompt_file "$EXPLAIN_OUTPUT_ROOT/pseudo-gold/pseudo_gold_joint_gen_prompts.csv"
+    --routing_output_dir "$EXPLAIN_OUTPUT_ROOT/$EXPLAIN_OUTPUT_NAME/routing"
+    --predictions_csv "$EXPLAIN_OUTPUT_ROOT/$EXPLAIN_OUTPUT_NAME/routing/selector_predictions.csv"
+    --llm_infer_backend vllm
+    --vllm_model_path "$ROUTER_LLM_MODEL_PATH"
+    --vllm_gpu_memory_utilization "$VLLM_GPU_MEMORY_UTILIZATION"
+    --vllm_max_model_len "$VLLM_MAX_MODEL_LEN"
+    --vllm_max_num_seqs "$VLLM_MAX_NUM_SEQS"
+    --vllm_max_new_tokens "$ROUTER_LLM_MAX_NEW_TOKENS"
+    --vllm_batch_size "$ROUTER_LLM_BATCH_SIZE"
+    --topk "$SELECTOR_TOPK"
+    --high_conf_topk "$SELECTOR_HIGH_CONF_TOPK"
+    --low_conf_topk "$SELECTOR_LOW_CONF_TOPK"
+  )
+  if [[ -n "$SELECTOR_CONFIDENCE_THRESHOLD" ]]; then
+    llm_router_args+=(--confidence_threshold "$SELECTOR_CONFIDENCE_THRESHOLD")
+  fi
+  run_stage "prepare-llm-routing" \
+    env \
+      DATASET="$DATASET" \
+      REC_MODEL="$REC_MODEL" \
+      USER_TOP_PCT="$USER_TOP_PCT" \
+      RECOMMENDED_ITEM_TOPK="$RECOMMENDED_ITEM_TOPK" \
+      TAG="$TAG" \
+      ROUTING_OUTPUT_DIR="$EXPLAIN_OUTPUT_ROOT/$EXPLAIN_OUTPUT_NAME/routing" \
+      GOLD_PROMPT_FILE="$GOLD_PROMPT_FILE" \
+      "$ANALYSIS_PYTHON_BIN" "$SCRIPT_DIR/prepare_explain_routing_llm.py" \
+        "${llm_router_args[@]}"
+elif [[ "$USE_ROUTING" == "1" ]] && contains_stage "prepare-routing"; then
   run_stage "prepare-routing" \
     env \
       DATASET="$DATASET" \
@@ -418,6 +563,7 @@ if [[ "$USE_ROUTING" == "1" ]] && contains_stage "prepare-routing"; then
       RECOMMENDED_ITEM_TOPK="$RECOMMENDED_ITEM_TOPK" \
       TAG="$TAG" \
       ROUTING_OUTPUT_DIR="$EXPLAIN_OUTPUT_ROOT/$EXPLAIN_OUTPUT_NAME/routing" \
+      GOLD_PROMPT_FILE="$GOLD_PROMPT_FILE" \
       "$ANALYSIS_PYTHON_BIN" "$SCRIPT_DIR/prepare_explain_routing.py"
 elif [[ "$USE_ROUTING" != "1" ]] && contains_stage "prepare-routing"; then
   echo
@@ -425,7 +571,11 @@ elif [[ "$USE_ROUTING" != "1" ]] && contains_stage "prepare-routing"; then
 fi
 
 if contains_stage "explain"; then
-  read -r -a target_kinds_args <<< "$TARGET_KINDS"
+  if [[ "$SELECTION_MODE" == "llm" ]]; then
+    read -r -a target_kinds_args <<< "$MOE_CANDIDATE_KINDS"
+  else
+    read -r -a target_kinds_args <<< "$TARGET_KINDS"
+  fi
   mapfile -t target_kinds_args < <(resolve_available_target_kinds "${target_kinds_args[@]}")
   if [[ "${#target_kinds_args[@]}" -eq 0 ]]; then
     echo "[explain] no non-empty target kinds found under $SFT_OUTPUT_DIR"
@@ -436,13 +586,36 @@ if contains_stage "explain"; then
 fi
 
 if contains_stage "merge"; then
-  run_stage "merge-explain" \
-    env \
-      DATASET="$DATASET" \
-      TAG="$TAG" \
-      EXPLAIN_OUTPUT_DIR="$EXPLAIN_OUTPUT_ROOT/$EXPLAIN_OUTPUT_NAME" \
-      EXPLAIN_TMP_ROOT="$EXPLAIN_OUTPUT_ROOT/$EXPLAIN_OUTPUT_NAME/tmp" \
-      "$ANALYSIS_PYTHON_BIN" "$SCRIPT_DIR/merge_explain_outputs.py"
+  if [[ "$SELECTION_MODE" == "llm" ]]; then
+    moe_merge_args=()
+    if [[ "$SELECTOR_TOPK" == "1" && -z "$SELECTOR_CONFIDENCE_THRESHOLD" ]]; then
+      moe_merge_args+=(--skip_single_candidate_judge)
+    fi
+    run_stage "select-moe-explain" \
+      env \
+        DATASET="$DATASET" \
+        TAG="$TAG" \
+        "$ANALYSIS_PYTHON_BIN" "$SCRIPT_DIR/moe_select_explanations.py" \
+        --tmp_root "$EXPLAIN_OUTPUT_ROOT/$EXPLAIN_OUTPUT_NAME/tmp" \
+        --output_dir "$EXPLAIN_OUTPUT_ROOT/$EXPLAIN_OUTPUT_NAME" \
+        --candidate_kinds "$(printf '%s' "$MOE_CANDIDATE_KINDS" | sed 's/history_only/history-only/g; s/user_interest/user-interest/g; s/item_feature/item-feature/g; s/joint/user-interest-and-item-feature/g')" \
+        --llm_infer_backend vllm \
+        --vllm_model_path "$MOE_JUDGE_MODEL_PATH" \
+        --vllm_gpu_memory_utilization "$VLLM_GPU_MEMORY_UTILIZATION" \
+        --vllm_max_model_len "$VLLM_MAX_MODEL_LEN" \
+        --vllm_max_num_seqs "$VLLM_MAX_NUM_SEQS" \
+        --vllm_max_new_tokens "$MOE_JUDGE_MAX_NEW_TOKENS" \
+        --vllm_batch_size "$MOE_JUDGE_BATCH_SIZE" \
+        "${moe_merge_args[@]}"
+  else
+    run_stage "merge-explain" \
+      env \
+        DATASET="$DATASET" \
+        TAG="$TAG" \
+        EXPLAIN_OUTPUT_DIR="$EXPLAIN_OUTPUT_ROOT/$EXPLAIN_OUTPUT_NAME" \
+        EXPLAIN_TMP_ROOT="$EXPLAIN_OUTPUT_ROOT/$EXPLAIN_OUTPUT_NAME/tmp" \
+        "$ANALYSIS_PYTHON_BIN" "$SCRIPT_DIR/merge_explain_outputs.py"
+  fi
 fi
 
 if contains_stage "analyze"; then

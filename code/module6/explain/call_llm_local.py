@@ -1,4 +1,7 @@
-from openai import OpenAI
+try:
+    from openai import OpenAI
+except Exception:
+    OpenAI = None
 from vllm_offline import OfflineTextLLM, VLLMConfig
 
 
@@ -77,6 +80,8 @@ def call_llm_no_image(prompt, port, model_name="review_summary_agent", infer_bac
             max_new_tokens=_offline_runtime["max_new_tokens"],
             temperature=0.0,
         )
+    if OpenAI is None:
+        raise ImportError("openai package is required for infer_backend=api")
     client = OpenAI(
         api_key='',
         base_url=f"http://127.0.0.1:{port}/v1",

@@ -36,10 +36,6 @@ MODE_SPECS = {
         "file": "main_history-only.py",
         "output_subdir": "base-llama",
     },
-    "context-only": {
-        "file": "main_history-only.py",
-        "output_subdir": "context-only",
-    },
 }
 
 

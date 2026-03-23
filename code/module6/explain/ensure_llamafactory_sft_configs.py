@@ -76,9 +76,7 @@ def yaml_output_dir(
     llama_factory_dir: str, target_kind: str, dataset: str, rec_model: str, user_top_pct: str, tag: str
 ) -> str:
     dirname = target_dirname(target_kind)
-    return os.path.join(
-        llama_factory_dir, "models", "explain_agent", dirname, dataset, rec_model, user_top_pct, tag, "lora"
-    )
+    return os.path.join(llama_factory_dir, "models", dataset, user_top_pct, tag, rec_model, dirname, "lora")
 
 
 def ensure_dataset_info(args) -> Dict[str, str]:
@@ -114,13 +112,38 @@ def ensure_yaml(args, dataset_names: Dict[str, str]) -> None:
     for target_kind in args.target_kinds:
         yaml_name = yaml_file_name(target_kind, args.dataset, args.rec_model, args.user_top_pct, args.recommended_item_topk)
         yaml_path = os.path.join(examples_dir, yaml_name)
-        if os.path.exists(yaml_path):
-            print(f"[train_yaml] exists: {yaml_path}")
-            continue
-
         output_dir = yaml_output_dir(
             args.llama_factory_dir, target_kind, args.dataset, args.rec_model, args.user_top_pct, args.tag
         )
+        if os.path.exists(yaml_path):
+            with open(yaml_path, "r", encoding="utf-8") as f:
+                content = f.read()
+
+            expected_line = f"output_dir: {output_dir}"
+            if "output_dir:" in content:
+                lines = content.splitlines()
+                updated_lines = []
+                changed = False
+                for line in lines:
+                    if line.startswith("output_dir:"):
+                        if line != expected_line:
+                            line = expected_line
+                            changed = True
+                    updated_lines.append(line)
+                if changed:
+                    with open(yaml_path, "w", encoding="utf-8") as f:
+                        f.write("\n".join(updated_lines) + "\n")
+                    print(f"[train_yaml] updated output_dir: {yaml_path}")
+                else:
+                    print(f"[train_yaml] exists: {yaml_path}")
+            else:
+                with open(yaml_path, "a", encoding="utf-8") as f:
+                    if content and not content.endswith("\n"):
+                        f.write("\n")
+                    f.write(expected_line + "\n")
+                print(f"[train_yaml] appended output_dir: {yaml_path}")
+            continue
+
         content = "\n".join(
             [
                 f"model_name_or_path: {args.base_model_path}",

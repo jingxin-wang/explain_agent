@@ -345,10 +345,10 @@ run_finetune() {
     target_dirname="$(target_kind_dirname "$target_kind")"
 
     local default_lora_output_dir
-    default_lora_output_dir="$LLAMA_FACTORY_DIR/models/explain_agent/$target_dirname/$DATASET/$REC_MODEL/$USER_TOP_PCT_TAG/$TAG/lora"
+    default_lora_output_dir="$LLAMA_FACTORY_DIR/models/$DATASET/$USER_TOP_PCT_TAG/$TAG/$REC_MODEL/$target_dirname/lora"
 
     local default_merged_output_dir
-    default_merged_output_dir="$LLAMA_FACTORY_DIR/models/explain_agent/$target_dirname/$DATASET/$REC_MODEL/$USER_TOP_PCT_TAG/$TAG/merged"
+    default_merged_output_dir="$LLAMA_FACTORY_DIR/models/$DATASET/$USER_TOP_PCT_TAG/$TAG/$REC_MODEL/$target_dirname/merged"
 
     local lora_output_dir="${LORA_OUTPUT_DIR:-$default_lora_output_dir}"
     local merged_output_dir="${MERGED_OUTPUT_DIR:-$default_merged_output_dir}"
