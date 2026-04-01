@@ -8,7 +8,7 @@ from typing import Dict, List, Tuple
 import numpy as np
 from tqdm import tqdm
 
-from common import batch_iterator, data_partition_from_txt, evaluate_holdout, sigmoid_neg
+from common import batch_iterator, data_partition_from_txt, evaluate_holdout_detailed, load_sample_file, sigmoid_neg
 
 
 def ensure_dir(path: str) -> None:
@@ -60,10 +60,34 @@ def save_checkpoint(
     )
 
 
+def load_checkpoint(path: str) -> Tuple[np.ndarray, np.ndarray, np.ndarray, Dict[str, float]]:
+    data = np.load(path, allow_pickle=False)
+    meta: Dict[str, float] = {}
+    meta_raw = data.get("meta")
+    if meta_raw is not None:
+        try:
+            meta = json.loads(str(meta_raw))
+        except Exception:
+            meta = {}
+    return data["user_factors"], data["item_factors"], data["item_bias"], meta
+
+
 def format_log_metric(value: float) -> str:
     if isinstance(value, float) and math.isnan(value):
         return ""
     return f"{value:.6f}"
+
+
+def format_metric_block(name: str, metrics: dict) -> str:
+    return (
+        f"{name} users={metrics.get('users', 0)} "
+        f"HR@1={metrics.get('hr@1', 0.0):.4f} "
+        f"HR@5={metrics.get('hr@5', 0.0):.4f} "
+        f"HR@10={metrics.get('hr@10', 0.0):.4f} "
+        f"NDCG@5={metrics.get('ndcg@5', 0.0):.4f} "
+        f"NDCG@10={metrics.get('ndcg@10', 0.0):.4f} "
+        f"MRR@10={metrics.get('mrr@10', 0.0):.4f}"
+    )
 
 
 def train(args: argparse.Namespace) -> None:
@@ -71,6 +95,7 @@ def train(args: argparse.Namespace) -> None:
     write_args(args.output_dir, args)
 
     dataset, observed_items = data_partition_from_txt(args.input_txt)
+    sample_map = load_sample_file(args.sample_file) if args.sample_file else {}
     user_train, user_valid, user_test, usernum, itemnum = dataset
     train_users = np.asarray(
         [user_id for user_id in range(1, usernum + 1) if user_train.get(user_id)],
@@ -90,9 +115,14 @@ def train(args: argparse.Namespace) -> None:
     best_valid_ndcg = -1.0
     best_checkpoint_path = args.checkpoint_path
     start_time = time.time()
+    best_valid_metrics = None
+    best_test_metrics = None
 
     with open(log_path, "w", encoding="utf-8") as log_f:
-        log_f.write("epoch\tloss\tvalid_ndcg\tvalid_hr\ttest_ndcg\ttest_hr\tvalid_users\n")
+        log_f.write(
+            "epoch\tloss\tvalid_hr@1\tvalid_hr@5\tvalid_hr@10\tvalid_ndcg@5\tvalid_ndcg@10\tvalid_mrr@10\t"
+            "test_hr@1\ttest_hr@5\ttest_hr@10\ttest_ndcg@5\ttest_ndcg@10\ttest_mrr@10\tvalid_users\n"
+        )
         for epoch in range(1, args.num_epochs + 1):
             rng.shuffle(train_users)
             epoch_loss = 0.0
@@ -141,14 +171,12 @@ def train(args: argparse.Namespace) -> None:
                 progress.set_postfix(loss=f"{batch_loss:.4f}")
 
             avg_epoch_loss = epoch_loss / max(1, train_users.shape[0])
-            valid_ndcg = math.nan
-            valid_hr = math.nan
-            test_ndcg = math.nan
-            test_hr = math.nan
+            valid_metrics = None
+            test_metrics = None
             valid_users = 0
             should_eval = (epoch % args.eval_every == 0) or (epoch == args.num_epochs)
             if should_eval:
-                valid_ndcg, valid_hr, valid_users = evaluate_holdout(
+                valid_metrics = evaluate_holdout_detailed(
                     user_factors=user_factors,
                     item_factors=item_factors,
                     item_bias=item_bias,
@@ -159,8 +187,9 @@ def train(args: argparse.Namespace) -> None:
                     rng=np.random.default_rng(args.seed + epoch),
                     topk=args.eval_topk,
                     num_eval_negatives=args.num_eval_negatives,
+                    sample_map=sample_map,
                 )
-                test_ndcg, test_hr, _ = evaluate_holdout(
+                test_metrics = evaluate_holdout_detailed(
                     user_factors=user_factors,
                     item_factors=item_factors,
                     item_bias=item_bias,
@@ -171,9 +200,14 @@ def train(args: argparse.Namespace) -> None:
                     rng=np.random.default_rng(args.seed + 10_000 + epoch),
                     topk=args.eval_topk,
                     num_eval_negatives=args.num_eval_negatives,
+                    sample_map=sample_map,
                 )
+                valid_users = int(valid_metrics.get("users", 0))
+                valid_ndcg = float(valid_metrics.get("ndcg@10", 0.0))
                 if valid_ndcg >= best_valid_ndcg:
                     best_valid_ndcg = valid_ndcg
+                    best_valid_metrics = dict(valid_metrics)
+                    best_test_metrics = dict(test_metrics)
                     save_checkpoint(
                         best_checkpoint_path,
                         user_factors,
@@ -187,23 +221,22 @@ def train(args: argparse.Namespace) -> None:
                             "l2_emb": args.l2_emb,
                             "train_dir": args.train_dir,
                             "elapsed_seconds": time.time() - start_time,
-                            "valid_ndcg": valid_ndcg,
-                            "valid_hr": valid_hr,
-                            "test_ndcg": test_ndcg,
-                            "test_hr": test_hr,
+                            "valid_metrics": best_valid_metrics,
+                            "test_metrics": best_test_metrics,
                         },
                     )
 
             if should_eval:
                 log_f.write(
-                    f"{epoch}\t{avg_epoch_loss:.6f}\t{format_log_metric(valid_ndcg)}\t{format_log_metric(valid_hr)}\t"
-                    f"{format_log_metric(test_ndcg)}\t{format_log_metric(test_hr)}\t{valid_users}\n"
+                    f"{epoch}\t{avg_epoch_loss:.6f}\t"
+                    f"{format_log_metric(valid_metrics['hr@1'])}\t{format_log_metric(valid_metrics['hr@5'])}\t{format_log_metric(valid_metrics['hr@10'])}\t"
+                    f"{format_log_metric(valid_metrics['ndcg@5'])}\t{format_log_metric(valid_metrics['ndcg@10'])}\t{format_log_metric(valid_metrics['mrr@10'])}\t"
+                    f"{format_log_metric(test_metrics['hr@1'])}\t{format_log_metric(test_metrics['hr@5'])}\t{format_log_metric(test_metrics['hr@10'])}\t"
+                    f"{format_log_metric(test_metrics['ndcg@5'])}\t{format_log_metric(test_metrics['ndcg@10'])}\t{format_log_metric(test_metrics['mrr@10'])}\t"
+                    f"{valid_users}\n"
                 )
                 log_f.flush()
-                print(
-                    "epoch=%d loss=%.6f valid_ndcg=%.4f valid_hr=%.4f test_ndcg=%.4f test_hr=%.4f"
-                    % (epoch, avg_epoch_loss, valid_ndcg, valid_hr, test_ndcg, test_hr)
-                )
+                print(f"epoch={epoch} loss={avg_epoch_loss:.6f} {format_metric_block('valid', valid_metrics)} {format_metric_block('test', test_metrics)}")
             else:
                 print(f"epoch={epoch} loss={avg_epoch_loss:.6f}")
 
@@ -221,9 +254,51 @@ def train(args: argparse.Namespace) -> None:
                 "l2_emb": args.l2_emb,
                 "train_dir": args.train_dir,
                 "elapsed_seconds": time.time() - start_time,
+                "best_valid_metrics": best_valid_metrics or {},
+                "best_test_metrics": best_test_metrics or {},
             },
         )
+
+    best_user_factors, best_item_factors, best_item_bias, checkpoint_meta = load_checkpoint(best_checkpoint_path)
+    final_test_metrics = evaluate_holdout_detailed(
+        user_factors=best_user_factors,
+        item_factors=best_item_factors,
+        item_bias=best_item_bias,
+        user_train=user_train,
+        holdout=user_test,
+        observed_items=observed_items,
+        itemnum=itemnum,
+        rng=np.random.default_rng(args.seed + 20_000),
+        topk=args.eval_topk,
+        num_eval_negatives=args.num_eval_negatives,
+        sample_map=sample_map,
+    )
+    with open(log_path, "a", encoding="utf-8") as log_f:
+        log_f.write(
+            "final_test\t\t\t\t\t\t\t\t"
+            f"{format_log_metric(final_test_metrics['hr@1'])}\t{format_log_metric(final_test_metrics['hr@5'])}\t{format_log_metric(final_test_metrics['hr@10'])}\t"
+            f"{format_log_metric(final_test_metrics['ndcg@5'])}\t{format_log_metric(final_test_metrics['ndcg@10'])}\t{format_log_metric(final_test_metrics['mrr@10'])}\t"
+            f"{int(final_test_metrics.get('users', 0))}\n"
+        )
+
+    summary = {
+        "dataset": args.dataset,
+        "input_txt": os.path.abspath(args.input_txt),
+        "output_dir": os.path.abspath(args.output_dir),
+        "checkpoint_path": best_checkpoint_path,
+        "best_checkpoint_meta": checkpoint_meta,
+        "best_valid_metrics": best_valid_metrics or {},
+        "best_test_metrics": best_test_metrics or {},
+        "final_test_metrics": final_test_metrics,
+        "train_args": vars(args),
+    }
+    summary_path = os.path.join(args.output_dir, "training_summary.json")
+    with open(summary_path, "w", encoding="utf-8") as f:
+        json.dump(summary, f, indent=2, sort_keys=True)
+
     print(f"[mf-train] checkpoint saved to {best_checkpoint_path}")
+    print(f"[mf-final-test] {format_metric_block('test', final_test_metrics)}")
+    print(f"[mf-train] summary saved to {summary_path}")
 
 
 def parse_args() -> argparse.Namespace:
@@ -242,6 +317,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--eval_every", type=int, default=10)
     parser.add_argument("--eval_topk", type=int, default=10)
     parser.add_argument("--num_eval_negatives", type=int, default=100)
+    parser.add_argument("--sample_file", default="")
     return parser.parse_args()
 
 

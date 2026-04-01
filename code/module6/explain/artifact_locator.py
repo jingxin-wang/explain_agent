@@ -46,22 +46,31 @@ def _extract_module3_experiment(path: str, dataset: str):
     marker = f"/module3/output/{dataset}/"
     idx = norm.find(marker)
     if idx < 0:
-        return ("", None)
+        return ("", None, "")
     remainder = norm[idx + len(marker):]
     parts = remainder.split("/")
     if len(parts) < 2:
-        return ("", None)
+        return ("", None, "")
     pct_tag = parts[0]
     top_part = parts[1]
+    rec_model = parts[2] if len(parts) >= 3 else ""
     m = re.fullmatch(r"top(\d+)", top_part)
     if not m:
-        return (pct_tag, None)
-    return (pct_tag, int(m.group(1)))
+        return (pct_tag, None, rec_model)
+    return (pct_tag, int(m.group(1)), rec_model)
 
 
-def _pick_module3_feature_with_reuse(base_dir: str, dataset: str, user_top_pct, recommended_item_topk, filename_pattern: str) -> str:
+def _pick_module3_feature_with_reuse(
+    base_dir: str,
+    dataset: str,
+    user_top_pct,
+    recommended_item_topk,
+    filename_pattern: str,
+    rec_model: str = "",
+) -> str:
     requested_pct = format_user_top_pct_tag(user_top_pct)
     requested_topk = int(recommended_item_topk)
+    requested_model = str(rec_model or "").strip().lower()
     matches = [
         path
         for path in glob.glob(os.path.join(base_dir, "**", filename_pattern), recursive=True)
@@ -72,9 +81,11 @@ def _pick_module3_feature_with_reuse(base_dir: str, dataset: str, user_top_pct, 
 
     ranked = []
     for path in matches:
-        pct_tag, topk = _extract_module3_experiment(path, dataset)
+        pct_tag, topk, path_rec_model = _extract_module3_experiment(path, dataset)
         if pct_tag != requested_pct or topk is None:
             continue
+        path_model_norm = str(path_rec_model or "").strip().lower()
+        model_priority = 0 if (requested_model and path_model_norm == requested_model) else 1
         # priority:
         # 0: exact topk
         # 1: larger topk reusable for smaller requests, prefer the smallest sufficient one
@@ -88,10 +99,10 @@ def _pick_module3_feature_with_reuse(base_dir: str, dataset: str, user_top_pct, 
         else:
             priority = 2
             distance = requested_topk - topk
-        ranked.append((priority, distance, topk, os.path.basename(path), path))
+        ranked.append((model_priority, priority, distance, topk, os.path.basename(path), path))
 
     if ranked:
-        ranked.sort(key=lambda row: (row[0], row[1], -row[2] if row[0] == 2 else row[2], row[3]))
+        ranked.sort(key=lambda row: (row[0], row[1], row[2], -row[3] if row[1] == 2 else row[3], row[4]))
         return ranked[0][-1]
 
     preferred = format_experiment_tag(user_top_pct, recommended_item_topk)
@@ -106,12 +117,12 @@ def module2_review_interest_candidates(base_dir: str, user_top_pct) -> list[str]
     ]
 
 
-def module3_item_feature_candidates(base_dir: str, user_top_pct, recommended_item_topk) -> list[str]:
+def module3_item_feature_candidates(base_dir: str, user_top_pct, recommended_item_topk, rec_model: str = "") -> list[str]:
     dataset = os.path.basename(os.path.normpath(base_dir))
     return [
-        _pick_module3_feature_with_reuse(base_dir, dataset, user_top_pct, recommended_item_topk, "review_feature_*.csv"),
-        _pick_module3_feature_with_reuse(base_dir, dataset, user_top_pct, recommended_item_topk, "image_feature_*.csv"),
-        _pick_module3_feature_with_reuse(base_dir, dataset, user_top_pct, recommended_item_topk, "text_attribute_feature*.csv"),
+        _pick_module3_feature_with_reuse(base_dir, dataset, user_top_pct, recommended_item_topk, "review_feature_*.csv", rec_model=rec_model),
+        _pick_module3_feature_with_reuse(base_dir, dataset, user_top_pct, recommended_item_topk, "image_feature_*.csv", rec_model=rec_model),
+        _pick_module3_feature_with_reuse(base_dir, dataset, user_top_pct, recommended_item_topk, "text_attribute_feature*.csv", rec_model=rec_model),
     ]
 
 

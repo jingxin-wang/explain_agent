@@ -317,6 +317,22 @@ def _normalize_user_scores(item_ids: List[int], user_score_map: Optional[Dict[in
     }
 
 
+def _normalize_score_map(score_map: Dict[int, float]) -> Dict[int, float]:
+    if not score_map:
+        return {}
+    values = [float(value) for value in score_map.values()]
+    if not values:
+        return {}
+    min_v = min(values)
+    max_v = max(values)
+    if max_v <= min_v:
+        return {item_id: 1.0 for item_id in score_map}
+    return {
+        item_id: (float(value) - min_v) / (max_v - min_v)
+        for item_id, value in score_map.items()
+    }
+
+
 def _resolve_stage_keep_count(total: int, abs_topk: int, ratio: float) -> int:
     if total <= 0:
         return 0
@@ -486,6 +502,28 @@ def _finalize_rows_for_weight(
         row.pop("_item_feature", None)
         row.pop("_sort_final", None)
         row.pop("_sort_base", None)
+        row.pop("_sort_vanilla", None)
+    return kept
+
+
+def _finalize_rows_for_mode(
+    scored_rows: List[dict],
+    *,
+    final_topk: int,
+    sort_key: str,
+) -> List[dict]:
+    ranked_rows = [dict(row) for row in scored_rows]
+    ranked_rows.sort(key=lambda row: (-float(row[sort_key]), -float(row["_sort_base"]), row["orig_rank"], row["item_id"]))
+    keep_count = min(len(ranked_rows), max(1, final_topk if final_topk > 0 else len(ranked_rows)))
+    kept = ranked_rows[:keep_count]
+    for new_rank, row in enumerate(kept, start=1):
+        row["new_rank"] = new_rank
+    for row in kept:
+        row.pop("_cheap_evidence", None)
+        row.pop("_item_feature", None)
+        row.pop("_sort_final", None)
+        row.pop("_sort_base", None)
+        row.pop("_sort_vanilla", None)
     return kept
 
 
@@ -497,16 +535,19 @@ def _rerank_for_user(
     recommendation_score_map: Dict[int, Dict[int, float]],
     final_topk: int,
     lambda_base: float,
+    embedding_model_path: str,
+    embedding_device: str,
     llm_refine_topk: int,
     llm_weights: List[float],
     llm_port: int,
     llm_model_name: str,
     llm_infer_backend: str,
     llm_batch_size: int,
-) -> Dict[str, Tuple[List[int], List[dict]]]:
+) -> Tuple[List[int], List[dict], Dict[str, Tuple[List[int], List[dict]]]]:
     scored_rows = []
     total = len(item_ids)
     normalized_scores = _normalize_user_scores(item_ids, recommendation_score_map.get(user_id))
+
     for rank_idx, item_id in enumerate(item_ids):
         raw_score = recommendation_score_map.get(user_id, {}).get(item_id)
         base_score = normalized_scores.get(item_id, _base_rank_score(rank_idx, total))
@@ -528,20 +569,33 @@ def _rerank_for_user(
             "_cheap_evidence": evidence_score,
             "_item_feature": item_feature,
             "_sort_final": final_score,
+            "_sort_vanilla": base_score,
             "_sort_base": base_score,
         })
 
     scored_rows.sort(key=lambda row: (-row["_sort_final"], -row["_sort_base"], row["orig_rank"], row["item_id"]))
     if any(weight > 0 for weight in llm_weights):
-        scored_rows = _apply_pointwise_llm_scores(
+        refine_count = _resolve_stage_keep_count(len(scored_rows), llm_refine_topk, 0.0)
+        refined_rows = _apply_pointwise_llm_scores(
             user_id=user_id,
-            scored_rows=scored_rows[:_resolve_stage_keep_count(len(scored_rows), llm_refine_topk, 0.0)],
+            scored_rows=scored_rows[:refine_count],
             user_interest=user_interest,
             llm_port=llm_port,
             llm_model_name=llm_model_name,
             llm_infer_backend=llm_infer_backend,
             llm_batch_size=llm_batch_size,
         )
+        scored_rows = refined_rows + scored_rows[refine_count:]
+    vanilla_rows = _finalize_rows_for_mode(
+        scored_rows=scored_rows,
+        final_topk=final_topk,
+        sort_key="_sort_vanilla",
+    )
+    coarse_rows = _finalize_rows_for_mode(
+        scored_rows=scored_rows,
+        final_topk=final_topk,
+        sort_key="_sort_final",
+    )
     results: Dict[str, Tuple[List[int], List[dict]]] = {}
     for weight in llm_weights:
         key = str(weight)
@@ -552,7 +606,14 @@ def _rerank_for_user(
             llm_weight=weight,
         )
         results[key] = ([row["item_id"] for row in kept], kept)
-    return results
+    return (
+        [row["item_id"] for row in vanilla_rows],
+        vanilla_rows,
+        {
+            "coarse": ([row["item_id"] for row in coarse_rows], coarse_rows),
+            **results,
+        },
+    )
 
 
 def _evaluate_rank_metrics(dataset_name: str, rec_map: Dict[int, List[int]], topk: int) -> dict:
@@ -614,23 +675,30 @@ def _default_user_interest_paths(dataset: str, user_top_pct: str) -> List[str]:
     return [path for path in module2_review_interest_candidates(base_dir, user_top_pct) if path]
 
 
-def _default_item_feature_paths(dataset: str, user_top_pct: str, recommended_item_topk: int) -> List[str]:
+def _default_item_feature_paths(dataset: str, user_top_pct: str, recommended_item_topk: int, rec_model: str = "") -> List[str]:
     base_dir = _resolve_module3_base(dataset)
-    return [path for path in module3_item_feature_candidates(base_dir, user_top_pct, recommended_item_topk) if path]
+    return [path for path in module3_item_feature_candidates(base_dir, user_top_pct, recommended_item_topk, rec_model=rec_model) if path]
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Explanation-aware reranking for recommendation results.")
     parser.add_argument("--dataset", required=True)
+    parser.add_argument("--rec_model", type=str, default="sasrec")
     parser.add_argument("--recommendation_file", required=True)
     parser.add_argument("--output_file", required=True)
+    parser.add_argument("--direct_recommendation_file", default="")
     parser.add_argument("--recommendation_score_file", default="")
     parser.add_argument("--details_output_file", default="")
     parser.add_argument("--metrics_output_file", default="")
+    parser.add_argument("--vanilla_output_file", default="")
+    parser.add_argument("--coarse_output_file", default="")
+    parser.add_argument("--embedding_output_file", default="")
     parser.add_argument("--user_top_pct", type=str, default="1.0")
     parser.add_argument("--recommended_item_topk", type=int, default=10, help="The candidate depth already used to build module3 features.")
     parser.add_argument("--final_topk", type=int, default=10)
     parser.add_argument("--lambda_base", type=float, default=0.65)
+    parser.add_argument("--embedding_model_path", type=str, default="")
+    parser.add_argument("--embedding_device", type=str, default="cpu", choices=["cpu", "cuda"])
     parser.add_argument("--max_user_interest_chars", type=int, default=1024)
     parser.add_argument("--max_item_feature_chars", type=int, default=1024)
     parser.add_argument("--user_interest_file", type=str, default="")
@@ -665,16 +733,29 @@ def main() -> None:
     if args.item_feature_file:
         item_feature_paths.append(args.item_feature_file)
     if not item_feature_paths:
-        item_feature_paths = _default_item_feature_paths(args.dataset, args.user_top_pct, args.recommended_item_topk)
+        item_feature_paths = _default_item_feature_paths(
+            args.dataset,
+            args.user_top_pct,
+            args.recommended_item_topk,
+            rec_model=args.rec_model,
+        )
 
     user_interest_map = _load_user_interest_map(user_interest_paths, args.max_user_interest_chars)
     item_feature_map = _merge_item_feature_maps(item_feature_paths, args.max_item_feature_chars)
     input_rec_map = _read_recommendation_map(args.recommendation_file)
+    direct_rec_map = _read_recommendation_map(args.direct_recommendation_file) if args.direct_recommendation_file else {}
     recommendation_score_map = _read_recommendation_score_map(args.recommendation_score_file)
+
+    output_stem, output_ext = os.path.splitext(args.output_file)
+    if not output_ext:
+        output_ext = ".txt"
+    vanilla_output_file = args.vanilla_output_file or f"{output_stem}_vanilla{output_ext}"
+    coarse_output_file = args.coarse_output_file or args.embedding_output_file or f"{output_stem}_coarse{output_ext}"
 
     if args.limit_to_interest_users:
         allowed_users = set(user_interest_map)
         input_rec_map = {user_id: items for user_id, items in input_rec_map.items() if user_id in allowed_users}
+        direct_rec_map = {user_id: items for user_id, items in direct_rec_map.items() if user_id in allowed_users}
         recommendation_score_map = {
             user_id: score_map
             for user_id, score_map in recommendation_score_map.items()
@@ -682,6 +763,7 @@ def main() -> None:
         }
 
     print(f"[Input] recommendation_file={args.recommendation_file}")
+    print(f"[Input] direct_recommendation_file={args.direct_recommendation_file or 'N/A'}")
     print(f"[Input] recommendation_score_file={args.recommendation_score_file or 'N/A'}")
     print(f"[Input] user_interest_files={len(user_interest_paths)}, item_feature_files={len(item_feature_paths)}")
     if user_interest_paths:
@@ -727,6 +809,8 @@ def main() -> None:
 
     reranked_maps: Dict[str, Dict[int, List[int]]] = {str(weight): {} for weight in llm_weight_values}
     detail_rows_map: Dict[str, List[dict]] = {str(weight): [] for weight in llm_weight_values}
+    vanilla_map: Dict[int, List[int]] = {}
+    coarse_map: Dict[int, List[int]] = {}
     matched_users = 0
     try:
         for user_id, item_ids in tqdm(
@@ -738,7 +822,7 @@ def main() -> None:
             user_interest = user_interest_map.get(user_id, "")
             if user_interest:
                 matched_users += 1
-            per_weight_results = _rerank_for_user(
+            vanilla_items, vanilla_rows, per_weight_results = _rerank_for_user(
                 user_id=user_id,
                 item_ids=item_ids,
                 user_interest=user_interest,
@@ -746,6 +830,8 @@ def main() -> None:
                 recommendation_score_map=recommendation_score_map,
                 final_topk=args.final_topk,
                 lambda_base=args.lambda_base,
+                embedding_model_path=args.embedding_model_path,
+                embedding_device=args.embedding_device,
                 llm_refine_topk=max(0, int(args.llm_refine_topk)),
                 llm_weights=llm_weight_values,
                 llm_port=args.llm_port,
@@ -753,7 +839,16 @@ def main() -> None:
                 llm_infer_backend=args.llm_infer_backend,
                 llm_batch_size=args.llm_batch_size,
             )
+            vanilla_map[user_id] = (
+                direct_rec_map.get(user_id, [])[: max(1, args.final_topk)]
+                if user_id in direct_rec_map
+                else vanilla_items
+            )
+            coarse_items, _ = per_weight_results["coarse"]
+            coarse_map[user_id] = coarse_items
             for weight_key, (reranked_items, rows) in per_weight_results.items():
+                if weight_key == "coarse":
+                    continue
                 reranked_maps[weight_key][user_id] = reranked_items
                 detail_rows_map[weight_key].extend(rows)
     finally:
@@ -761,7 +856,8 @@ def main() -> None:
             close_local_vllm()
 
     eval_topk = max(1, args.final_topk)
-    before_metrics = _evaluate_rank_metrics(args.dataset, {k: v[:eval_topk] for k, v in input_rec_map.items()}, eval_topk)
+    vanilla_metrics = _evaluate_rank_metrics(args.dataset, vanilla_map, eval_topk)
+    coarse_metrics = _evaluate_rank_metrics(args.dataset, coarse_map, eval_topk)
     metrics_note = "Metrics are computed on the current recommendation list against the SASRec held-out test item under the existing sampled-ranking pipeline."
     if multi_weight:
         best_weight = None
@@ -777,7 +873,7 @@ def main() -> None:
         for weight in llm_weight_values:
             after_metrics = _evaluate_rank_metrics(args.dataset, reranked_maps[str(weight)], eval_topk)
             metrics["weights"][str(weight)] = {
-                "before": before_metrics,
+                "before": vanilla_metrics,
                 "after": after_metrics,
             }
             if (
@@ -793,7 +889,8 @@ def main() -> None:
             print(
                 "[Metric] "
                 f"llm_weight={weight:.2f}; "
-                f"before HR@{eval_topk}={before_metrics['hr']:.4f}, NDCG@{eval_topk}={before_metrics['ndcg']:.4f}, MRR@{eval_topk}={before_metrics['mrr']:.4f}; "
+                f"vanilla HR@{eval_topk}={vanilla_metrics['hr']:.4f}, NDCG@{eval_topk}={vanilla_metrics['ndcg']:.4f}, MRR@{eval_topk}={vanilla_metrics['mrr']:.4f}; "
+                f"coarse HR@{eval_topk}={coarse_metrics['hr']:.4f}, NDCG@{eval_topk}={coarse_metrics['ndcg']:.4f}, MRR@{eval_topk}={coarse_metrics['mrr']:.4f}; "
                 f"after HR@{eval_topk}={after_metrics['hr']:.4f}, NDCG@{eval_topk}={after_metrics['ndcg']:.4f}, MRR@{eval_topk}={after_metrics['mrr']:.4f}"
             )
         primary_key = str(best_weight)
@@ -802,23 +899,41 @@ def main() -> None:
         print(f"[Select] best llm_weight by {args.best_weight_by} = {best_weight}")
     else:
         primary_key = str(primary_weight)
+        reranked_map = reranked_maps[primary_key]
         after_metrics = _evaluate_rank_metrics(args.dataset, reranked_map, eval_topk)
         metrics = {
             "dataset": args.dataset,
             "evaluation_topk": eval_topk,
             "sampled_ranking_note": metrics_note,
-            "before": before_metrics,
+            "before": vanilla_metrics,
             "after": after_metrics,
         }
         print(
             "[Metric] "
-            f"before HR@{eval_topk}={before_metrics['hr']:.4f}, NDCG@{eval_topk}={before_metrics['ndcg']:.4f}, MRR@{eval_topk}={before_metrics['mrr']:.4f}; "
+            f"vanilla HR@{eval_topk}={vanilla_metrics['hr']:.4f}, NDCG@{eval_topk}={vanilla_metrics['ndcg']:.4f}, MRR@{eval_topk}={vanilla_metrics['mrr']:.4f}; "
+            f"coarse HR@{eval_topk}={coarse_metrics['hr']:.4f}, NDCG@{eval_topk}={coarse_metrics['ndcg']:.4f}, MRR@{eval_topk}={coarse_metrics['mrr']:.4f}; "
             f"after HR@{eval_topk}={after_metrics['hr']:.4f}, NDCG@{eval_topk}={after_metrics['ndcg']:.4f}, MRR@{eval_topk}={after_metrics['mrr']:.4f}"
         )
 
     reranked_map = reranked_maps[primary_key]
     detail_rows = detail_rows_map[primary_key]
+    metrics["comparison"] = {
+        "vanilla": vanilla_metrics,
+        "coarse": coarse_metrics,
+        "evixrec": _evaluate_rank_metrics(args.dataset, reranked_map, eval_topk),
+    }
+    metrics["comparison_note"] = "Vanilla uses the direct top-k list when available; Coarse reranks the candidate list using base recommendation signals and evidence-match scores; EviXRec adds LLM refinement on top of the coarse rerank."
+    metrics["comparison_files"] = {
+        "vanilla": vanilla_output_file,
+        "coarse": coarse_output_file,
+        "evixrec": args.output_file,
+    }
+
+    _write_recommendation_map(vanilla_output_file, vanilla_map)
+    _write_recommendation_map(coarse_output_file, coarse_map)
     _write_recommendation_map(args.output_file, reranked_map)
+    print(f"[Output] vanilla recommendation saved to {vanilla_output_file}")
+    print(f"[Output] coarse recommendation saved to {coarse_output_file}")
     print(f"[Output] reranked recommendation saved to {args.output_file}")
     print(f"[Coverage] users_in_input={len(input_rec_map)}, users_with_interest={matched_users}")
 
@@ -829,8 +944,8 @@ def main() -> None:
                 f,
                 fieldnames=[
                     "user_id", "item_id", "orig_rank", "new_rank", "raw_rec_score",
-                    "base_score", "evidence_score", "cheap_score", "llm_score",
-                    "final_score", "matched_terms", "llm_reason",
+                    "base_score", "evidence_score", "cheap_score",
+                    "llm_score", "final_score", "matched_terms", "llm_reason",
                 ],
             )
             writer.writeheader()

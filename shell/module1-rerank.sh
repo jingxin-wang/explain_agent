@@ -17,8 +17,10 @@ LAMBDA_BASE="${LAMBDA_BASE:-0.65}"
 STAGES="${STAGES:-rerank publish plot}"
 LIMIT_TO_INTEREST_USERS="${LIMIT_TO_INTEREST_USERS:-1}"
 LLM_REFINE_TOPK="${LLM_REFINE_TOPK:-}"
-LLM_WEIGHT="${LLM_WEIGHT:-0/0.1/0.2/0.3/0.4/0.5/0.6/0.7/0.8/0.9/1}"
+LLM_WEIGHT="${LLM_WEIGHT:-0/0.1/0.2/0.3/0.4/0.5/0.6/0.7/0.8/0.9/1.0}"
 BEST_WEIGHT_BY="${BEST_WEIGHT_BY:-ndcg}"
+EMBEDDING_MODEL_PATH="${EMBEDDING_MODEL_PATH:-}"
+EMBEDDING_DEVICE="${EMBEDDING_DEVICE:-cpu}"
 LLM_INFER_BACKEND="${LLM_INFER_BACKEND:-vllm}"
 LLM_PORT="${LLM_PORT:-8016}"
 LLM_MODEL_NAME="${LLM_MODEL_NAME:-review_summary_agent}"
@@ -52,6 +54,19 @@ format_user_top_pct() {
     return 0
   fi
   printf '%s' "$value"
+}
+
+first_existing_path() {
+  local fallback="${1:-}"
+  shift || true
+  local candidate
+  for candidate in "$@"; do
+    if [[ -n "$candidate" && -f "$candidate" ]]; then
+      printf '%s' "$candidate"
+      return 0
+    fi
+  done
+  printf '%s' "$fallback"
 }
 
 derive_final_topk() {
@@ -94,14 +109,62 @@ USER_TOP_PCT_TAG="$(format_user_top_pct "$USER_TOP_PCT")"
 
 if [[ "$REC_MODEL" == "sasrec" ]]; then
   RECOMMENDATION_FILE="${RECOMMENDATION_FILE:-$ROOT_DIR/code/module1/SASRec/SASRec.pytorch/python/recommend/$DATASET/$REC_MODEL/top${RECOMMENDED_ITEM_TOPK}.txt}"
+  DIRECT_RECOMMENDATION_FILE="${DIRECT_RECOMMENDATION_FILE:-$ROOT_DIR/code/module1/SASRec/SASRec.pytorch/python/recommend/$DATASET/$REC_MODEL/top${FINAL_TOPK}.txt}"
   RECOMMENDATION_SCORE_FILE="${RECOMMENDATION_SCORE_FILE:-$ROOT_DIR/code/module1/SASRec/SASRec.pytorch/python/recommend/$DATASET/$REC_MODEL/top${RECOMMENDED_ITEM_TOPK}_scores.csv}"
+elif [[ "$REC_MODEL" == "bert4rec" ]]; then
+  RECOMMENDATION_FILE="${RECOMMENDATION_FILE:-$ROOT_DIR/code/module1/bert4rec/recommend/$DATASET/top${RECOMMENDED_ITEM_TOPK}.txt}"
+  DIRECT_RECOMMENDATION_FILE="${DIRECT_RECOMMENDATION_FILE:-$ROOT_DIR/code/module1/bert4rec/recommend/$DATASET/top${FINAL_TOPK}.txt}"
+  RECOMMENDATION_SCORE_FILE="${RECOMMENDATION_SCORE_FILE:-$ROOT_DIR/code/module1/bert4rec/recommend/$DATASET/top${RECOMMENDED_ITEM_TOPK}_scores.csv}"
+elif [[ "$REC_MODEL" == "gru4rec" ]]; then
+  RECOMMENDATION_FILE="${RECOMMENDATION_FILE:-$ROOT_DIR/code/module1/gru4rec/recommend/$DATASET/top${RECOMMENDED_ITEM_TOPK}.txt}"
+  DIRECT_RECOMMENDATION_FILE="${DIRECT_RECOMMENDATION_FILE:-$ROOT_DIR/code/module1/gru4rec/recommend/$DATASET/top${FINAL_TOPK}.txt}"
+  RECOMMENDATION_SCORE_FILE="${RECOMMENDATION_SCORE_FILE:-$ROOT_DIR/code/module1/gru4rec/recommend/$DATASET/top${RECOMMENDED_ITEM_TOPK}_scores.csv}"
+elif [[ "$REC_MODEL" == "fencr" || "$REC_MODEL" == "bpr" ]]; then
+  RECOMMENDATION_FILE="${RECOMMENDATION_FILE:-$ROOT_DIR/code/module1/fencr/recommend/$DATASET/$REC_MODEL/top${RECOMMENDED_ITEM_TOPK}.txt}"
+  DIRECT_RECOMMENDATION_FILE="${DIRECT_RECOMMENDATION_FILE:-$ROOT_DIR/code/module1/fencr/recommend/$DATASET/$REC_MODEL/top${FINAL_TOPK}.txt}"
+  RECOMMENDATION_SCORE_FILE="${RECOMMENDATION_SCORE_FILE:-$ROOT_DIR/code/module1/fencr/recommend/$DATASET/$REC_MODEL/top${RECOMMENDED_ITEM_TOPK}_scores.csv}"
+elif [[ "$REC_MODEL" == "narre" ]]; then
+  RECOMMENDATION_FILE="${RECOMMENDATION_FILE:-$ROOT_DIR/code/module1/narre/recommend/$DATASET/top${RECOMMENDED_ITEM_TOPK}.txt}"
+  DIRECT_RECOMMENDATION_FILE="${DIRECT_RECOMMENDATION_FILE:-$ROOT_DIR/code/module1/narre/recommend/$DATASET/top${FINAL_TOPK}.txt}"
+  RECOMMENDATION_SCORE_FILE="${RECOMMENDATION_SCORE_FILE:-$ROOT_DIR/code/module1/narre/recommend/$DATASET/top${RECOMMENDED_ITEM_TOPK}_scores.csv}"
+elif [[ "$REC_MODEL" == "peter" ]]; then
+  RECOMMENDATION_FILE="${RECOMMENDATION_FILE:-$ROOT_DIR/code/module1/peter/recommend/$DATASET/top${RECOMMENDED_ITEM_TOPK}.txt}"
+  DIRECT_RECOMMENDATION_FILE="${DIRECT_RECOMMENDATION_FILE:-$ROOT_DIR/code/module1/peter/recommend/$DATASET/top${FINAL_TOPK}.txt}"
+  RECOMMENDATION_SCORE_FILE="${RECOMMENDATION_SCORE_FILE:-$ROOT_DIR/code/module1/peter/recommend/$DATASET/top${RECOMMENDED_ITEM_TOPK}_scores.csv}"
+elif [[ "$REC_MODEL" == "pepler" ]]; then
+  RECOMMENDATION_FILE="${RECOMMENDATION_FILE:-$ROOT_DIR/code/module1/pepler/recommend/$DATASET/top${RECOMMENDED_ITEM_TOPK}.txt}"
+  DIRECT_RECOMMENDATION_FILE="${DIRECT_RECOMMENDATION_FILE:-$ROOT_DIR/code/module1/pepler/recommend/$DATASET/top${FINAL_TOPK}.txt}"
+  RECOMMENDATION_SCORE_FILE="${RECOMMENDATION_SCORE_FILE:-$ROOT_DIR/code/module1/pepler/recommend/$DATASET/top${RECOMMENDED_ITEM_TOPK}_scores.csv}"
+elif [[ "$REC_MODEL" == "xrec" ]]; then
+  RECOMMENDATION_FILE="${RECOMMENDATION_FILE:-$ROOT_DIR/code/module1/xrec/recommend/$DATASET/top${RECOMMENDED_ITEM_TOPK}.txt}"
+  DIRECT_RECOMMENDATION_FILE="${DIRECT_RECOMMENDATION_FILE:-$ROOT_DIR/code/module1/xrec/recommend/$DATASET/top${FINAL_TOPK}.txt}"
+  RECOMMENDATION_SCORE_FILE="${RECOMMENDATION_SCORE_FILE:-$ROOT_DIR/code/module1/xrec/recommend/$DATASET/top${RECOMMENDED_ITEM_TOPK}_scores.csv}"
+elif [[ "$REC_MODEL" == "s3rec" ]]; then
+  RECOMMENDATION_FILE="${RECOMMENDATION_FILE:-$(first_existing_path \
+    "$ROOT_DIR/code/module3/data/$DATASET/$REC_MODEL/top${RECOMMENDED_ITEM_TOPK}.txt" \
+    "$ROOT_DIR/code/module3/data/$DATASET/$REC_MODEL/top${RECOMMENDED_ITEM_TOPK}.txt" \
+    "$ROOT_DIR/code/module1/s3rec/legacy_recommend/$DATASET/top${RECOMMENDED_ITEM_TOPK}.txt" \
+    "$ROOT_DIR/code/module1/s3rec/recommend/$DATASET/top${RECOMMENDED_ITEM_TOPK}.txt")}"
+  DIRECT_RECOMMENDATION_FILE="${DIRECT_RECOMMENDATION_FILE:-$(first_existing_path \
+    "$ROOT_DIR/code/module3/data/$DATASET/$REC_MODEL/top${FINAL_TOPK}.txt" \
+    "$ROOT_DIR/code/module3/data/$DATASET/$REC_MODEL/top${FINAL_TOPK}.txt" \
+    "$ROOT_DIR/code/module1/s3rec/legacy_recommend/$DATASET/top${FINAL_TOPK}.txt" \
+    "$ROOT_DIR/code/module1/s3rec/recommend/$DATASET/top${FINAL_TOPK}.txt")}"
+  RECOMMENDATION_SCORE_FILE="${RECOMMENDATION_SCORE_FILE:-$(first_existing_path \
+    "$ROOT_DIR/code/module3/data/$DATASET/$REC_MODEL/top${RECOMMENDED_ITEM_TOPK}_scores.csv" \
+    "$ROOT_DIR/code/module3/data/$DATASET/$REC_MODEL/top${RECOMMENDED_ITEM_TOPK}_scores.csv" \
+    "$ROOT_DIR/code/module1/s3rec/legacy_recommend/$DATASET/top${RECOMMENDED_ITEM_TOPK}_scores.csv" \
+    "$ROOT_DIR/code/module1/s3rec/recommend/$DATASET/top${RECOMMENDED_ITEM_TOPK}_scores.csv")}"
 else
   RECOMMENDATION_FILE="${RECOMMENDATION_FILE:-$ROOT_DIR/code/module1/mf/recommend/$DATASET/top${RECOMMENDED_ITEM_TOPK}.txt}"
+  DIRECT_RECOMMENDATION_FILE="${DIRECT_RECOMMENDATION_FILE:-$ROOT_DIR/code/module1/mf/recommend/$DATASET/top${FINAL_TOPK}.txt}"
   RECOMMENDATION_SCORE_FILE="${RECOMMENDATION_SCORE_FILE:-}"
 fi
 RERANK_OUTPUT_DIR="${RERANK_OUTPUT_DIR:-$MODULE1_ROOT/output/$DATASET/$REC_MODEL/$USER_TOP_PCT_TAG/rerank}"
 RERANK_BASENAME="${RERANK_BASENAME:-top${RECOMMENDED_ITEM_TOPK}_to_${FINAL_TOPK}}"
 RERANK_OUTPUT_FILE="${RERANK_OUTPUT_FILE:-$RERANK_OUTPUT_DIR/${RERANK_BASENAME}.txt}"
+VANILLA_OUTPUT_FILE="${VANILLA_OUTPUT_FILE:-$RERANK_OUTPUT_DIR/${RERANK_BASENAME}_vanilla.txt}"
+COARSE_OUTPUT_FILE="${COARSE_OUTPUT_FILE:-${EMBEDDING_OUTPUT_FILE:-$RERANK_OUTPUT_DIR/${RERANK_BASENAME}_coarse.txt}}"
 DETAILS_OUTPUT_FILE="${DETAILS_OUTPUT_FILE:-$RERANK_OUTPUT_DIR/${RERANK_BASENAME}.csv}"
 METRICS_OUTPUT_FILE="${METRICS_OUTPUT_FILE:-$RERANK_OUTPUT_DIR/${RERANK_BASENAME}_metrics.json}"
 LLM_WEIGHT_SUMMARY_FILE="${LLM_WEIGHT_SUMMARY_FILE:-$RERANK_OUTPUT_DIR/${RERANK_BASENAME}_llm_weight_summary.csv}"
@@ -118,10 +181,13 @@ stage_efficiency_init "$MODULE1_RERANK_ANALYSIS_DIR" "module1-rerank"
 stage_efficiency_add_metadata "dataset" "$DATASET"
 stage_efficiency_add_metadata "stages" "$STAGES"
 stage_efficiency_add_metadata "recommendation_file" "$RECOMMENDATION_FILE"
+stage_efficiency_add_metadata "direct_recommendation_file" "$DIRECT_RECOMMENDATION_FILE"
 stage_efficiency_add_metadata "recommendation_score_file" "$RECOMMENDATION_SCORE_FILE"
 stage_efficiency_add_metadata "recommended_item_topk" "$RECOMMENDED_ITEM_TOPK"
 stage_efficiency_add_metadata "final_topk" "$FINAL_TOPK"
 stage_efficiency_add_metadata "lambda_base" "$LAMBDA_BASE"
+stage_efficiency_add_metadata "embedding_model_path" "$EMBEDDING_MODEL_PATH"
+stage_efficiency_add_metadata "embedding_device" "$EMBEDDING_DEVICE"
 stage_efficiency_add_metadata "limit_to_interest_users" "$LIMIT_TO_INTEREST_USERS"
 stage_efficiency_add_metadata "llm_refine_topk" "$LLM_REFINE_TOPK"
 stage_efficiency_add_metadata "llm_weight" "$LLM_WEIGHT"
@@ -164,6 +230,7 @@ run_stage() {
   echo "==================== ${stage_name} ===================="
   echo "dataset=${DATASET}"
   echo "recommendation_file=${RECOMMENDATION_FILE}"
+  echo "direct_recommendation_file=${DIRECT_RECOMMENDATION_FILE}"
   echo "recommendation_score_file=${RECOMMENDATION_SCORE_FILE}"
   echo "time=$(date '+%F %T')"
   stage_efficiency_run "$stage_name" "$@"
@@ -181,15 +248,21 @@ run_single_rerank_for_weight() {
   run_stage "module1-rerank:rerank" \
     "$PYTHON_BIN" "$MODULE1_ROOT/rerank_explainable.py" \
       --dataset "$DATASET" \
+      --rec_model "$REC_MODEL" \
       --recommendation_file "$RECOMMENDATION_FILE" \
+      --direct_recommendation_file "$DIRECT_RECOMMENDATION_FILE" \
       --recommendation_score_file "$RECOMMENDATION_SCORE_FILE" \
       --output_file "$RERANK_OUTPUT_FILE" \
+      --vanilla_output_file "$VANILLA_OUTPUT_FILE" \
+      --coarse_output_file "$COARSE_OUTPUT_FILE" \
       --details_output_file "$DETAILS_OUTPUT_FILE" \
       --metrics_output_file "$METRICS_OUTPUT_FILE" \
       --user_top_pct "$USER_TOP_PCT" \
       --recommended_item_topk "$RECOMMENDED_ITEM_TOPK" \
       --final_topk "$FINAL_TOPK" \
       --lambda_base "$LAMBDA_BASE" \
+      --embedding_model_path "$EMBEDDING_MODEL_PATH" \
+      --embedding_device "$EMBEDDING_DEVICE" \
       --llm_refine_topk "$LLM_REFINE_TOPK" \
       --llm_weight "${LLM_WEIGHT_VALUES[0]}" \
       "${extra_args[@]}" \
@@ -255,18 +328,21 @@ run_publish_impl() {
   local target_name="top${FINAL_TOPK}.txt"
   local base_target_name="top${FINAL_TOPK}_base.txt"
   local publish_source="$RERANK_OUTPUT_FILE"
-  local base_publish_source="$RECOMMENDATION_FILE"
+  local base_publish_source="$DIRECT_RECOMMENDATION_FILE"
+  if [[ ! -f "$base_publish_source" ]]; then
+    base_publish_source="$RECOMMENDATION_FILE"
+  fi
 
   if [[ "$LIMIT_TO_INTEREST_USERS" == "1" ]]; then
     local merged_publish_file="$RERANK_OUTPUT_DIR/${RERANK_BASENAME}_publish_merged.txt"
     local merged_base_publish_file="$RERANK_OUTPUT_DIR/${RERANK_BASENAME}_publish_base.txt"
-    "$PYTHON_BIN" - <<'PY' "$ROOT_DIR" "$DATASET" "$USER_TOP_PCT" "$FINAL_TOPK" "$RECOMMENDATION_FILE" "$RERANK_OUTPUT_FILE" "$merged_publish_file" "$merged_base_publish_file" "$PUBLISH_FULL_WITH_FALLBACK"
+    "$PYTHON_BIN" - <<'PY' "$ROOT_DIR" "$DATASET" "$USER_TOP_PCT" "$FINAL_TOPK" "$base_publish_source" "$RERANK_OUTPUT_FILE" "$merged_publish_file" "$merged_base_publish_file" "$PUBLISH_FULL_WITH_FALLBACK"
 import csv
 import math
 import os
 import sys
 
-root_dir, dataset, user_top_pct, final_topk, recommendation_file, rerank_file, output_file, base_output_file, publish_full_with_fallback = sys.argv[1:]
+root_dir, dataset, user_top_pct, final_topk, base_recommendation_file, rerank_file, output_file, base_output_file, publish_full_with_fallback = sys.argv[1:]
 final_topk = int(final_topk)
 module1_dir = os.path.join(root_dir, "code", "module1")
 if module1_dir not in sys.path:
@@ -278,7 +354,7 @@ user_interest_paths = _default_user_interest_paths(dataset, user_top_pct)
 user_interest_map = _load_user_interest_map(user_interest_paths, 1024) if user_interest_paths else {}
 interested_users = set(user_interest_map.keys())
 
-base_map = _read_recommendation_map(recommendation_file)
+base_map = _read_recommendation_map(base_recommendation_file)
 base_map = {uid: items[:final_topk] for uid, items in base_map.items()}
 rerank_map = _read_recommendation_map(rerank_file)
 
@@ -435,5 +511,8 @@ echo
 echo "module1-rerank completed"
 echo "dataset=$DATASET"
 echo "recommendation_file=$RECOMMENDATION_FILE"
+echo "direct_recommendation_file=$DIRECT_RECOMMENDATION_FILE"
+echo "vanilla_output_file=$VANILLA_OUTPUT_FILE"
+echo "coarse_output_file=$COARSE_OUTPUT_FILE"
 echo "rerank_output_file=$RERANK_OUTPUT_FILE"
 echo "metrics_output_file=$METRICS_OUTPUT_FILE"

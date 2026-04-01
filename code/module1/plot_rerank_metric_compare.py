@@ -126,6 +126,26 @@ def _default_direct_file(dataset: str, rec_model: str, final_topk: int) -> str:
             dataset,
             f"top{final_topk}.txt",
         )
+    if rec_model == "bert4rec":
+        return os.path.join(
+            REPO_ROOT,
+            "code",
+            "module1",
+            "bert4rec",
+            "recommend",
+            dataset,
+            f"top{final_topk}.txt",
+        )
+    if rec_model == "gru4rec":
+        return os.path.join(
+            REPO_ROOT,
+            "code",
+            "module1",
+            "gru4rec",
+            "recommend",
+            dataset,
+            f"top{final_topk}.txt",
+        )
     return os.path.join(
         REPO_ROOT,
         "code",
@@ -147,6 +167,26 @@ def _default_candidate_file(dataset: str, rec_model: str, recall_topk: int) -> s
             "code",
             "module1",
             "mf",
+            "recommend",
+            dataset,
+            f"top{recall_topk}.txt",
+        )
+    if rec_model == "bert4rec":
+        return os.path.join(
+            REPO_ROOT,
+            "code",
+            "module1",
+            "bert4rec",
+            "recommend",
+            dataset,
+            f"top{recall_topk}.txt",
+        )
+    if rec_model == "gru4rec":
+        return os.path.join(
+            REPO_ROOT,
+            "code",
+            "module1",
+            "gru4rec",
             "recommend",
             dataset,
             f"top{recall_topk}.txt",
@@ -260,7 +300,7 @@ def _render_compare_figure(groups: list[tuple[str, dict]], title: str, output_pa
             ax.text(
                 rect.get_x() + rect.get_width() / 2,
                 value + 0.005,
-                f"{value:.3f}",
+                f"{value:.4f}",
                 ha="center",
                 va="bottom",
                 fontsize=9,
@@ -299,7 +339,7 @@ def _render_compare_grid(
                 ax.text(
                     rect.get_x() + rect.get_width() / 2,
                     value + 0.005,
-                    f"{value:.3f}",
+                    f"{value:.4f}",
                     ha="center",
                     va="bottom",
                     fontsize=9,
@@ -316,12 +356,13 @@ def _render_compare_grid(
 
 def _render_weight_line_chart(
     direct_metrics: dict,
-    recall_base_metrics: dict,
+    baseline_metrics: dict,
     weighted_metrics: list[tuple[str, dict]],
     final_topk: int,
     recall_topk: int,
     title: str,
     output_path: str,
+    baseline_label: str = "Coarse",
 ) -> None:
     metric_specs = [("hr", "HR"), ("ndcg", "NDCG"), ("mrr", "MRR")]
     xs = [float(weight) for weight, _ in weighted_metrics]
@@ -330,11 +371,11 @@ def _render_weight_line_chart(
     for ax, (metric_key, metric_label) in zip(axes, metric_specs):
         ys = [float(metrics[metric_key]) for _, metrics in weighted_metrics]
         direct_y = float(direct_metrics[metric_key])
-        base_y = float(recall_base_metrics[metric_key])
+        base_y = float(baseline_metrics[metric_key])
 
         ax.plot(xs, ys, marker="o", linewidth=2.0, color="#C75C5C", label="EviXRec")
         ax.axhline(direct_y, linestyle="--", linewidth=1.5, color="#6C8EAD", label="Vanilla")
-        ax.axhline(base_y, linestyle="-.", linewidth=1.5, color="#E4B363", label="Candidate-Cut")
+        ax.axhline(base_y, linestyle="-.", linewidth=1.5, color="#E4B363", label=baseline_label)
         ax.set_xlabel("LLM Weight")
         ax.set_ylabel(metric_label)
         ax.grid(True, linestyle="--", alpha=0.25)
@@ -342,7 +383,7 @@ def _render_weight_line_chart(
         y_max = max([direct_y, base_y] + ys) if ys else max(direct_y, base_y)
         ax.set_ylim(0, y_max * 1.2 if y_max > 0 else 1)
         for x, y in zip(xs, ys):
-            ax.text(x, y + 0.005, f"{y:.3f}", ha="center", va="bottom", fontsize=8)
+            ax.text(x, y + 0.005, f"{y:.4f}", ha="center", va="bottom", fontsize=8)
 
     handles, labels = axes[0].get_legend_handles_labels()
     title_y = 0.965
@@ -357,7 +398,7 @@ def _render_weight_line_chart(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Plot Vanilla / Candidate-Cut / EviXRec comparisons.")
+    parser = argparse.ArgumentParser(description="Plot Vanilla / Coarse / EviXRec comparisons.")
     parser.add_argument("--dataset", default="Office_Products")
     parser.add_argument("--rec_model", default="sasrec")
     parser.add_argument("--user_top_pct", default="0.1")
@@ -370,7 +411,7 @@ def main() -> None:
     parser.add_argument(
         "--candidate_file",
         default="",
-        help="Candidate-Cut recommendation file. If omitted, infer from rerank_metrics_file.",
+        help="Legacy Candidate-Cut recommendation file for old metrics. If omitted, infer from rerank_metrics_file.",
     )
     parser.add_argument(
         "--rerank_metrics_file",
@@ -407,7 +448,7 @@ def main() -> None:
         "--limit_to_interest_users",
         action="store_true",
         default=True,
-        help="Filter Vanilla and Candidate-Cut to the same interested-user subset as rerank.",
+        help="Filter Vanilla and Coarse baselines to the same interested-user subset as rerank.",
     )
     args = parser.parse_args()
 
@@ -415,25 +456,35 @@ def main() -> None:
     inferred_recall_topk, inferred_final_topk = _infer_topks_from_metrics_path(args.rerank_metrics_file)
     final_topk = args.final_topk if args.final_topk > 0 else (inferred_final_topk or int(rerank_metric.get("evaluation_topk", 5)))
     recall_topk = inferred_recall_topk or max(final_topk, 50)
-    direct_file = os.path.abspath(args.direct_file) if args.direct_file else _default_direct_file(args.dataset, args.rec_model, final_topk)
-    candidate_file = os.path.abspath(args.candidate_file) if args.candidate_file else _default_candidate_file(args.dataset, args.rec_model, recall_topk)
-    title = args.title or "Vanilla vs Candidate-Cut vs EviXRec"
+    title = args.title or "Vanilla vs Coarse vs EviXRec"
 
-    direct_rec_map = _read_recommendation_map(direct_file)
-    candidate_rec_map = _read_recommendation_map(candidate_file)
-    recall50_rerank_metrics, selected_weight = _resolve_rerank_metrics(rerank_metric, args.llm_weight, args.best_by)
+    comparison_metrics = rerank_metric.get("comparison", {})
+    selected_weight = ""
+    if comparison_metrics:
+        direct_metrics = comparison_metrics.get("vanilla", {})
+        baseline_metrics = comparison_metrics.get("coarse", comparison_metrics.get("embedding_only", {}))
+        recall50_rerank_metrics, selected_weight = _resolve_rerank_metrics(rerank_metric, args.llm_weight, args.best_by)
+        direct_file = os.path.abspath(args.direct_file) if args.direct_file else rerank_metric.get("comparison_files", {}).get("vanilla", "")
+        candidate_file = ""
+    else:
+        direct_file = os.path.abspath(args.direct_file) if args.direct_file else _default_direct_file(args.dataset, args.rec_model, final_topk)
+        candidate_file = os.path.abspath(args.candidate_file) if args.candidate_file else _default_candidate_file(args.dataset, args.rec_model, recall_topk)
 
-    rerank_txt_path = args.rerank_metrics_file.replace("_metrics", "").rsplit(".", 1)[0] + ".txt"
-    allowed_users = _load_user_ids_from_recommendation(rerank_txt_path) if args.limit_to_interest_users else set()
-    direct_rec_map = _filter_rec_map(direct_rec_map, allowed_users)
-    candidate_rec_map = _filter_rec_map(candidate_rec_map, allowed_users)
+        direct_rec_map = _read_recommendation_map(direct_file)
+        candidate_rec_map = _read_recommendation_map(candidate_file)
+        recall50_rerank_metrics, selected_weight = _resolve_rerank_metrics(rerank_metric, args.llm_weight, args.best_by)
 
-    direct_metrics = _evaluate_rank_metrics(args.dataset, direct_rec_map, final_topk)
-    recall_base_metrics = _evaluate_rank_metrics(
-        args.dataset,
-        {user_id: items[:final_topk] for user_id, items in candidate_rec_map.items()},
-        final_topk,
-    )
+        rerank_txt_path = args.rerank_metrics_file.replace("_metrics", "").rsplit(".", 1)[0] + ".txt"
+        allowed_users = _load_user_ids_from_recommendation(rerank_txt_path) if args.limit_to_interest_users else set()
+        direct_rec_map = _filter_rec_map(direct_rec_map, allowed_users)
+        candidate_rec_map = _filter_rec_map(candidate_rec_map, allowed_users)
+
+        direct_metrics = _evaluate_rank_metrics(args.dataset, direct_rec_map, final_topk)
+        baseline_metrics = _evaluate_rank_metrics(
+            args.dataset,
+            {user_id: items[:final_topk] for user_id, items in candidate_rec_map.items()},
+            final_topk,
+        )
 
     direct_metrics_output = os.path.abspath(args.direct_metrics_output) if args.direct_metrics_output else _default_direct_metrics_output(args.rerank_metrics_file, final_topk)
     direct_payload = {
@@ -455,7 +506,7 @@ def main() -> None:
             output_path = f"{base}{weight_tag}{ext}"
     base_groups = [
         ("Vanilla", direct_metrics),
-        ("Candidate-Cut", recall_base_metrics),
+        ("Coarse", baseline_metrics),
     ]
 
     if args.llm_weight:
@@ -473,18 +524,20 @@ def main() -> None:
         else:
             _render_weight_line_chart(
                 direct_metrics=direct_metrics,
-                recall_base_metrics=recall_base_metrics,
+                baseline_metrics=baseline_metrics,
                 weighted_metrics=all_rerank_metrics,
                 final_topk=final_topk,
                 recall_topk=recall_topk,
                 title=f"{title} (LLM Weight Sweep)",
                 output_path=output_path,
+                baseline_label="Coarse",
             )
             print(f"[Output] saved plot to {output_path}")
 
     print(f"[Output] saved direct metrics to {direct_metrics_output}")
-    print(f"[Config] direct_file={direct_file}")
-    print(f"[Config] candidate_file={candidate_file}")
+    print(f"[Config] direct_file={direct_file or 'from metrics payload'}")
+    if candidate_file:
+        print(f"[Config] candidate_file={candidate_file}")
     if selected_weight:
         print(f"[Config] plotted rerank metrics for llm_weight={selected_weight}")
         if args.llm_weight == "best":
